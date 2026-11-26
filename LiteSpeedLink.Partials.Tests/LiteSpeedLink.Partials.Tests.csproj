@@ -10,12 +10,13 @@
 		<Configurations>Debug;Release;DEBUG_SG</Configurations>
 		<!-- El contrato enlazado incluye LslPartialLoadTrigger (analizador sin reglas); aqui no se carga como analizador. -->
 		<NoWarn>$(NoWarn);RS1036</NoWarn>
-		<!--
-			TestA es analizador de este proyecto: en el servidor de compilacion compartido quedaria cargado y el registro de LSL
-			(que mira todos los ensamblados cargados) lo aplicaria a los proyectos que se compilen despues en ese proceso.
-		-->
-		<UseSharedCompilation>false</UseSharedCompilation>
+		<!-- Como haria el props de un paquete de parcial: solo TestA se activa en esta compilacion (cargador real). -->
+		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.TestA</LiteSpeedLinkPartials>
 	</PropertyGroup>
+
+	<ItemGroup>
+		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.3.0" />

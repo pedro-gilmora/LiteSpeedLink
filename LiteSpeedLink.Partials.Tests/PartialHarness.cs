@@ -10,7 +10,8 @@ namespace LiteSpeedLink.Partials.Tests;
 /// <summary>
 /// Copia de <c>GeneratorHarness</c> (LiteSpeedLink.Tests) que ademas carga los parciales LSL de prueba (TestA, TestB,
 /// TestThrow) y anade a cada compilacion la fuente <c>PartialProbe</c> (marcadores y contadores). Los generadores de LSL los
-/// descubren entre los ensamblados cargados cuyo nombre empieza por <c>SourceCrafter.LiteSpeedLink.Partial</c>.
+/// descubren entre los ensamblados cargados cuyo nombre empieza por <c>SourceCrafter.LiteSpeedLink.Partial</c> y aplican los
+/// listados en <c>build_property.LiteSpeedLinkPartials</c>.
 /// </summary>
 static class PartialHarness
 {
@@ -77,8 +78,24 @@ static class PartialHarness
 
     const string GlobalUsings = "global using System; global using System.Threading; global using System.Threading.Tasks; global using System.Collections.Generic;";
 
+    internal const string PartialsOption = "build_property.LiteSpeedLinkPartials";
+
+    internal const string AllPartials = "SourceCrafter.LiteSpeedLink.Partial.TestA;SourceCrafter.LiteSpeedLink.Partial.TestB;SourceCrafter.LiteSpeedLink.Partial.TestThrow";
+
+    /// <summary>Con TestA, TestB y TestThrow activados (<see cref="PartialsOption"/>), salvo que <paramref name="globalOptions"/> lo fije.</summary>
     /// <param name="references">Ensamblados extra (por nombre, desde la carpeta de salida) solo para esta compilacion.</param>
     internal static Result Run(string source, IReadOnlyDictionary<string, string>? globalOptions = null, params string[] references)
+    {
+        Dictionary<string, string> options = globalOptions is null ? new() : new(globalOptions);
+        options.TryAdd(PartialsOption, AllPartials);
+
+        return Compile(source, options, references);
+    }
+
+    /// <summary>Sin <see cref="PartialsOption"/>: los parciales estan cargados pero ninguno se activa.</summary>
+    internal static Result RunNotOptedIn(string source) => Compile(source, null, []);
+
+    static Result Compile(string source, IReadOnlyDictionary<string, string>? globalOptions, string[] references)
     {
         var compilation = CSharpCompilation.Create(
             "Probe",

@@ -331,4 +331,46 @@ public class HostAspectTest
         NoErrors(r);
         Assert.Equal(File.ReadAllText(Path.Combine(GoldenDir(), "MemoryHost", "Probe.Host.host.g.cs.txt")), r.Host);
     }
+
+    [Fact]
+    public void NotOptedIn_NoWriterRuns()
+    {
+        // Parciales cargados (como en un servidor de compilacion compartido) y todo marcado, pero sin LiteSpeedLinkPartials.
+        var r = PartialHarness.RunNotOptedIn(GoldenInput("Processors")
+            .Replace("    string Server(", "    [PartialProbe.MarkA, PartialProbe.MarkB, PartialProbe.MarkAll, PartialProbe.MarkThrow] string Server(")
+            .Replace("    string Client(", "    [PartialProbe.MarkA, PartialProbe.MarkB, PartialProbe.MarkAll, PartialProbe.MarkToken] string Client(")
+            .Replace("[ServiceHost]", "[PartialProbe.MarkContainer, ServiceHost]")
+            .Replace("[ServiceClient]", "[PartialProbe.MarkContainer, PartialProbe.MarkAll, ServiceClient]"));
+
+        NoErrors(r);
+        Assert.DoesNotContain(r.All, d => d.Id is "SCLSL028" or "SCLSL029" or "LSLTA01");
+        Assert.DoesNotContain(r.Sources.Values, s => s.StartsWith("// added by", StringComparison.Ordinal));
+
+        var generated = r.Sources.Where(s => s.Key.Contains(".host") || s.Key.Contains(".client")).ToDictionary(s => s.Key + ".txt", s => s.Value);
+        var golden = Path.Combine(GoldenDir(), "Processors");
+        Assert.Equal(Directory.EnumerateFiles(golden, "*.g.cs.txt").Select(Path.GetFileName).Order(), generated.Keys.Order());
+
+        foreach (var (name, text) in generated)
+        {
+            Assert.DoesNotContain("Counters", text);
+            Assert.DoesNotContain("/*", text);
+            Assert.Equal(File.ReadAllText(Path.Combine(golden, name)), text);
+        }
+    }
+
+    [Fact]
+    public void OptIn_ListsOnlySome()
+    {
+        // Solo TestA (con espacios, coma y un nombre que no esta cargado): MarkB y MarkThrow no hacen nada.
+        var r = PartialHarness.Run(Plain("[MarkA, MarkB, MarkThrow]"), new Dictionary<string, string>
+        {
+            [PartialHarness.PartialsOption] = " SourceCrafter.LiteSpeedLink.Partial.TestA , SourceCrafter.LiteSpeedLink.Partial.Missing;",
+        });
+
+        NoErrors(r);
+        Assert.DoesNotContain(r.All, d => d.Id is "SCLSL028" or "SCLSL029");
+        var add = Handler(r.Host, "Add");
+        Assert.Contains("var __a = global::PartialProbe.Counters.Enter(\"Add\");", add);
+        Assert.DoesNotContain("Counters.Hit(\"B\")", add);
+    }
 }

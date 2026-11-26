@@ -47,7 +47,8 @@ So: each side uses structs and classes **internally**; across the boundary only 
 
 Mirror DI's `PartialGeneratorRegistry`:
 
-- Scan `AssemblyLoadContext.All` for loaded assemblies whose name starts with `SourceCrafter.LiteSpeedLink.Partial`, rescanning while the count changes (Roslyn loads analyzers lazily). Deduplicate types by full name (shadow copies).
+- Scan `AssemblyLoadContext.All` for loaded assemblies whose name starts with `SourceCrafter.LiteSpeedLink.Partial`, rescanning while the count changes (Roslyn loads analyzers lazily). Deduplicate types by assembly simple name and full name (shadow copies).
+- **Opt-in per compilation:** a discovered writer, and any SCLSL029 failure of its assembly, applies to a compilation only if its assembly simple name is listed in the MSBuild property `LiteSpeedLinkPartials` (read as `build_property.LiteSpeedLinkPartials`; `;` or `,` separated, trimmed, exact ordinal match; empty or missing = no partials). A partial package's build props sets it and declares `<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />`. The compiler server and the IDE keep analyzer assemblies loaded across projects, so "loaded" alone doesn't mean "referenced by this project".
 - Each partial assembly carries a load trigger like DI's `PartialLoadTrigger` (an analyzer with no rules), or Roslyn never loads it.
 - A writer class is a public, non-abstract type with a parameterless constructor deriving (by full name) from `LslHostWriter` or `LslClientWriter`.
 - **Order (my call):** `Priority` ascending, default `0`, ties broken by type full name. The first writer sits directly on top of LSL's code; each next one wraps the previous. So a lower priority is closer to LSL (inner), a higher one is outer and its `base` reaches the lower ones.

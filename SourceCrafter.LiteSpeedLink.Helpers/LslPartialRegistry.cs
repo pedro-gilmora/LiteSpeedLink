@@ -17,6 +17,12 @@ namespace SourceCrafter.LiteSpeedLink.Generation;
 /// Un tipo que deriva de un escritor base pero no se puede construir ni enlazar queda en <see cref="Failures"/>
 /// (SCLSL029 en cada contenedor), nunca se ignora en silencio.
 /// </para>
+///
+/// <para>
+/// Descubrir no es aplicar: el servidor de compilacion y el IDE comparten proceso entre proyectos, asi que aqui aparecen
+/// tambien los parciales de otros proyectos. Cada escritor y cada fallo guardan su ensamblado para que
+/// <c>AspectChain</c> aplique solo los que la compilacion activa (<c>LiteSpeedLinkPartials</c>).
+/// </para>
 /// </summary>
 internal static class LslPartialRegistry
 {
@@ -24,7 +30,7 @@ internal static class LslPartialRegistry
 
     private static readonly object gate = new();
     private static WriterBinding[] writers = [];
-    private static (string TypeName, string Reason)[] failures = [];
+    private static (string Assembly, string TypeName, string Reason)[] failures = [];
     private static int scannedAssemblies = -1;
 
     /// <summary>Escritores enlazados de ambos lados, por <c>Priority</c> ascendente y nombre de tipo.</summary>
@@ -33,7 +39,7 @@ internal static class LslPartialRegistry
         get { Scan(); return writers; }
     }
 
-    internal static IReadOnlyList<(string TypeName, string Reason)> Failures
+    internal static IReadOnlyList<(string Assembly, string TypeName, string Reason)> Failures
     {
         get { Scan(); return failures; }
     }
@@ -59,11 +65,12 @@ internal static class LslPartialRegistry
                     yield return assembly;
     }
 
-    private static (WriterBinding[], (string, string)[]) Discover(Assembly[] loaded)
+    private static (WriterBinding[], (string, string, string)[]) Discover(Assembly[] loaded)
     {
         List<WriterBinding> bound = [];
-        List<(string, string)> failed = [];
-        // El mismo parcial puede estar cargado varias veces (copia en sombra, un contexto por directorio): una sola vez por tipo.
+        List<(string, string, string)> failed = [];
+        // El mismo parcial puede estar cargado varias veces (copia en sombra, un contexto por directorio): una sola vez por
+        // ensamblado y tipo.
         HashSet<string> seen = new(StringComparer.Ordinal);
 
         foreach (var assembly in loaded)
@@ -72,7 +79,7 @@ internal static class LslPartialRegistry
             var assemblyName = assembly.GetName().Name ?? "?";
 
             // Un tipo que no carga puede ser un escritor (p. ej. compilado contra un Roslyn mas nuevo): nunca se omite en silencio.
-            if (loadFailure != null && seen.Add(assemblyName)) failed.Add((assemblyName, loadFailure));
+            if (loadFailure != null && seen.Add(assemblyName)) failed.Add((assemblyName, assemblyName, loadFailure));
 
             foreach (var type in types)
             {
@@ -82,11 +89,11 @@ internal static class LslPartialRegistry
 
                 var typeName = type.FullName ?? type.Name;
 
-                if (!seen.Add(typeName)) continue;
+                if (!seen.Add(assemblyName + "/" + typeName)) continue;
 
                 if (failure != null)
                 {
-                    failed.Add((typeName, failure));
+                    failed.Add((assemblyName, typeName, failure));
                     continue;
                 }
 
@@ -96,7 +103,7 @@ internal static class LslPartialRegistry
                 }
                 catch (Exception e)
                 {
-                    failed.Add((typeName, (e as TargetInvocationException)?.InnerException?.Message ?? e.Message));
+                    failed.Add((assemblyName, typeName, (e as TargetInvocationException)?.InnerException?.Message ?? e.Message));
                 }
             }
         }
@@ -168,9 +175,10 @@ internal sealed class WriterBinding
     private readonly Func<object, int, object?[], object?[], Func<string>, List<string>, string> write;
     private readonly Func<object, object?[], object?[][]> onContainer;
 
-    private WriterBinding(string typeName, PartialSide side, int priority, Func<object> create, bool[] overrides, bool overridesOnContainer,
+    private WriterBinding(string assemblyName, string typeName, PartialSide side, int priority, Func<object> create, bool[] overrides, bool overridesOnContainer,
         Func<object, int, object?[], object?[], Func<string>, List<string>, string> write, Func<object, object?[], object?[][]> onContainer)
     {
+        AssemblyName = assemblyName;
         TypeName = typeName;
         Side = side;
         Priority = priority;
@@ -180,6 +188,9 @@ internal sealed class WriterBinding
         this.write = write;
         this.onContainer = onContainer;
     }
+
+    /// <summary>Nombre simple del ensamblado del parcial: lo que la compilacion lista en <c>LiteSpeedLinkPartials</c>.</summary>
+    internal string AssemblyName { get; }
 
     internal string TypeName { get; }
 
@@ -235,7 +246,7 @@ internal sealed class WriterBinding
 
         var priority = type.GetProperty(nameof(LslWriterBase.Priority), BindingFlags.Public | BindingFlags.Instance)?.GetValue(Create()) as int? ?? 0;
 
-        return new(type.FullName ?? type.Name, side, priority, Create, overrides, overridesOnContainer, write, onContainer);
+        return new(type.Assembly.GetName().Name ?? "?", type.FullName ?? type.Name, side, priority, Create, overrides, overridesOnContainer, write, onContainer);
     }
 
     private static Delegate Entry(Type writerBase, string name, Type delegateType) =>

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
 using SourceCrafter.DependencyInjection.Generation;
 
 namespace SourceCrafter.LiteSpeedLink.Generation;
@@ -44,10 +45,17 @@ internal sealed class AspectChain
     /// </summary>
     internal static AspectChain Create(in ContainerDescriptor c, PartialContribution contribution)
     {
+        // Solo los parciales que la compilacion activa: el servidor de compilacion y el IDE comparten proceso entre
+        // proyectos, y un parcial cargado como analizador de otro proyecto no debe cambiar la salida de este.
+        var optedIn = OptedIn(c.GlobalOptions);
+
+        if (optedIn.Count == 0) return Empty;
+
         var location = c.Symbol.Locations.FirstOrDefault();
 
-        foreach (var (typeName, reason) in LslPartialRegistry.Failures)
-            contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterNotBound, location, typeName, reason));
+        foreach (var (assembly, typeName, reason) in LslPartialRegistry.Failures)
+            if (optedIn.Contains(assembly))
+                contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterNotBound, location, typeName, reason));
 
         List<WriterBinding> bindings = [];
         List<object> instances = [];
@@ -55,7 +63,7 @@ internal sealed class AspectChain
 
         foreach (var binding in LslPartialRegistry.Writers)
         {
-            if (binding.Side != c.Side) continue;
+            if (binding.Side != c.Side || !optedIn.Contains(binding.AssemblyName)) continue;
 
             object instance;
 
@@ -88,6 +96,14 @@ internal sealed class AspectChain
             ? Empty
             : new(c.Side, [.. bindings], [.. instances], contribution, row ?? LslCodec.Encode(c), c.ClassName);
     }
+
+    private static readonly char[] OptInSeparators = [';', ','];
+
+    /// <summary>Nombres simples de ensamblado listados en la propiedad MSBuild <c>LiteSpeedLinkPartials</c>.</summary>
+    private static HashSet<string> OptedIn(AnalyzerConfigOptions? options) =>
+        options != null && options.TryGetValue("build_property.LiteSpeedLinkPartials", out var value)
+            ? new(value.Split(OptInSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal)
+            : [];
 
     private static void Forward(object?[][] rows, PartialContribution contribution)
     {
