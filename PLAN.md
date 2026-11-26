@@ -1139,16 +1139,21 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
 ### Elementos
 
 - [x] **G1. Instancias por clave en un host** (paquetes nuevos `SourceCrafter.LiteSpeedLink.Grains` + su generador).
-  - Clave: parametro `[GrainKey]` o el primero de cada operacion; mismo tipo en todas (diagnostico si no). Viaja como un parametro mas (Orleans la lleva en la referencia).
+  - Clave: exactamente un parametro `[GrainKey]` por operacion (LSLGR001); mismo tipo en todas (LSLGR002). Viaja como un parametro mas (Orleans la lleva en la referencia).
   - Una llamada a la vez por clave: semaforo por activacion (`WaitAsync`; `Wait` en operaciones sincronas). Un stream conserva el turno hasta terminar (simple y seguro; documentado).
-  - Creacion por factoria del contenedor (la instancia, `Transient`, recibe sus dependencias por DI en compilacion); desalojo tras un plazo ocioso (JSON, un temporizador por tabla), con `Dispose`/`DisposeAsync` de la instancia.
+  - Creacion por factoria del contenedor (la instancia, `Transient`, recibe sus dependencias por DI en compilacion); desalojo tras un plazo ocioso (en P1, la propiedad `IdleTimeoutMs` de `[Grain]`, no JSON; un temporizador por tabla), con `Dispose`/`DisposeAsync` de la instancia.
   - Coste por llamada: busqueda en diccionario + semaforo sin contencion.
   - Prueba: N llamadas concurrentes a una clave nunca se solapan; claves distintas en paralelo; desalojo y recreacion.
-  - Hecho (P1, `LiteSpeedLink.Grains.Tests`): `GrainTableTest`, `GeneratorTest` y `EndToEndTest`. Reglas de P1:
-    - Autollamada: no se detecta. Un grano que se llama a si mismo espera el plazo de turno (30 s) y lanza `TimeoutException`. Coste aceptado: espera de 30 s en vez de error inmediato. Sin AsyncLocal, porque en P1 la llamada entre granos viaja por la red.
+  - Hecho (P1, `LiteSpeedLink.Grains.Tests`). Pruebas:
+    - `GrainTableTest`: `SameKeyReturnsTheSameInstance`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `NonExclusiveEntryIgnoresTheTurn`, `TurnTimeoutThrows`, `TurnIsReleasedWhenTheBodyThrows`, `CancelledWaitDoesNotPinTheActivation`, `IdleActivationIsEvictedAndDisposed`, `ActiveActivationIsNotEvicted`, `DisposeAsyncDisposesLiveInstances`.
+    - `GeneratorTest`: `GrainOperationsEnterTheTurn`, `NonGrainUnitsAreUntouched`, `NotOptedInIsIdentical`, `MissingKeyReportsLSLGR001`, `MixedKeyTypesReportLSLGR002`, `ScopedRegistrationReportsLSLGR003`, `AsyncFactoryReportsLSLGR004`, `TokenKeyReportsLSLGR005`, `ZeroTimeoutReportsLSLGR006`.
+    - `EndToEndTest` (TCP host): `StatePersistsPerKey`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `InterleavedOperationRunsDuringATurn`, `AThrowingCallDoesNotBlockTheKey`, `StringKeysAreIndependent`, `StreamHoldsTheTurn`, `StoppingTheHostDisposesGrains`.
+    - Reglas de P1:
+    - Autollamada: no se detecta. Un grano que se llama a si mismo espera el plazo de turno (30 s); la tabla lanza `TimeoutException` y el llamante remoto recibe `InvalidOperationException` ("Execution failed on ..."). Coste aceptado: espera de 30 s en vez de error inmediato. Sin AsyncLocal, porque en P1 la llamada entre granos viaja por la red.
     - Streams: conservan el turno durante toda la enumeracion; `[Interleave]` en una operacion de stream lo evita. "Las suscripciones no retienen el turno" (spec 6.9) es del modelo replicado de P3.
-    - Ajustes (plazos, desalojo, reentrancia): argumentos del constructor de `GrainTable`, no una politica static-abstract. Se leen al crear o desalojar una instancia, nunca por llamada.
-    - Instancia: la da el contenedor. La unidad se registra `Transient` y la tabla guarda una por clave; otro ciclo de vida da LSLGR003.
+    - Ajustes: `TurnTimeoutMs` e `IdleTimeoutMs` son propiedades de `[Grain]` (no JSON en P1), leidas por el generador y pasadas como argumentos del constructor de `GrainTable`; no hay politica static-abstract. Se leen al crear o desalojar una instancia, nunca por llamada.
+    - Instancia: la da el contenedor. La unidad se registra `Transient` y el host lleva `[ServiceProvider(exportTransients: true)]`; la tabla guarda una instancia por clave. Otro ciclo de vida da LSLGR003.
+    - Paquete: el host referencia `SourceCrafter.LiteSpeedLink.Grains` con su propio `PackageReference`; una ProjectReference no lleva los assets `build/` y `analyzers/`.
     - Unidades con factoria asincrona: LSLGR004 en P1.
     - Alcance: un solo host, sin replicacion ni persistencia hasta P2 (spec `docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md`).
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).

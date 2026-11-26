@@ -84,9 +84,8 @@ public sealed class NonEmptySku : IPipeline<string>
 | Cache | `[ClientCache(ms)]` (typed, skips the network) / `[ServerCache(ms)]` (bytes → bytes, shared by all callers: never cache caller-specific data), `[CacheKey]` on parameters | Not on streams, `void`, `out`/`ref` (**SCLSL017**). |
 | Streams | `IAsyncEnumerable<T>` / `IEnumerable<T>` result, `[Stream(Batch = 16, MaxDelayMs = 1)]` | Take a `CancellationToken` and mark it `[EnumeratorCancellation]` in the implementation. Breaking out of `await foreach` stops the host producer. |
 | Large messages | `[MaxMessageSize(bytes)]` | Default 4 MB per request, max 16 MB (**SCLSL023**). |
-| Large messages | `[MaxMessageSize(bytes)]` | Default 4 MB per request, max 16 MB (**SCLSL023**). |
 | Big responses / long streams on QUIC | `[DedicatedStream]` | Own QUIC stream instead of the shared pool. |
-| Keyed grains | `[Grain]` unit (`Transient<IContract, Impl>`, host `ServiceProvider(exportTransients: true)`), `[GrainKey]` on one parameter per operation, `[Interleave]` on a method | One instance per key, one call at a time per key; turn timeout 30 s (`TimeoutException`), idle eviction 15 min (state lost). Single host in P1. Needs the `SourceCrafter.LiteSpeedLink.Grains` package (its props enable the partial). |
+| Keyed grains | `[Grain]` unit (`Transient<IContract, Impl>`, host `ServiceProvider(exportTransients: true)`), `[GrainKey]` on one parameter per operation, `[Interleave]` on a method | One instance per key, one call at a time per key. The **host** project must reference `SourceCrafter.LiteSpeedLink.Grains` itself (same version, next to `...ServerGenerator`): `build/` and `analyzers/` don't flow through a ProjectReference, and without them `[Grain]` is silently ignored. Contracts projects may reference it too (for the attributes). Turn timeout 30 s: the caller gets `InvalidOperationException` ("Execution failed on <remote>", message "turn not acquired within … ms"), not `TimeoutException`. Idle eviction 15 min (state lost). Single host in P1. |
 
 ## Common mistakes
 

@@ -350,7 +350,8 @@ The writer API (`LslWriterBase`, `LslHostWriter`, `LslClientWriter`, `CodeWriter
 
 ## Grains (keyed instances)
 
-Each key gets its own handler instance, with one call at a time per key. Package `SourceCrafter.LiteSpeedLink.Grains` (its props turn on the partial that generates the per-key code).
+Each key gets its own handler instance, with one call at a time per key. Package `SourceCrafter.LiteSpeedLink.Grains`; its props turn on the partial that generates the per-key code.
+The **host** project must reference the package itself (next to `...ServerGenerator`, same version): `build/` and `analyzers/` don't flow through a ProjectReference, and without them `[Grain]` is silently ignored. Contracts projects may reference it too, for the attributes.
 
 ```csharp
 public interface ICounter : IServiceUnit
@@ -367,10 +368,10 @@ partial class CounterHost;
 ```
 
 - **Registration:** `Transient` is required and the host needs `exportTransients: true`; the table keeps one instance per key, any other lifetime is LSLGR003. Callers keep using `ICounter`.
-- **Keys:** one `[GrainKey]` parameter per operation, same type across the unit (LSLGR001/002/005); `long`, `string`, `Guid` and record structs all work.
+- **Keys:** exactly one `[GrainKey]` parameter per operation (LSLGR001), same type across the unit (LSLGR002), travelling on the wire (LSLGR005). Any valid dictionary key type that MemoryPack can serialize works (e.g. `long`, `string`, `Guid`, record struct); tests cover only `long` and `string`.
 - **Turns:** `[Interleave]` on a contract method or `Reentrant = true` on `[Grain]` skips the turn; a stream holds it for its whole enumeration.
-- **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) throws `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
-- **Eviction:** an instance idle for `IdleTimeoutMs` (15 min) is disposed and its in-memory state is lost.
+- **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) fails on the host. The caller gets `InvalidOperationException("Execution failed on …")` whose message contains "turn not acquired within … ms", not `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
+- **Eviction:** an instance idle for `IdleTimeoutMs` on `[Grain]` (default 15 min) is disposed and its in-memory state is lost.
 - **Scope (P1):** single host, no replication or persistence. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md).
 
 ## Benchmarks
