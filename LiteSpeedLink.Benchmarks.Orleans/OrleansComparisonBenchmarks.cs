@@ -1,0 +1,182 @@
+using BenchmarkDotNet.Attributes;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+using System.Net;
+using System.Net.Sockets;
+
+namespace LiteSpeedLink.Benchmarks.Orleans;
+
+/// <summary>
+/// LiteSpeedLink frente a Microsoft Orleans, cada uno como lo usaria una aplicacion: contrato tipado, codigo generado, un proceso con
+/// servidor y cliente sobre TCP loopback (127.0.0.1), sin TLS ni logging, cliente reutilizado y ya calentado.
+/// <list type="bullet">
+/// <item><c>*_Unary</c>: (1, 2) -> 3.</item>
+/// <item><c>*_Stream</c>: el servidor emite 0..999 como <see cref="IAsyncEnumerable{T}"/> y el cliente los cuenta.</item>
+/// <item><c>*_Unary_x100</c>: 100 llamadas unarias concurrentes. Orleans las reparte entre 100 grains (claves 0..99): un grain atiende
+/// una llamada a la vez, asi que mandarlas todas a uno las pondria en fila; LiteSpeedLink las atiende en paralelo en un solo host.</item>
+/// </list>
+/// Orleans: un silo con clustering de localhost y un cliente externo (<c>UseOrleansClient</c>) que entra por el gateway, el camino de red.
+/// </summary>
+[MemoryDiagnoser]
+[GroupBenchmarksBy(BenchmarkDotNet.Configs.BenchmarkLogicalGroupRule.ByCategory)]
+public class OrleansComparisonBenchmarks
+{
+    internal const int Items = 1000, Concurrent = 100;
+
+    private TcpListener _lslHost = null!;
+    private LslBenchRemote _lslClient = null!;
+    private LslBenchRemote.BenchClient _lsl = null!;
+    private IHost _silo = null!, _orleansClientHost = null!;
+    private IBenchGrain _grain = null!;
+    private IBenchGrain[] _grains = null!;
+
+    [GlobalSetup]
+    public async Task Setup()
+    {
+        _lslHost = LslBenchHost.Start(0);
+        _lslClient = new LslBenchRemote("127.0.0.1", ((IPEndPoint)_lslHost.LocalEndpoint).Port);
+        _lsl = _lslClient.Bench;
+
+        int siloPort = FreePort(), gatewayPort = FreePort();
+
+        var silo = Host.CreateApplicationBuilder();
+        silo.Logging.ClearProviders();
+        silo.UseOrleans(s => s.UseLocalhostClustering(siloPort, gatewayPort));
+        _silo = silo.Build();
+        await _silo.StartAsync();
+
+        var client = Host.CreateApplicationBuilder();
+        client.Logging.ClearProviders();
+        client.UseOrleansClient(c => c.UseLocalhostClustering(gatewayPort));
+        _orleansClientHost = client.Build();
+        await _orleansClientHost.StartAsync();
+
+        var cluster = _orleansClientHost.Services.GetRequiredService<IClusterClient>();
+        _grain = cluster.GetGrain<IBenchGrain>(0);
+        _grains = [.. Enumerable.Range(0, Concurrent).Select(k => cluster.GetGrain<IBenchGrain>(k))];
+
+        // Calienta (y activa los 100 grains) y valida antes de medir: una cifra de algo incorrecto no significa nada.
+        await Lsl_Unary(); await Orleans_Unary();
+        await Lsl_Stream(); await Orleans_Stream();
+        await Lsl_Unary_x100(); await Orleans_Unary_x100();
+    }
+
+    [GlobalCleanup]
+    public async Task Cleanup()
+    {
+        await _lslClient.DisposeAsync();
+        _lslHost.Stop();
+        await _orleansClientHost.StopAsync();
+        await _silo.StopAsync();
+        _orleansClientHost.Dispose();
+        _silo.Dispose();
+    }
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Unary")]
+    public async Task<int> Lsl_Unary() => Sum(await _lsl.AddAsync(1, 2));
+
+    [Benchmark, BenchmarkCategory("Unary")]
+    public async Task<int> Orleans_Unary() => Sum(await _grain.Add(1, 2));
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Stream")]
+    public async Task<int> Lsl_Stream()
+    {
+        int n = 0;
+        await foreach (var i in _lsl.Range(Items)) if (i == n) n++;
+        return Count(n);
+    }
+
+    [Benchmark, BenchmarkCategory("Stream")]
+    public async Task<int> Orleans_Stream()
+    {
+        int n = 0;
+        await foreach (var i in _grain.Range(Items)) if (i == n) n++;
+        return Count(n);
+    }
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Unary_x100")]
+    public async Task<int> Lsl_Unary_x100()
+    {
+        var calls = new Task<int>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lsl.AddAsync(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    [Benchmark, BenchmarkCategory("Unary_x100")]
+    public async Task<int> Orleans_Unary_x100()
+    {
+        var calls = new Task<int>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _grains[i].Add(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    private static int Sum(int sum) => sum == 3 ? sum : throw new InvalidOperationException($"Add(1, 2) returned {sum}");
+
+    private static int Count(int n) => n == Items ? n : throw new InvalidOperationException($"Stream delivered {n} of {Items} items in order");
+
+    private static int All(int[] sums)
+    {
+        for (int i = 0; i < sums.Length; i++)
+            if (sums[i] != i + 1) throw new InvalidOperationException($"Add({i}, 1) returned {sums[i]}");
+
+        return sums.Length;
+    }
+
+    private static int FreePort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+}
+
+// ---------- LiteSpeedLink: contrato, handler, host y cliente generados ----------
+
+public interface IBench : IServiceUnit
+{
+    int Add(int a, int b);
+    IAsyncEnumerable<int> Range(int count);
+}
+
+public sealed class BenchHandler : IBench
+{
+    public int Add(int a, int b) => a + b;
+
+    public async IAsyncEnumerable<int> Range(int count)
+    {
+        for (int i = 0; i < count; i++) yield return i;
+        await Task.CompletedTask;
+    }
+}
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // loopback del banco
+[ServiceProvider]
+[Scoped<IBench, BenchHandler>]
+public partial class LslBenchHost;
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+[ServiceUnit<IBench>]
+[ServiceProvider]
+public sealed partial class LslBenchRemote;
+
+// ---------- Orleans: interfaz y grain ----------
+
+public interface IBenchGrain : IGrainWithIntegerKey
+{
+    ValueTask<int> Add(int a, int b);
+    IAsyncEnumerable<int> Range(int count);
+}
+
+public sealed class BenchGrain : Grain, IBenchGrain
+{
+    public ValueTask<int> Add(int a, int b) => new(a + b);
+
+    public async IAsyncEnumerable<int> Range(int count)
+    {
+        for (int i = 0; i < count; i++) yield return i;
+        await Task.CompletedTask;
+    }
+}
