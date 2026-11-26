@@ -1,6 +1,6 @@
 # LiteSpeedLink generator partials: design
 
-Date: 2026-11-25. Status: approved by the user; implementation plan pending.
+Date: 2026-11-25. Status: approved by the user; implemented. Plan: `docs/superpowers/plans/2026-11-25-lsl-generator-partials.md`.
 
 ## Intent
 
