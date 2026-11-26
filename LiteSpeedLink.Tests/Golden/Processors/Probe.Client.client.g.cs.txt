@@ -1,0 +1,17 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+[global::System.Runtime.Versioning.SupportedOSPlatform("windows")]
+public partial class Client
+{
+    private readonly global::SourceCrafter.LiteSpeedLink.Client.MemoryConnection __connection;
+
+    public Client(string rpcName)
+    {
+        __connection = rpcName.AsMemoryConnection();
+    }
+
+    private readonly global::System.Threading.Lock __servicesLock = new();
+}

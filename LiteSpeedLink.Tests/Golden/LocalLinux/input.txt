@@ -1,0 +1,34 @@
+// options: build_property.TargetFramework=net10.0-linux
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    int Echo(int value);
+}
+
+public sealed class Contract : IContract
+{
+    public int Echo(int value) => value;
+}
+
+[ServiceHost(ServiceConnectionType.Local)]
+[ServiceProvider]
+[Singleton<IContract, Contract>]
+public sealed partial class Host;
+
+[ServiceClient(ServiceConnectionType.Local)]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+public sealed partial class Client;
+
+public static class Use
+{
+    public static async System.Threading.Tasks.Task Run()
+    {
+        await using var host = Host.Start("probe");
+        await using var client = new Client("probe");
+    }
+}

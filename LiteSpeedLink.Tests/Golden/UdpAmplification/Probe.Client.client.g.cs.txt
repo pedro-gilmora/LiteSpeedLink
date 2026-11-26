@@ -1,0 +1,16 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private readonly global::SourceCrafter.LiteSpeedLink.Client.UdpConnection __connection;
+
+    public Client(string hostname, int port)
+    {
+        __connection = new global::System.Net.DnsEndPoint(hostname, port).AsUdpConnection();
+    }
+
+    private readonly global::System.Threading.Lock __servicesLock = new();
+}

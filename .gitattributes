@@ -61,3 +61,8 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+###############################################################################
+# Golden generator outputs are compared byte for byte: always LF.
+###############################################################################
+LiteSpeedLink.Tests/Golden/** text eol=lf

@@ -1,0 +1,27 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.MemoryConnection __connection) : global::Probe.IContract
+    {
+
+        public global::System.Collections.Generic.IAsyncEnumerable<int> Live(string room, global::System.Threading.CancellationToken token) => __connection.EnumerateAsync<string, int>(1398871491, room, -1, token)!;
+    }
+}

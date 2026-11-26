@@ -1,0 +1,33 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface ICalc
+{
+    int Add(int a, int b);
+}
+
+public sealed class Calc : ICalc
+{
+    public int Add(int a, int b) => a + b;
+}
+
+public interface IContract : IServiceUnit
+{
+    int Add(int a, int b);
+}
+
+public sealed class Impl(ICalc calc) : IContract
+{
+    public int Add(int a, int b) => calc.Add(a, b);
+}
+
+[ServiceHost(ServiceConnectionType.Memory)]
+[ServiceProvider]
+[Scoped<ICalc>(source: nameof(CreateCalcAsync))]
+[Scoped<IContract, Impl>]
+public partial class Host
+{
+    static ValueTask<ICalc> CreateCalcAsync() => new(new Calc());
+}
