@@ -28,6 +28,25 @@ public enum CertificateCheck
     ChainOrPinned
 }
 
+/// <summary>
+/// Donde se reanuda quien espera una respuesta en Tcp/Uds (una conexion, un lector compartido); fijado en compilacion. Sin efecto en Quic, Udp y Memory.
+/// </summary>
+public enum ClientContinuations
+{
+    /// <summary>Cada respuesta reanuda a su llamante en el pool por separado: un llamante que bloquea solo se retrasa a si mismo.</summary>
+    Async,
+    /// <summary>
+    /// Las respuestas de una misma lectura reanudan a sus llamantes en un work item, por turno (menos saltos con muchas llamadas concurrentes).
+    /// Si un llamante bloquea tras el <c>await</c>, a los ~20 ms otro hilo del pool sigue con el resto de esa lectura; el lector sigue leyendo.
+    /// </summary>
+    PerRead,
+    /// <summary>
+    /// Los llamantes se reanudan en el propio lector (sin saltos). Solo si el codigo tras el <c>await</c> nunca bloquea: si lo hace, retrasa
+    /// todas las respuestas de la conexion.
+    /// </summary>
+    Inline
+}
+
 [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
 public sealed class ServiceHostAttribute(ServiceConnectionType connectionType = ServiceConnectionType.Memory) : Attribute
 {
@@ -51,6 +70,8 @@ public sealed class ServiceClientAttribute(ServiceConnectionType connectionType 
 {
     public TlsMode Tls { get; set; }
     public CertificateCheck Check { get; set; }
+    /// <inheritdoc cref="ClientContinuations"/>
+    public ClientContinuations Continuations { get; set; }
 }
 
 /// <summary>Servicio expuesto por un [ServiceClient] como propiedad (IAuth -> Auth).</summary>

@@ -93,6 +93,14 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
         string? sizeArg = messageSizes.Count > 0 ? "maxMessageSize: static id => __MaxMessageSize(id)" : null;
         if (sizeArg is not null && connArgs.Length > 0) connArgs += ", " + sizeArg;
 
+        // [ServiceClient(Continuations)]: solo Tcp/Uds comparten un lector entre llamadas. Async (por defecto) no se emite: salida intacta.
+        string? continuationsArg = connectionType is 2 or UdsConnection
+            && serviceClient.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == ServiceClientAttr) is { } clientAttr
+            && clientAttr.NamedArguments.FirstOrDefault(n => n.Key == "Continuations").Value.Value is int c and > 0 and < 3
+            ? "continuations: global::SourceCrafter.LiteSpeedLink.ClientContinuations." + ContinuationNames[c]
+            : null;
+        if (continuationsArg is not null && connectionType == 2) connArgs += ", " + continuationsArg;
+
         clientCode.Append(PlatformAttributes(connectionType)).Append(@"
 public partial class ").Append(typeShortName).Append(@"
 {
@@ -109,7 +117,7 @@ public partial class ").Append(typeShortName).Append(@"
                 ? @"
         __connection = " + (isLocal ? "name" : "rpcName") + ".AsMemoryConnection(" + (settings is null ? null : "(int)" + settings + ".Timeout.TotalMilliseconds") + ");"
                 : @"
-        __connection = new global::SourceCrafter.LiteSpeedLink.Client.UdsConnection(" + LocalUdsPath + (sizeArg is null ? null : ", " + sizeArg) + ");")).Append(@"
+        __connection = new global::SourceCrafter.LiteSpeedLink.Client.UdsConnection(" + LocalUdsPath + (sizeArg is null ? null : ", " + sizeArg) + (continuationsArg is null ? null : ", " + continuationsArg) + ");")).Append(@"
     }").Append(@"
 
     private readonly global::System.Threading.Lock __servicesLock = new();");

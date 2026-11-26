@@ -19,7 +19,9 @@ public partial class ServersTest
         using var server = Server.StartMemoryServerAsync(MmfName, HandleAsyncMemoryRequest, () => { });
         using var connection = new MemoryConnection(MmfName, 5000);
 
-        var calls = Enumerable.Range(0, 200).Select(n => Task.Run(async () =>
+        // LongRunning: el caso 1 es sincrono (bloquea su hilo hasta la respuesta). En el pool, 50 a la vez lo agotaban mientras el host en
+        // memoria necesita hilos del pool para responder: timeouts aqui y en las clases que corrieran a la vez, segun el orden de los tests.
+        var calls = Enumerable.Range(0, 200).Select(n => Task.Factory.StartNew(async () =>
         {
             switch (n % 4)
             {
@@ -43,7 +45,7 @@ public partial class ServersTest
                     await act.Should().ThrowAsync<NotImplementedException>();
                     break;
             }
-        }));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap());
 
         await Task.WhenAll(calls);
     }

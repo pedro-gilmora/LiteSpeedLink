@@ -11,7 +11,7 @@ namespace SourceCrafter.LiteSpeedLink.Client;
 /// los fija el cliente generado en compilacion; las opciones TLS se construyen una vez, no en cada reconexion.
 /// </summary>
 public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = default, bool coalesceStreams = true, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-    Func<long, int>? maxMessageSize = null) : StreamConnection(coalesceStreams, maxMessageSize)
+    Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
 {
     private readonly SslClientAuthenticationOptions? _tls = TlsPolicy.ForClient(endpoint, cert, tls, check, SslProtocols.Tls12);
     private TcpClient? _client;

@@ -17,6 +17,7 @@ namespace LiteSpeedLink.Benchmarks.Orleans;
 /// <item><c>*_Stream</c>: el servidor emite 0..999 como <see cref="IAsyncEnumerable{T}"/> y el cliente los cuenta.</item>
 /// <item><c>*_Unary_x100</c>: 100 llamadas unarias concurrentes. Orleans las reparte entre 100 grains (claves 0..99): un grain atiende
 /// una llamada a la vez, asi que mandarlas todas a uno las pondria en fila; LiteSpeedLink las atiende en paralelo en un solo host.</item>
+/// <item><c>Lsl_Unary_x100_PerRead</c>/<c>_Inline</c>: lo mismo con <c>[ServiceClient(Continuations)]</c> PerRead e Inline.</item>
 /// </list>
 /// Orleans: un silo con clustering de localhost y un cliente externo (<c>UseOrleansClient</c>) que entra por el gateway, el camino de red.
 /// </summary>
@@ -29,6 +30,10 @@ public class OrleansComparisonBenchmarks
     private TcpListener _lslHost = null!;
     private LslBenchRemote _lslClient = null!;
     private LslBenchRemote.BenchClient _lsl = null!;
+    private LslBenchRemotePerRead _lslPerReadClient = null!;
+    private LslBenchRemotePerRead.BenchClient _lslPerRead = null!;
+    private LslBenchRemoteInline _lslInlineClient = null!;
+    private LslBenchRemoteInline.BenchClient _lslInline = null!;
     private IHost _silo = null!, _orleansClientHost = null!;
     private IBenchGrain _grain = null!;
     private IBenchGrain[] _grains = null!;
@@ -37,8 +42,13 @@ public class OrleansComparisonBenchmarks
     public async Task Setup()
     {
         _lslHost = LslBenchHost.Start(0);
-        _lslClient = new LslBenchRemote("127.0.0.1", ((IPEndPoint)_lslHost.LocalEndpoint).Port);
+        int lslPort = ((IPEndPoint)_lslHost.LocalEndpoint).Port;
+        _lslClient = new LslBenchRemote("127.0.0.1", lslPort);
         _lsl = _lslClient.Bench;
+        _lslPerReadClient = new LslBenchRemotePerRead("127.0.0.1", lslPort);
+        _lslPerRead = _lslPerReadClient.Bench;
+        _lslInlineClient = new LslBenchRemoteInline("127.0.0.1", lslPort);
+        _lslInline = _lslInlineClient.Bench;
 
         int siloPort = FreePort(), gatewayPort = FreePort();
 
@@ -62,12 +72,15 @@ public class OrleansComparisonBenchmarks
         await Lsl_Unary(); await Orleans_Unary();
         await Lsl_Stream(); await Orleans_Stream();
         await Lsl_Unary_x100(); await Orleans_Unary_x100();
+        await Lsl_Unary_x100_PerRead(); await Lsl_Unary_x100_Inline();
     }
 
     [GlobalCleanup]
     public async Task Cleanup()
     {
         await _lslClient.DisposeAsync();
+        await _lslPerReadClient.DisposeAsync();
+        await _lslInlineClient.DisposeAsync();
         _lslHost.Stop();
         await _orleansClientHost.StopAsync();
         await _silo.StopAsync();
@@ -102,6 +115,22 @@ public class OrleansComparisonBenchmarks
     {
         var calls = new Task<int>[Concurrent];
         for (int i = 0; i < calls.Length; i++) calls[i] = _lsl.AddAsync(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    [Benchmark, BenchmarkCategory("Unary_x100")]
+    public async Task<int> Lsl_Unary_x100_PerRead()
+    {
+        var calls = new Task<int>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lslPerRead.AddAsync(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    [Benchmark, BenchmarkCategory("Unary_x100")]
+    public async Task<int> Lsl_Unary_x100_Inline()
+    {
+        var calls = new Task<int>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lslInline.AddAsync(i, 1).AsTask();
         return All(await Task.WhenAll(calls));
     }
 
@@ -161,6 +190,17 @@ public partial class LslBenchHost;
 [ServiceUnit<IBench>]
 [ServiceProvider]
 public sealed partial class LslBenchRemote;
+
+/// <summary>C2: mismos contrato y host; reanudacion por lectura y en el lector, fijadas en compilacion.</summary>
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None, Continuations = ClientContinuations.PerRead)]
+[ServiceUnit<IBench>]
+[ServiceProvider]
+public sealed partial class LslBenchRemotePerRead;
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None, Continuations = ClientContinuations.Inline)]
+[ServiceUnit<IBench>]
+[ServiceProvider]
+public sealed partial class LslBenchRemoteInline;
 
 // ---------- Orleans: interfaz y grain ----------
 

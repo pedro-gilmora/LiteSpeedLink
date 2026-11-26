@@ -78,6 +78,14 @@ Each transport exposes its own entry points:
 
 The client implements the contract (sync members over network transports are sync-over-async) and adds `*Async` overloads with an optional `CancellationToken`. Async overloads return `out`/`ref` values in a tuple.
 
+On Tcp/Uds every call shares one connection reader. `[ServiceClient(..., Continuations = ...)]` fixes at compile time where awaiting callers resume when their response arrives:
+
+| `Continuations` | Callers resume | When to use |
+|---|---|---|
+| `Async` (default) | each on its own thread-pool work item | a caller that blocks after `await` only delays itself |
+| `PerRead` | the responses of one socket read in a single work item, in turn | many concurrent calls (100 in flight: ~2.4x faster). If a caller blocks, another pool thread takes over the rest of that read; the reader keeps reading |
+| `Inline` | on the connection reader | only if code after `await` never blocks: a blocking caller stalls every response on the connection |
+
 ### Hosting in an app
 
 Any .NET host (`IHost`: Generic Host, Worker Service, ASP.NET Core) can run a generated host as a hosted service, on any transport. Reference `SourceCrafter.LiteSpeedLink.Hosting`:

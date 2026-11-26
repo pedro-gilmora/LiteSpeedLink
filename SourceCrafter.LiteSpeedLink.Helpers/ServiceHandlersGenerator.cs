@@ -268,6 +268,8 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
     private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckChain = 1;
     private static readonly string[] TlsModeNames = ["Default", "None", "Server", "Mutual"];
     private static readonly string[] CheckNames = ["Pinned", "Chain", "ChainOrPinned"];
+    // Espejo de SourceCrafter.LiteSpeedLink.ClientContinuations (Abstractions).
+    private static readonly string[] ContinuationNames = ["Async", "PerRead", "Inline"];
 
     /// <summary>
     /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, texto plano);

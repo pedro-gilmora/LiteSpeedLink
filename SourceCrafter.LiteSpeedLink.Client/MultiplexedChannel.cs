@@ -43,6 +43,10 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     private readonly Func<long, int>? _maxMessageSize;
     // Conexion de reemplazo (la crea el transporte): solo para peticiones que el host no llego a procesar.
     private readonly Func<CancellationToken, ValueTask<MultiplexedChannel>>? _reconnect;
+    // Donde se reanudan los llamantes unarios ([ServiceClient(Continuations)], fijado en compilacion).
+    private readonly ClientContinuations _continuations;
+    // PerRead: respuestas reclamadas en la lectura en curso (solo el lector) y una tanda libre para la siguiente.
+    private CompletionBatch? _batch, _spareBatch;
 
     // Tope de reintentos por llamada: cada uno exige una trama de cierre (130 s de ociosidad) o una conexion caida antes de enviar.
     private const int MaxRetries = 3;
@@ -55,7 +59,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     public MultiplexedChannel(PipeReader reader, PipeWriter writer, string remote, bool coalesce = false, Func<long, int>? maxMessageSize = null,
-        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null)
+        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.Async)
     {
         _coalesce = coalesce;
         _reader = reader;
@@ -63,6 +67,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         _remote = remote;
         _maxMessageSize = maxMessageSize;
         _reconnect = reconnect;
+        _continuations = continuations;
         _readLoop = ReadLoopAsync();
     }
 
@@ -178,17 +183,31 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
             Volatile.Write(ref _armed, id);
         }
 
-        public bool TrySet(int id, Response response)
+        public bool TrySet(int id, Response response, bool runAsync = true)
         {
-            if (Interlocked.CompareExchange(ref _armed, 0, id) != id) return false;
-            _core.SetResult(response);
+            if (!TryClaim(id)) return false;
+            Signal(response, runAsync);
             return true;
+        }
+
+        /// <summary>Reclama el armado sin senalar (PerRead): desde aqui ni cancelacion, ni cierre, ni caida pueden fallar esta llamada.</summary>
+        public bool TryClaim(int id) => Interlocked.CompareExchange(ref _armed, 0, id) == id;
+
+        /// <summary>Solo tras <see cref="TryClaim"/>. <paramref name="runAsync"/> = false: el llamante continua en este hilo.</summary>
+        public void Signal(Response response, bool runAsync)
+        {
+            _core.RunContinuationsAsynchronously = runAsync;
+            _core.SetResult(response);
         }
 
         public void TryFail(Exception ex)
         {
             int id = Volatile.Read(ref _armed);
-            if (id != 0 && Interlocked.CompareExchange(ref _armed, 0, id) == id) _core.SetException(ex);
+            if (id != 0 && Interlocked.CompareExchange(ref _armed, 0, id) == id)
+            {
+                _core.RunContinuationsAsynchronously = true;
+                _core.SetException(ex);
+            }
         }
 
         public Response GetResult(short token) => _core.GetResult(token);
@@ -752,6 +771,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
                 }
 
                 Publish(ref group);
+                CompleteBatch();
 
                 _reader.AdvanceTo(buffer.Start, buffer.End);
 
@@ -762,6 +782,8 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         }
         catch (Exception ex)
         {
+            // Lo ya reclamado llego entero: se entrega antes del fallo (Fail ya no puede tocarlo).
+            CompleteBatch();
             Fail(ex);
         }
     }
@@ -788,11 +810,131 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         bool delivered = Volatile.Read(ref _pending[id & SlotMask]) switch
         {
             StreamSink stream => stream.TryWrite(id, response),
-            UnarySink sink => sink.TrySet(id, response),
+            UnarySink sink => _continuations switch
+            {
+                ClientContinuations.PerRead => sink.TryClaim(id) && AddToBatch(sink, response),
+                ClientContinuations.Inline => sink.TrySet(id, response, runAsync: false),
+                _ => sink.TrySet(id, response),
+            },
             _ => false,
         };
 
         if (!delivered) response.Dispose();
+    }
+
+    private bool AddToBatch(UnarySink sink, Response response)
+    {
+        (_batch ??= Interlocked.Exchange(ref _spareBatch, null) ?? new(this)).Add(sink, response);
+        return true;
+    }
+
+    /// <summary>Fin de una lectura (PerRead): una respuesta sale como en Async; varias, en un unico work item que reanuda a cada llamante en linea.</summary>
+    private void CompleteBatch()
+    {
+        if (_batch is not { Count: > 0 } batch) return;
+
+        if (batch.Count == 1)
+        {
+            batch.SignalSingle();
+            return;
+        }
+
+        _batch = null;
+        batch.Dispatch();
+    }
+
+    /// <summary>
+    /// Respuestas ya reclamadas de una lectura: sus llamantes continuan en linea, por turno. Progreso garantizado sin coste en el caso normal:
+    /// un vigilante (un <see cref="Timer"/> por tanda, armado mientras se ejecuta) encola un ayudante si pasa <see cref="StallMs"/> sin que se
+    /// empiece otro elemento, asi que un llamante que bloquea (incluso esperando otra llamada de esta misma tanda) solo retrasa al resto.
+    /// </summary>
+    private sealed class CompletionBatch : IThreadPoolWorkItem
+    {
+        // ponytail: resolucion del reloj del sistema (~15 ms); el retraso solo lo paga quien bloquea en su continuacion.
+        private const int StallMs = 20;
+
+        private readonly MultiplexedChannel _owner;
+        private readonly Timer _watchdog;
+        private (UnarySink Sink, Response Response)[] _items = new (UnarySink, Response)[16];
+        public int Count;
+        // Siguiente elemento a tomar; invocaciones encoladas o en curso (la ultima en salir recicla la tanda); ayudante encolado sin empezar;
+        // inicio (TickCount64) del ultimo elemento empezado.
+        private int _next, _running, _helperQueued;
+        private long _progress;
+
+        public CompletionBatch(MultiplexedChannel owner)
+        {
+            _owner = owner;
+            _watchdog = new(static s => ((CompletionBatch)s!).Watch(), this, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        public void Add(UnarySink sink, Response response)
+        {
+            if (Count == _items.Length) Array.Resize(ref _items, Count * 2);
+            _items[Count++] = (sink, response);
+        }
+
+        public void SignalSingle()
+        {
+            var (sink, response) = _items[0];
+            _items[0] = default;
+            Count = 0;
+            sink.Signal(response, runAsync: true);
+        }
+
+        /// <summary>Solo el lector, con la tanda completa: desde aqui la tanda es de los work items.</summary>
+        public void Dispatch()
+        {
+            _progress = Environment.TickCount64;
+            _running = 1;
+            // Antes de encolar: el desarme de la ultima invocacion siempre llega despues (si no, quedaria un timer periodico huerfano).
+            _watchdog.Change(StallMs, StallMs);
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        public void Execute()
+        {
+            Volatile.Write(ref _helperQueued, 0);
+
+            int i;
+            while ((i = Interlocked.Increment(ref _next) - 1) < Count)
+            {
+                Volatile.Write(ref _progress, Environment.TickCount64);
+                var (sink, response) = _items[i];
+                _items[i] = default;
+                sink.Signal(response, runAsync: false);
+            }
+
+            if (Interlocked.Decrement(ref _running) != 0) return;
+
+            _watchdog.Change(Timeout.Infinite, Timeout.Infinite);
+            (Count, _next, _helperQueued) = (0, 0, 0);
+            Volatile.Write(ref _owner._spareBatch, this);
+        }
+
+        /// <summary>
+        /// Tanda atascada (quedan elementos y ninguno empezo en <see cref="StallMs"/>): un ayudante sigue con el resto. Solo se une mientras la
+        /// tanda esta activa (<c>_running</c> &gt; 0); un tic tardio tras reciclarla no hace nada, y uno sobre la siguiente tanda solo ayuda.
+        /// </summary>
+        private void Watch()
+        {
+            if (Volatile.Read(ref _next) >= Count || Environment.TickCount64 - Volatile.Read(ref _progress) < StallMs) return;
+            if (Interlocked.CompareExchange(ref _helperQueued, 1, 0) != 0) return;
+
+            int running;
+            do
+            {
+                running = Volatile.Read(ref _running);
+                if (running == 0)
+                {
+                    Volatile.Write(ref _helperQueued, 0);
+                    return;
+                }
+            }
+            while (Interlocked.CompareExchange(ref _running, running + 1, running) != running);
+
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
     }
 
     private void Fail(Exception ex)

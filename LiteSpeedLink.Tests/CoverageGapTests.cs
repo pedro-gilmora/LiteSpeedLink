@@ -292,15 +292,11 @@ public partial class ServersTest
     [Fact]
     public async Task TestClientBatchesBurstFromOneThread()
     {
-        var type = typeof(TcpConnection).Assembly.GetType("SourceCrafter.LiteSpeedLink.Client.MultiplexedChannel", throwOnError: true)!;
         var wire = new SyncSendStream();
-        var channel = Activator.CreateInstance(type, [new System.IO.Pipelines.Pipe().Reader,
-            System.IO.Pipelines.PipeWriter.Create(wire), "test", false, null, null])!;
-        var get = type.GetMethod("GetAsync")!.MakeGenericMethod(typeof(int), typeof(int));
+        var client = TestChannel.Create(ClientContinuations.Async, wire);
 
         var calls = new Task<int>[100];
-        for (int i = 0; i < calls.Length; i++)
-            calls[i] = ((ValueTask<int>)get.Invoke(channel, [0L, i, true, CancellationToken.None])!).AsTask();
+        for (int i = 0; i < calls.Length; i++) calls[i] = client.Call(i).AsTask();
 
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (wire.Frames < calls.Length && DateTime.UtcNow < deadline) await Task.Delay(5);
@@ -308,8 +304,152 @@ public partial class ServersTest
         wire.Frames.Should().Be(calls.Length);
         wire.Writes.Should().BeLessThanOrEqualTo(10);
 
-        await ((ValueTask)type.GetMethod("DisposeAsync")!.Invoke(channel, null)!);
+        await client.DisposeAsync();
         await Task.WhenAny(Task.WhenAll(calls));
+    }
+
+    /// <summary>
+    /// C2: con <see cref="ClientContinuations.PerRead"/> las respuestas de una lectura reanudan a sus llamantes fuera del lector: con uno
+    /// bloqueado, los demas de esa lectura siguen (un ayudante toma el resto) y la respuesta de una lectura posterior llega (en Inline este
+    /// test se colgaria).
+    /// </summary>
+    [Fact]
+    public async Task TestPerReadResumesOneReadOffTheReader()
+    {
+        var client = TestChannel.Create(ClientContinuations.PerRead);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumed = new int[3];
+
+        async Task<int> Track(int id)
+        {
+            int value = await client.Call(id).ConfigureAwait(false);
+            Volatile.Write(ref resumed[id - 1], 1);
+            if (id == 1) release.Task.Wait(TimeSpan.FromSeconds(5));
+            return value;
+        }
+
+        Task<int>[] batch = [Track(1), Track(2), Track(3)];
+        var later = client.Call(4).AsTask();
+
+        await client.Respond(TestChannel.Response(1, 10), TestChannel.Response(2, 20), TestChannel.Response(3, 30));
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (Enumerable.Range(0, 3).Any(k => Volatile.Read(ref resumed[k]) == 0) && DateTime.UtcNow < deadline) await Task.Delay(5);
+        resumed.Should().OnlyContain(r => r == 1);
+
+        await client.Respond(TestChannel.Response(4, 40));
+        (await later.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(40);
+
+        release.SetResult();
+        (await Task.WhenAll(batch).WaitAsync(TimeSpan.FromSeconds(5))).Should().Equal(10, 20, 30);
+
+        await client.DisposeAsync();
+    }
+
+    /// <summary>
+    /// C2: en PerRead un llamante que bloquea esperando otra llamada de la misma lectura no la deja sin reanudar (antes: interbloqueo
+    /// permanente, ni cancelable, porque la segunda ya estaba reclamada y en cola detras de la primera).
+    /// </summary>
+    [Fact]
+    public async Task TestPerReadCallerWaitingOnAnotherOfTheSameRead()
+    {
+        var client = TestChannel.Create(ClientContinuations.PerRead);
+        Task<int> second = null!;
+
+        // Id 1 (primera de la tanda): su llamante bloquea hasta que se reanude la id 2, que va detras en la misma lectura.
+        async Task<int> First()
+        {
+            int value = await client.Call(1).ConfigureAwait(false);
+            return value + (second.Wait(TimeSpan.FromSeconds(5)) ? second.Result : -1000);
+        }
+
+        var first = First();
+        second = client.Call(2).AsTask();
+        await client.Respond(TestChannel.Response(1, 10), TestChannel.Response(2, 20));
+
+        (await first.WaitAsync(TimeSpan.FromSeconds(10))).Should().Be(30);
+
+        await client.DisposeAsync();
+    }
+
+    /// <summary>
+    /// C2: respuestas seguidas de la trama de cierre en la misma lectura: se entregan (no se reintentan como no procesadas). En PerRead se
+    /// reclaman en el lector antes de que Retire barra lo pendiente.
+    /// </summary>
+    [Theory]
+    [InlineData(ClientContinuations.Async)]
+    [InlineData(ClientContinuations.PerRead)]
+    [InlineData(ClientContinuations.Inline)]
+    public async Task TestResponsesBeforeTheCloseFrameComplete(ClientContinuations continuations)
+    {
+        var client = TestChannel.Create(continuations);
+        Task<int>[] calls = [client.Call(1).AsTask(), client.Call(2).AsTask()];
+
+        await client.Respond(TestChannel.Response(1, 10), TestChannel.Response(2, 20), TestFrames.Frame(0, []));
+
+        // ForceYielding: en Inline el test (y tras el, xUnit) seguiria en el lector; justo lo que Inline exige que no haga quien llama.
+        (await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(ConfigureAwaitOptions.ForceYielding)).Should().Equal(10, 20);
+
+        await client.DisposeAsync();
+    }
+
+    /// <summary>C2: <c>[ServiceClient(Continuations)]</c> se fija en compilacion; Async (por defecto) no cambia la salida.</summary>
+    [Theory]
+    [InlineData("", null)]
+    [InlineData(", Continuations = ClientContinuations.PerRead", "PerRead")]
+    [InlineData(", Continuations = ClientContinuations.Inline", "Inline")]
+    public void TestContinuationsAreFixedAtCompileTime(string setting, string? emitted)
+    {
+        var r = GeneratorHarness.Run($$"""
+            using SourceCrafter.DependencyInjection.Attributes;
+            using SourceCrafter.LiteSpeedLink;
+
+            namespace Probe;
+
+            public interface IContract : IServiceUnit
+            {
+                int Echo(int value);
+            }
+
+            [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None{{setting}})]
+            [ServiceUnit<IContract>]
+            [ServiceProvider]
+            public sealed partial class Client;
+            """, new Dictionary<string, string> { ["build_property.TargetFramework"] = "net10.0-windows" });
+
+        r.Errors.Should().BeEmpty();
+        var client = r.Sources.Single(s => s.Key.Contains("Client.client")).Value;
+
+        if (emitted is null) client.Should().NotContain("continuations:");
+        else client.Should().Contain(".AsTcpConnection(tls: global::SourceCrafter.LiteSpeedLink.TlsMode.None, check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned, continuations: global::SourceCrafter.LiteSpeedLink.ClientContinuations." + emitted + ")");
+    }
+
+    /// <summary><c>MultiplexedChannel</c> (interno) por reflexion: peticiones a <paramref name="wire"/>, respuestas escritas a mano.</summary>
+    private sealed class TestChannel
+    {
+        private static readonly Type ChannelType = typeof(TcpConnection).Assembly.GetType("SourceCrafter.LiteSpeedLink.Client.MultiplexedChannel", throwOnError: true)!;
+        private static readonly MethodInfo Get = ChannelType.GetMethod("GetAsync")!.MakeGenericMethod(typeof(int), typeof(int));
+
+        private readonly object _channel;
+        private readonly System.IO.Pipelines.Pipe _responses = new();
+
+        private TestChannel(ClientContinuations continuations, Stream wire) =>
+            _channel = Activator.CreateInstance(ChannelType, [_responses.Reader, System.IO.Pipelines.PipeWriter.Create(wire), "test", false, null, null, continuations])!;
+
+        public static TestChannel Create(ClientContinuations continuations, Stream? wire = null) => new(continuations, wire ?? Stream.Null);
+
+        /// <summary>Ids 1, 2, 3... en orden de llamada (canal nuevo, llamadas desde un hilo).</summary>
+        public ValueTask<int> Call(int value) => (ValueTask<int>)Get.Invoke(_channel, [0L, value, true, CancellationToken.None])!;
+
+        /// <summary>Todas las tramas en una sola escritura: el lector las ve en una lectura.</summary>
+        public async Task Respond(params byte[][] frames) => await _responses.Writer.WriteAsync(frames.SelectMany(f => f).ToArray());
+
+        public static byte[] Response(int id, int value) => TestFrames.Response(id, ResponseStatus.Success, MemoryPack.MemoryPackSerializer.Serialize(value));
+
+        public async Task DisposeAsync()
+        {
+            await _responses.Writer.CompleteAsync();
+            await (ValueTask)ChannelType.GetMethod("DisposeAsync")!.Invoke(_channel, null)!;
+        }
     }
 
     /// <summary>C1: las respuestas de las peticiones que llegan en una misma lectura salen juntas, no con un envio cada una.</summary>

@@ -72,6 +72,7 @@ public sealed class NonEmptySku : IPipeline<string>
 - The certificate parameter exists only when the TLS mode needs one (skill `litespeedlink-security`).
 - Clients are `IAsyncDisposable`. Each sync contract member also gets an `*Async` overload with a `CancellationToken`; `out`/`ref` come back as a tuple.
 - A handler exception reaches the client as `InvalidOperationException("Execution failed on <remote>: ...")`.
+- Tcp/Uds clients with many concurrent calls: `[ServiceClient(..., Continuations = ClientContinuations.PerRead)]` resumes the callers of one socket read together (~2.4x faster at 100 in flight; a blocking caller hands the rest of the read to another pool thread). `Inline` only when code after `await` never blocks (it runs on the connection reader).
 
 ## Operation features (attributes on contract members)
 

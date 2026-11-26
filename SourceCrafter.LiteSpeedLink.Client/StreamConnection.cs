@@ -18,11 +18,13 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
 
     private readonly bool _coalesce;
     private readonly Func<long, int>? _maxMessageSize;
+    private readonly ClientContinuations _continuations;
 
     /// <param name="coalesceStreams">Por defecto: el lector agrupa los items de stream de cada lectura en una sola entrega (sin espera ni cambio de cable).</param>
     /// <param name="maxMessageSize">Limite por operacion (<c>[MaxMessageSize]</c>) que emite el cliente generado; null = <see cref="Framing.DefaultMaxMessageSize"/>.</param>
-    private protected StreamConnection(bool coalesceStreams = true, Func<long, int>? maxMessageSize = null)
-        => (_coalesce, _maxMessageSize) = (coalesceStreams, maxMessageSize);
+    /// <param name="continuations">Donde se reanudan los llamantes unarios (<c>[ServiceClient(Continuations)]</c>).</param>
+    private protected StreamConnection(bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async)
+        => (_coalesce, _maxMessageSize, _continuations) = (coalesceStreams, maxMessageSize, continuations);
 
     /// <summary>Abre el flujo ya conectado (y autenticado, si aplica). <c>name</c> identifica al remoto en errores.</summary>
     private protected abstract Task<(Stream Stream, string Name)> OpenAsync();
@@ -56,7 +58,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
         var (stream, name) = await OpenAsync().ConfigureAwait(false);
         _stream = stream;
         var channel = new MultiplexedChannel(PipeReader.Create(stream), PipeWriter.Create(stream), name, _coalesce, _maxMessageSize,
-            _reconnect ??= GetChannelAsync);
+            _reconnect ??= GetChannelAsync, _continuations);
         Volatile.Write(ref _channel, channel);
 
         // La anterior ya no admite llamadas y lo pendiente en ella ya fallo o se reintento aqui.
