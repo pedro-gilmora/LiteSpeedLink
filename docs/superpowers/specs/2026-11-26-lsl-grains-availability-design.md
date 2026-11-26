@@ -1,0 +1,383 @@
+# LSL Grains: availability design (draft for review, rev. 3)
+
+Status: **draft, not approved**. Builds on the grains plan in `PLAN.md` ("Alternativa a Orleans", G1-G3) and on the generator
+partials (`2026-11-25-lsl-generator-partials-design.md`). Nothing here is implemented.
+
+Revision history:
+- **Rev. 2**: the first draft invented its own ownership protocol (per-host-pair grants, "longest tail" recovery). An independent
+  protocol review found schedules in it that produce two owners, lose acknowledged writes and break deduplication. Rev. 2 replaced
+  it with a proven protocol, **Multi-Raft over fixed partitions with leader leases**, the design used by CockroachDB (ranges) and TiKV
+  (regions).
+- **Rev. 3**: fixes for the second review: invocation fencing, persisted Raft hard state, lease relinquish before transfer, drift
+  formula, grain-call ids, separate read ids, event ordinals.
+
+It keeps the parts the review found sound: quorum intersection, FIFO durability barrier, client replay, coalesced state, planned
+handoff, witness arbitration. Section 12 maps every review finding to its fix.
+
+## 1. Intent
+
+Orleans-style keyed instances ("grains") for games: player sessions, match rooms, inventories, parties, leaderboards. The user's
+requirement: **a host dying in the middle of the day must be recoverable, and clients must be told**, while LSL keeps its rules
+(everything known at compile time is decided by the generator; no dynamic discovery or contract/version negotiation; data-exchange
+economics first) and its performance/memory profile. Runtime machinery is accepted where the data is inherently runtime (which
+hosts are alive, which keys are active, who leads a partition); generics are used instead of reflection.
+
+Compared with Orleans, on host death:
+
+| On host death | Orleans 10 (defaults) | This design |
+|---|---|---|
+| Detection | Membership probes: "typical failure detection time is approximately 15 seconds" (Microsoft Learn, cluster management) | Raft election timeout: ~1 s |
+| Grain state | In-memory state lost; persistent state reloaded from storage on next call | Committed state already on the new leader; no storage round trip |
+| In-flight calls | Time out or fail; caller cannot know whether they ran | Retried with the same request id: applied exactly once to grain state (6.5) |
+| Acknowledged writes | Lost unless the grain wrote storage before replying | `[Durable]`: committed to a majority before the reply. Input operations: replayed from the client (6.6) |
+| Two live copies of one grain | Possible for a while during membership changes (eventually single activation) | Excluded: one Raft leader per term, leader lease (bounded clock-rate drift) |
+| Client notification | Exceptions | Typed `Failover` event (6.7) |
+| Planned restarts | Grains deactivate (persist if coded) and reactivate elsewhere | Raft leadership transfer: no loss, pause of about one round trip (6.8) |
+
+## 2. Goals, non-goals, anti-goals
+
+Goals
+- Each partition survives the loss of a minority of its replicas (1 of 3, 2 of 5). Acknowledged `[Durable]` writes and
+  committed state are never lost while a majority of the partition keeps its data, with failover in about one election timeout.
+- Input operations survive owner failure while the issuing client is alive (client replay).
+- Clients are told exactly what happened, never a silent loss.
+- Zero-loss planned restarts (rolling deploys).
+- Steady-state cost close to G1. A lease check per reply, state serialization coalesced per batch, extra bytes only on keyed
+  operations of replicated units.
+
+Non-goals
+- Dynamic membership/discovery, gossip, a cluster directory. The host list stays JSON data.
+- Contract version negotiation. Hosts are deployed before clients, and a changed signature is a new contract.
+- Cross-key or cross-partition transactions.
+- Exactly-once side effects outside the cluster (see 6.5 for what is offered instead).
+
+Anti-goals (failure even if it "works")
+- Any cost on non-keyed operations, or on keyed units that don't opt into replication (`Replicas = 1` is plain G1; see 4).
+- Reflection, runtime-resolved open generics, anything that breaks Native AOT.
+- A guarantee the system cannot keep. Every limit is in section 8.
+
+## 3. Model
+
+- **Keyed unit**: an `IServiceUnit` contract whose operations carry a `[GrainKey]` parameter (G1). Its handler holds state `TState`.
+- **Callers are trusted backend processes**, such as game servers, matchmakers and player-facing gateways, over mutual TLS
+  (SCLSL027). Players never connect to grain hosts directly. This follows from MemoryPack's trusted-data-only rule and from the
+  existing security posture (my call).
+- **Partitions**: `P` fixed partitions, a compile-time constant (default 1024). A key maps to partition `hash(K) mod P` using a
+  stable hash of the key's bytes, never `GetHashCode`.
+- **Host list**: JSON with a configuration epoch and an optional zone per host:
+  `"Grains": { "Epoch": 7, "Hosts": [ { "Address": "10.0.0.1:5000", "Zone": "a" }, ... ] }`.
+- **Replica set of a partition**: the top `R` hosts by **rendezvous hashing** of `(partition, host)`, distinct zones first. `R` is
+  compile-time (default 3). Hosts compute the same sets independently from the same list, with no discovery.
+- **Each partition is a Raft group** over its replica set. The **leader** is the grain owner for every key of the partition. One
+  Raft log per partition carries the entries of all its keys, so replication batches across keys.
+
+## 4. Developer surface (sketch, names provisional)
+
+```csharp
+public interface IPlayer : IServiceUnit
+{
+    ValueTask Move([GrainKey] long player, Vector2 to);                          // input: tentative, no result (6.6)
+    [Durable] ValueTask<bool> Buy([GrainKey] long player, int itemId);           // committed before reply, may return a value
+    [ReadOnly(MaxStalenessMs = 50)] ValueTask<Profile> Profile([GrainKey] long player); // any replica, bounded staleness
+    IAsyncEnumerable<RoomEvent> Events([GrainKey] long room, CancellationToken token); // subscription, resumable (6.9)
+}
+
+[Grain<long, PlayerState>(Replicas = 3)]
+public sealed class PlayerGrain(IGrainContext<PlayerState> ctx) : IPlayer { /* ctx.State, ctx.Clock, ctx.Random, ctx.RequestId */ }
+
+remote.Failover += static (in GrainFailover e) => { /* e.Partition, e.From, e.To, e.Replayed, e.Deduplicated, e.RewoundTo */ };
+```
+
+Compile-time rules, each enforced by a diagnostic:
+- **A non-durable mutating operation returns no value** (`ValueTask`/`void`). It is an *input*, and its effects are observed
+  through reads and streams. An operation that must return a value is `[Durable]` or `[ReadOnly]`. This one rule means a client
+  never holds a tentative result that a failover could silently change.
+- `Replicas = 1` emits the plain G1 path: no Raft, no lease, no client id or sequence, no watermark, unchanged wire format.
+- With `R = 2`, a witness is required (6.10).
+
+The generator emits a concrete closed type per unit, for example
+`KeyedActivations<long, PlayerState, PlayerGrain, __PlayerPolicy>`. Its `__PlayerPolicy : struct, IGrainPolicy` exposes
+`static abstract` constants (replicas, partitions, mode, timeouts), the same pattern as today's `IStreamPolicy`, so the JIT folds
+them. `TState` is encoded with its MemoryPack-generated formatter. Activation tables are
+`Dictionary<TKey, Activation<TState>>`, with struct keys where possible. No reflection, so Native AOT is unaffected.
+
+## 5. Mechanism
+
+- **Generator partials** (first real consumer):
+  - Host aspects: `Resolution` (partition and leader check, activation) and `Invocation` (turn, proposal, commit wait, dedup).
+  - Client aspects: `ConnectionChoice` (leader cache per partition), `RequestWriter` (client id + sequence) and `ResponseReader`
+    (watermark, statuses).
+  - Constraint: today, any partial that overrides `CallShape` disables the raw fast path for the whole client. Either the grains
+    client does not override `CallShape` for non-keyed operations, or that limitation is fixed first.
+- **Host-to-host traffic is an LSL contract** (`IRaft : IServiceUnit`: `AppendEntries`, `RequestVote`, `PreVote`,
+  `InstallSnapshot`, `TimeoutNow`, `Heartbeats`). It is generated by LSL over TCP with mutual TLS, so there is no new transport or
+  serializer.
+- **Multi-Raft amortization**: a host belongs to many partitions, so heartbeats for every partition shared with a peer are
+  coalesced into one message per host pair (as CockroachDB does). Appends to the same peer share the batching from C1. The cost
+  scales with host pairs, not with partitions or keys.
+- **Partition count**: `P` is an upper bound, and partition structs are allocated lazily the first time one of their keys is used.
+- **Raft core**: a small, purpose-written state machine, required for deterministic simulation (9). The standard spec is
+  followed: election restriction, commit only entries of the current term, PreVote and CheckQuorum, leadership transfer, learners,
+  snapshots. No new protocol is invented.
+
+## 6. Protocol
+
+### 6.1 Steady state (leader `A` of partition `p`, followers `B`, `C`)
+
+1. A keyed request reaches `A` with `(clientId, seq)` (6.5).
+2. `A` takes the key's turn, applies the dedup and order rules (6.5), and runs the handler against `TState`.
+3. `A` appends one **log entry per key per batch**: the key, the new serialized `TState` (coalesced over every call in the
+   batch), and the records of every call in that batch (`clientId`, `seq`, and for `[Durable]` calls the result bytes).
+   State and dedup metadata are therefore a single atomic cut.
+4. Entries ride the per-follower append batch, which also carries other keys of `p` and other partitions to the same peer.
+5. An input operation replies immediately, before commit; the reply only acknowledges receipt. A `[Durable]` operation replies
+   once its entry is committed (majority).
+6. Before sending any reply, `A` checks its **leader lease** (6.3). This check is at publication time, not at invocation time, so
+   an invocation that paused across the lease expiry never publishes. Its client retries.
+7. **Invocation fencing.** Every invocation records the term in which it started. On losing leadership, the leader discards
+   every live activation and cancels in-flight invocations. If it later regains leadership, it rebuilds activations from committed
+   state. An invocation proposes and publishes only if its start term equals the current term. A handler that paused across a
+   lost-and-regained leadership therefore cannot act on state it read before.
+
+`Replication = Log` (opt-in): the entry carries the request bytes instead of the state. That costs no serialization, but handlers
+must be deterministic (6.11), and followers apply entries in order (or apply lazily from the last snapshot).
+
+### 6.2 Snapshots
+
+A partition's log is truncated by snapshots: the serialized states of its keys plus the dedup table. Snapshots are taken
+asynchronously from the bytes already held. A replica that falls behind receives `InstallSnapshot`. Followers keep state as
+serialized bytes and deserialize only when they become leader, and then per key on first use.
+
+### 6.3 Leader leases (safe definition)
+
+These are standard Raft leader leases with CheckQuorum:
+- The leader records `t0`, the time it **sends** a heartbeat round, on its own monotonic clock.
+- When a majority acknowledges that round, the lease is valid until
+  `t0 + ElectionTimeoutMin × (1 − MaxDrift) / (1 + MaxDrift) − Margin`. Each clock's rate is assumed within `1 ± MaxDrift`; the
+  ratio covers a slow leader against fast voters.
+- A follower that heard from a current leader refuses votes and pre-votes for `ElectionTimeoutMin` after that contact.
+- Measuring from the leader's own send time makes message delay harmless: the review's delayed-grant schedule cannot happen.
+- Leases protect reads and replies. Writes are protected regardless by Raft commit, because a deposed leader cannot commit.
+
+### 6.4 Elections and terms
+
+- Failover is a normal Raft election: PreVote, then RequestVote. Each voter votes once per term, and votes are bound to a
+  candidate.
+- The election restriction ensures the winner holds every committed entry. There is no "longest tail" choice; a new leader's
+  log is authoritative and conflicting suffixes are truncated.
+- A new leader serves only after committing an entry of its own term.
+- **Raft hard state is always persisted**, even with memory-only data: `currentTerm` and `votedFor` per partition go in a small
+  local file, fsynced when they change. That happens only during elections, so it costs nothing in steady state. A restarted host
+  can therefore never vote twice in a term.
+- Election timeout: compile-time default 1000 ms on `[Grain]`, overridable in JSON as deployment tuning.
+
+### 6.5 Request identity, order and deduplication
+
+- Keyed **mutations** carry `clientId` (random 64-bit per client instance) and a **per-(client, key) sequence**. That adds 8 bytes
+  plus a varint, on keyed mutations of replicated units only. Reads and subscriptions use a separate, non-sequenced request id, so
+  a read served by a follower never leaves a gap in the mutation sequence.
+- **Contiguous frontiers.** The leader applies a client's requests for a key in sequence order:
+  - An early arrival waits briefly for the gap.
+  - Gaps are rare because requests travel in order over one TCP connection; only reconnects and replay reorder them, and replay
+    is sent in order.
+
+  The applied, committed (watermark) and client-received frontiers are all contiguous prefixes. Out-of-order acknowledgements
+  are tracked sparsely beyond them.
+- **Dedup table**: per `(clientId, key)`, the contiguous applied prefix plus the stored results of `[Durable]` calls the client has
+  not yet acknowledged. It lives in the replicated state cut (6.1 step 3) and survives elections and snapshots.
+- **Scope of exactly-once**: effects on the grain's replicated state. The rest is handled as follows:
+  - **Calls from a grain to another grain**: the calling grain is itself a client. Its client id is derived from
+    `(unit, key)`, and its per-target sequence counters live in its replicated `TState`. A re-execution after failover starts from
+    the committed counters, so it reuses the same sequences and the target deduplicates them. Distinct parent keys never collide.
+  - **External side effects** (payments, third-party APIs) use `ctx.RequestId` as an idempotency key with the external system.
+    The alternative is a committed outbox: the entry records the intent and a delivery worker sends it idempotently. Otherwise
+    they are outside the guarantee.
+
+### 6.6 Watermark and client replay
+
+Games already keep unconfirmed inputs for client-side prediction. Here the trusted backend caller keeps unconfirmed **requests**
+for the same reason, availability:
+- **Watermark.** Every keyed response carries it: the contiguous prefix of this `(client, key)`'s sequences committed in the
+  partition log. It is a varint of a few bytes. It is a log fact, so it survives leader changes; a new leader computes it from the
+  log, not from fresh counters.
+- **Client buffer.** The client keeps the already-serialized bytes of requests above the watermark (typically one batch,
+  sub-millisecond) and drops them as the watermark advances.
+- **Replay.** After a failover the client resends, in order and before new calls, every request above the new leader's
+  watermark, with the same ids. The leader deduplicates what is committed and executes the rest.
+- **Input operations return no value** (4), so the client holds no tentative result that could differ after re-execution.
+  `[Durable]` results are committed before the client sees them. The only visible effect of re-execution is through streams and
+  reads, covered by `Rewind` (6.9).
+- **What can still be lost.** An input is lost only if the leader and the issuing client both fail before it commits.
+
+### 6.7 What the client sees
+
+1. The client keeps a cached leader per partition. A call fails over when:
+   - the connection drops,
+   - the call times out, or
+   - the host answers `NotLeader(hint)`.
+2. It then tries the hinted host, or the partition's replicas in rank order. A host in an election answers
+   `Electing(retryAfterMs)`, so the client waits that long instead of polling.
+3. Calls to the partition are queued; the replay (6.6) goes first.
+4. The `Failover` event is raised. Application code awaiting a call just sees it complete, unless the move exceeds that call's
+   timeout.
+
+`NotLeader`, `Electing` and `Rewind` are new response statuses. They are known at compile time, sent only on keyed operations,
+and need no handshake.
+
+### 6.8 Planned handoff
+
+Planned handoff is Raft leadership transfer, done per partition before a host stops:
+1. The leader **relinquishes its lease**: it stops publishing replies and lease reads, fences in-flight invocations (6.1 step 7)
+   and queues new requests.
+2. It replicates until the target's log matches.
+3. It sends `TimeoutNow`; the target wins the next term immediately.
+4. It answers the queued calls with `NotLeader(target)`.
+
+If the leader crashes mid-transfer, this falls back to a normal election plus client replay. In the failure-free path nothing is
+lost and nothing is replayed. The pause is about one round trip, since committed state is already on the target. Partitions are
+moved in batches. Most real downtime is planned, which is why this matters most.
+
+### 6.9 Streams (subscriptions)
+
+- A `[GrainKey]` stream is a **subscription to the key's event log**. It does not hold the key's turn; operations append events
+  under the turn. A room's subscription therefore never blocks writes to the room. This differs from G1's "a stream holds the turn"
+  (my call, for rooms).
+- Events carry the position `(term, index, ordinal)`: one log entry can hold several calls and events, and the ordinal tells them
+  apart. The leader keeps a bounded window of recent events in the replicated state.
+- On failover, the subscriber resubscribes with the last position it saw:
+  - The new leader continues from there.
+  - If the subscriber saw events from uncommitted entries that the new leader never had, it first receives `Rewind(toPosition)`.
+    This is rollback-netcode semantics.
+- Events marked as coming from committed entries only (an attribute option) are never rewound, at a delay of one commit.
+
+### 6.10 Witness for `R = 2`
+
+- A witness host (`"Witness": true`) votes in elections but stores no data.
+- Data acknowledgements and the watermark require **both** data replicas. The witness never counts toward commit, so it cannot
+  advance durability.
+- Consequence, documented:
+  - With one data replica down, an **existing** leader keeps serving linearizable reads.
+  - A **replacement** leader cannot serve them, because it can't commit its first entry without the other data replica.
+  - `[Durable]` writes and the watermark stall until the replica returns.
+  - `[ReadOnly]` stale reads stay available.
+
+### 6.11 Determinism support
+
+- `ctx.Clock` is the timestamp the leader stamps into the entry. `ctx.Random` is seeded from `(key, entry index)`.
+- In `Replication = Log` units, the generator flags `DateTime.Now`, `Random.Shared`, `Guid.NewGuid`, `Stopwatch` and I/O calls in
+  handler bodies. This is syntactic and catches the common cases, not all of them.
+
+### 6.12 Read-only operations
+
+- `[ReadOnly(MaxStalenessMs)]` reads may be served by any replica whose applied state is at most that old, measured against the
+  leader's timestamps carried in heartbeats. They stay available during elections.
+- Without the attribute, a read goes to the leaseholder, which serves only after its applied index reaches the commit index of its
+  term (linearizable).
+
+## 7. Costs
+
+| Where | Cost |
+|---|---|
+| Non-keyed operations; `Replicas = 1` units | None (anti-goal) |
+| Keyed call on the leader | Activation lookup + turn (G1) + dedup check + lease check at reply + append to the partition batch |
+| Serialization | Once per key per batch (coalesced). `Log` mode: none |
+| `[Durable]` call | + one commit round trip to the nearest majority (in-datacenter, ~50-200 µs) |
+| Wire, keyed requests of replicated units | + 8 B client id + varint sequence; responses + varint watermark |
+| Host-to-host | Batched appends + one coalesced heartbeat per host pair per heartbeat interval |
+| Memory | `R` serialized copies of each key's state (followers hold bytes only); dedup results of unacknowledged durable calls; event window per subscribed key; client buffer of unconfirmed requests |
+| Failover time | Election timeout (~1 s) + one round trip; deserialization is lazy, per key |
+
+## 8. Limits (stated, not hidden)
+
+- **Majority of a partition's replicas lost** (2 of 3), for example a whole zone when replicas aren't spread across zones: the
+  partition is unavailable until enough of them return.
+- **Memory-only state (default)** is lost if a majority of a partition's replicas lose memory before repair. For example, 2 of 3
+  crash before the first restarted one has caught up. A restarted replica keeps its persisted Raft hard state and rejoins as a
+  **learner**: it does not count toward commit until it is caught up. Unrepaired replicas count as unavailable.
+- **Whole-cluster restart** loses memory-only state. Compile-time option `Durability = LocalLog` adds an append-only log per host
+  with group commit, so state survives restarts. It costs an fsync per batch on durable commits. G3 (an external snapshot store)
+  is the alternative.
+- **Idle keys**: eviction drops the live object on the leader. The serialized state stays in the partition, so nothing is lost.
+  To remove a key's state, an explicit `[Deactivate]` operation does it, or G3 moves it to the store.
+- **Leader and issuing client lost together**: that client's uncommitted inputs are lost.
+- **Clocks**: lease safety assumes monotonic clock rates drift by less than `MaxDrift` (for example 1%). Wall-clock
+  synchronization is not required.
+- **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).
+- **Host-list changes** need Raft membership change per affected partition: joint consensus or single-server changes, plus learner
+  catch-up. That is phase P4. Until then, changing the list is an orchestrated rolling operation.
+- Rebalancing by load, geo-replication and cross-partition transactions are not covered.
+
+## 9. Phases
+
+| Phase | Content | Proof |
+|---|---|---|
+| P1 (G1) | Single-host keyed activations, per-key turn, turn timeout (30 s default), self-call detection, opt-in `[Reentrant]`/`[Interleave]`, compile-time rules of 4 | Calls on one key never overlap; different keys run in parallel; eviction and recreation |
+| P2 | Partitions + rendezvous, Raft core (elections, PreVote/CheckQuorum, leases, snapshots, learner rejoin), State mode, `[Durable]`, ids/dedup/contiguous frontiers, watermark/replay, `NotLeader`/`Electing`, `Failover` event | Deterministic simulation + kill-the-leader test under load |
+| P3 | Leadership transfer (planned handoff), resumable subscriptions + `Rewind`, `[ReadOnly]` stale reads, Log mode + diagnostics, witness, `Durability = LocalLog` | Rolling restart under load: zero lost or duplicated writes |
+| P4 | Host-list changes (membership change, learners), zone-aware placement, G3 snapshots to an external store | Add/remove hosts under load |
+
+**Deterministic simulation testing** (FoundationDB/TigerBeetle style). The Raft core, dedup and watermark logic are a pure state
+machine over an injected clock and transport. One test drives thousands of seeded random schedules and replays any one exactly.
+The schedules include crashes, restarts with memory loss, pauses longer than the lease, partitions, delay, reordering and
+duplicated messages. Invariants checked at every step:
+1. At most one leader per term; no reply published outside a valid lease or outside its invocation's start term.
+2. Committed entries are never lost or changed while a majority keeps its data.
+3. Each request id is applied at most once.
+4. A watermark never covers an uncommitted request.
+5. With the client alive, every input it sent is eventually applied exactly once.
+
+The networked implementation wraps the same state machine.
+
+## 10. Decisions taken in this draft (my calls, open to change)
+
+- Multi-Raft over fixed partitions, instead of the first draft's home-made grant protocol.
+- Rendezvous hashing of partitions onto hosts, zone-aware.
+- Callers are trusted backend processes over mTLS; players go through a gateway.
+- Non-durable mutating operations return no value. Values come from `[Durable]` or `[ReadOnly]` operations.
+- `Replication = State`, coalesced, as the default. `Log` is opt-in.
+- Subscriptions don't hold the key's turn.
+- Idle eviction keeps serialized state in the partition; only `[Deactivate]` or G3 removes it.
+- Grain-to-grain calls carry derived request ids. External effects use idempotency keys or an outbox.
+- The Raft core is written in-house as a pure state machine, rather than taken from a library, so it can be simulated
+  deterministically and kept AOT-friendly. This is the biggest cost of the design.
+
+## 11. Questions for the user
+
+1. **Is the input/durable split right for your game?** Non-durable mutations return no value and are reliable through client
+   replay; operations that return values are `[Durable]` (purchases, rewards, trades) or `[ReadOnly]`.
+2. **Can the cluster lose all state on a full restart, or should `Durability = LocalLog` be the default?** It costs an fsync per
+   durable batch.
+3. **Is it acceptable to write and maintain our own Raft core,** to get deterministic simulation and keep everything
+   compile-time and AOT? The alternative is a library such as DotNext.Net.Cluster, which is less control and harder to simulate.
+4. **Should the client id travel on every keyed request (about 10 bytes), or once per connection?** Once per connection is close
+   to a handshake.
+5. **For two-host deployments, a witness (durable writes stall while a data replica is down), or reject `R = 2` at compile time?**
+
+## 12. Review findings and their fixes
+
+| Finding (rev. 1) | Fix (rev. 2) |
+|---|---|
+| Host-pair grants authorized stale per-key ownership after healing | Ownership is per partition through Raft terms. Heartbeats are only coalesced transport (5) |
+| Two candidates could both win with the same epoch | Raft votes: one per term per voter, bound to a candidate; PreVote (6.4) |
+| Delayed grants and paused invocations could overlap the takeover | Lease measured from the leader's send time; lease checked at reply publication (6.1, 6.3) |
+| "Longest tail" could pick a stale-epoch branch | Election restriction, truncation of conflicting suffixes, commit only current-term entries (6.4) |
+| Restarted replicas forgot promises and data | Restarted replicas rejoin as learners and wait an election timeout before voting; limits counted in 8 |
+| Highest sequence was not a safe dedup or durability frontier | Ordered application, contiguous frontiers, sparse acknowledgements (6.5) |
+| Coalesced state lacked an atomic dedup cut | One entry carries state + every call record + results (6.1) |
+| External effects were not exactly-once | Scope stated; derived ids for grain calls; idempotency key or outbox for external ones (6.5) |
+| A new leader could confirm a different tentative result | Input operations return no value; `[Durable]` results are committed before reply; the watermark is a log fact (4, 6.6) |
+| Handoff had no crash-safe completion point | Raft leadership transfer; a crash falls back to election + replay (6.8) |
+| The witness could advance durability | The witness votes only; commit and watermark need both data replicas; stall documented (6.10) |
+
+Second review (rev. 2) and fixes:
+
+| Finding | Fix |
+|---|---|
+| An invocation that started before a lost-and-regained leadership could commit on stale reads | Invocations are fenced by start term; activations are discarded on losing leadership (6.1 step 7) |
+| A restarted voter could vote twice in one term | Raft hard state (`currentTerm`, `votedFor`) is always persisted, fsynced only on change (6.4) |
+| `TimeoutNow` could leave the old leader publishing lease reads | The leader relinquishes its lease and fences invocations before the transfer (6.8) |
+| The lease formula ignored drift on both sides | Formula `(1 − d)/(1 + d)` (6.3) |
+| Derived grain-call ids collided across parent keys | The calling grain is a client with id `(unit, key)` and replicated counters (6.5) |
+| Follower-served reads left gaps in the contiguous sequence | Sequences only for mutations; reads and subscriptions use separate ids (6.5) |
+| `(term, index)` could not identify individual events | Position `(term, index, ordinal)` (6.9) |
+| A replacement `R = 2` leader cannot serve linearizable reads | Documented (6.10) |
