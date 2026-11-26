@@ -1,0 +1,120 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
+
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+
+namespace LiteSpeedLink.Partials.Tests;
+
+/// <summary>
+/// Copia de <c>GeneratorHarness</c> (LiteSpeedLink.Tests) que ademas carga los parciales LSL de prueba (TestA, TestB,
+/// TestThrow) y anade a cada compilacion la fuente <c>PartialProbe</c> (marcadores y contadores). Los generadores de LSL los
+/// descubren entre los ensamblados cargados cuyo nombre empieza por <c>SourceCrafter.LiteSpeedLink.Partial</c>.
+/// </summary>
+static class PartialHarness
+{
+    internal sealed record Result(IReadOnlyDictionary<string, string> Sources, IReadOnlyList<Diagnostic> GeneratorDiagnostics, IReadOnlyList<Diagnostic> CompilationDiagnostics)
+    {
+        internal IEnumerable<Diagnostic> All => GeneratorDiagnostics.Concat(CompilationDiagnostics);
+
+        internal IReadOnlyList<Diagnostic> Errors => [.. All.Where(d => d.Severity == DiagnosticSeverity.Error)];
+
+        internal bool HasDiagnostic(string id) => All.Any(d => d.Id == id);
+
+        /// <summary>El host generado (<c>*.host.g.cs</c>); falla si no hay exactamente uno.</summary>
+        internal string Host => Sources.Single(s => s.Key.Contains(".host")).Value;
+    }
+
+    internal static string Meta(string key) =>
+        typeof(PartialHarness).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().First(a => a.Key == key).Value!;
+
+    internal static readonly string ProbeSource = ReadProbe();
+
+    static string ReadProbe()
+    {
+        using var stream = typeof(PartialHarness).Assembly.GetManifestResourceStream("PartialProbe.cs")!;
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    static readonly Lazy<IIncrementalGenerator> Generator = new(() =>
+    {
+        Assembly.LoadFrom(Meta("LslServerPartial"));
+        Assembly.LoadFrom(Meta("LslClientPartial"));
+        Assembly.LoadFrom(Meta("TestPartialA"));
+        Assembly.LoadFrom(Meta("TestPartialB"));
+        Assembly.LoadFrom(Meta("TestPartialThrow"));
+
+        var type = Assembly.LoadFrom(Meta("DiGenerator")).GetTypes()
+            .First(t => typeof(IIncrementalGenerator).IsAssignableFrom(t) && !t.IsAbstract);
+
+        return (IIncrementalGenerator)Activator.CreateInstance(type)!;
+    });
+
+    static readonly Lazy<IReadOnlyList<MetadataReference>> References = new(() =>
+    {
+        List<MetadataReference> refs = [];
+
+        foreach (var dll in Directory.EnumerateFiles(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "*.dll"))
+        {
+            // El directorio compartido mezcla ensamblados nativos sin metadatos.
+            try { refs.Add(MetadataReference.CreateFromFile(dll)); } catch (Exception) { }
+        }
+
+        foreach (var name in (string[])["LiteSpeedLink.Abstractions", "SourceCrafter.LiteSpeedLink.Core", "SourceCrafter.LiteSpeedLink.Server", "SourceCrafter.LiteSpeedLink.Client",
+            "SourceCrafter.LiteSpeedLink.Hosting", "Microsoft.Extensions.Hosting.Abstractions", "Microsoft.Extensions.DependencyInjection.Abstractions",
+            "SourceCrafter.DependencyInjection.Metadata", "MemoryPack.Core", "SourceCrafter.DependencyInjection.MsConfiguration.Metadata",
+            "Microsoft.Extensions.Configuration", "Microsoft.Extensions.Configuration.Abstractions", "Microsoft.Extensions.Configuration.Binder",
+            "Microsoft.Extensions.Configuration.Json", "Microsoft.Extensions.Configuration.FileExtensions", "Microsoft.Extensions.Primitives"])
+            refs.Add(MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")));
+
+        return refs;
+    });
+
+    static readonly CSharpParseOptions ParseOptions = new CSharpParseOptions(LanguageVersion.Preview)
+        .WithFeatures([new KeyValuePair<string, string>("InterceptorsNamespaces", "Probe")]);
+
+    const string GlobalUsings = "global using System; global using System.Threading; global using System.Threading.Tasks; global using System.Collections.Generic;";
+
+    internal static Result Run(string source, IReadOnlyDictionary<string, string>? globalOptions = null)
+    {
+        var compilation = CSharpCompilation.Create(
+            "Probe",
+            [
+                CSharpSyntaxTree.ParseText(source, ParseOptions, "Probe.cs"),
+                CSharpSyntaxTree.ParseText(GlobalUsings, ParseOptions, "Usings.cs"),
+                CSharpSyntaxTree.ParseText(ProbeSource, ParseOptions, "PartialProbe.cs"),
+            ],
+            References.Value,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true));
+
+        var driver = CSharpGeneratorDriver.Create([Generator.Value.AsSourceGenerator()], parseOptions: ParseOptions,
+                optionsProvider: globalOptions is null ? null : new Options(globalOptions))
+            .RunGeneratorsAndUpdateCompilation(compilation, out var output, out _);
+
+        var run = driver.GetRunResult();
+
+        return new(
+            run.GeneratedTrees.ToDictionary(t => Path.GetFileName(t.FilePath), t => t.GetText().ToString()),
+            [.. run.Diagnostics],
+            [.. output.GetDiagnostics().Where(d => d.Id != "CS0009")]);
+    }
+
+    /// <summary>Equivale a las lineas <c>build_property.*</c> del editorconfig global de MSBuild.</summary>
+    sealed class Options(IReadOnlyDictionary<string, string> values) : AnalyzerConfigOptionsProvider
+    {
+        sealed class Set(IReadOnlyDictionary<string, string> values) : AnalyzerConfigOptions
+        {
+            public override bool TryGetValue(string key, [NotNullWhen(true)] out string? value) => values.TryGetValue(key, out value);
+        }
+
+        static readonly Set Empty = new(new Dictionary<string, string>());
+
+        public override AnalyzerConfigOptions GlobalOptions { get; } = new Set(values);
+
+        public override AnalyzerConfigOptions GetOptions(SyntaxTree tree) => Empty;
+
+        public override AnalyzerConfigOptions GetOptions(AdditionalText textFile) => Empty;
+    }
+}

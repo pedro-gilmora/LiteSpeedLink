@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 
 using System;
@@ -26,6 +27,7 @@ public partial class ServiceHandlersGenerator
         int tls,
         int check,
         int maxAmplification,
+        AspectChain aspects,
         CancellationToken cancelToken)
     {
         var compilation = container.Compilation;
@@ -275,6 +277,14 @@ public partial class ServiceHandlersGenerator
                     globalizedMethodName = method.GlobalNamespaced;
 
                 var serviceId = GetServiceId(globalizedMethodName);
+
+                // Descriptor de la operacion para los escritores de parciales LSL: solo se construye si alguno intercepta.
+                object?[]? opRow = null;
+                object?[] OpRow() => opRow ??= LslCodec.Encode(DescribeOperation(DescribeUnit(exportType, dependency, null, null), method, serviceId,
+                    p => p.Type.GlobalNamespaced != cancelTokenFullTypeName
+                        && !p.GetAttributes().Any(a => TryResolveAnnotatedParameter(services, a, p, out _))
+                        && !(isMsLoggerInstalled && p.Type is INamedTypeSymbol { IsGenericType: true }
+                            && p.Type.GlobalNonGenericNamespace == "global::Microsoft.Extensions.Logging.ILogger")));
 
 
 
@@ -548,6 +558,17 @@ public partial class ServiceHandlersGenerator
 
                 if (serverCache != null && (applyPreStages != null || typedKey)) OpenServerCache(hostCode, opSuffix, typedKey ? serverKey!.Expr : "__context.Body");
 
+                // WriteBeforeCall: tras ambito, lectura, processors y consulta de cache; antes del middleware y fuera del reintento.
+                // En el cuerpo del manejador siempre se puede esperar (EndOperation lo vuelve async); no cambia mwAsync.
+                if (aspects.Intercepts((int)HostAspect.BeforeCall))
+                {
+                    int beforeCall = hostCode.Line().Length;
+
+                    aspects.Write((int)HostAspect.BeforeCall, hostCode, OpRow(), new EmissionContext("", false, true, false, "__token", null), static _ => { }, methodLocation);
+
+                    if (hostCode.Length > beforeCall) hostCode.Blank();
+                }
+
                 var serverRetry = GetRetry(method, true);
                 ReportRetryDiagnostics(method, contribution);
                 ReportCacheKeyIgnored(method, contribution);
@@ -560,11 +581,20 @@ public partial class ServiceHandlersGenerator
 
                 if (isAwaitable) hostCode.Append("await ");
 
-                if (dependencyIsAsync) hostCode.Append("(await ");
+                // WriteResolution: la expresion entera, con el (await ...) si la unidad se resuelve async; dentro de la lambda del
+                // middleware si hay cadena (sus capturas se anaden a las de la lambda).
+                var resolutionSelf = provider.Length > 0 ? provider : self;
+                IReadOnlyList<string> resolutionCaptures = aspects.Write((int)HostAspect.Resolution, hostCode, aspects.Intercepts((int)HostAspect.Resolution) ? OpRow() : [],
+                    new EmissionContext(resolutionSelf, chain is { Count: > 0 }, mwAsync || chain is null, false, "__token", null),
+                    code =>
+                    {
+                        if (dependencyIsAsync) code.Append("(await ");
 
-                AppendResolution(hostCode, dependency, provider.Length > 0 ? provider : self);
+                        AppendResolution(code, dependency, resolutionSelf);
 
-                if (dependencyIsAsync) hostCode.Append(".ConfigureAwait(false))");
+                        if (dependencyIsAsync) code.Append(".ConfigureAwait(false))");
+                    },
+                    methodLocation);
 
                 hostCode.Append('.').Append(methodName).Parens(invokeParams).Append(isAwaitable ? ".ConfigureAwait(false)" : null);
 
@@ -581,6 +611,9 @@ public partial class ServiceHandlersGenerator
                         && !p.GetAttributes().Any(a => TryResolveAnnotatedParameter(services, a, p, out _))
                         && p.Type.GlobalNonGenericNamespace != "global::Microsoft.Extensions.Logging.ILogger");
                     captures.AddRange(refs.Select(p => (p.Name, p.Name)));
+
+                    foreach (var name in resolutionCaptures)
+                        if ((name == "__host" ? ("this", "__host") : (name, name)) is var capture && !captures.Contains(capture)) captures.Add(capture);
 
                     EmitCall(hostCode, serverRetry, call, returnsType ? "___result" : null, "__token", mwAsync,
                         (isAwaitable ? awaitedType! : method.ReturnType).GlobalNamespaced, chain, captures,

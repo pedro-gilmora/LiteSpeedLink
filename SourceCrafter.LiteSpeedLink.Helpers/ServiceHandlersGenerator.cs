@@ -1,10 +1,12 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -73,6 +75,22 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         return ((value, _) = (true, value)).Item2;
     }
 
+    internal static readonly DiagnosticDescriptor WriterThrew = new(
+        "SCLSL028",
+        "LSL partial writer failed",
+        "'{0}' threw in {1} for {2}: {3}",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
+        true);
+
+    internal static readonly DiagnosticDescriptor WriterNotBound = new(
+        "SCLSL029",
+        "LSL partial writer can't be bound",
+        "'{0}' derives from an LSL writer base but can't be constructed or bound: {1}",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
+        true);
+
     public override void AnalyzeContainer(
         ServiceProviderInfo container,
         PartialContribution contribution,
@@ -95,7 +113,10 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                 if (clientConnection == 3 && tls == TlsNone)
                     contribution.ReportDiagnostic(Diagnostic.Create(QuicWithoutTls, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
                 else
-                    GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, cancelToken);
+                {
+                    var aspects = AspectChain.Create(DescribeContainer(container, PartialSide.Client, clientConnection, isLocal, tls, check), contribution);
+                    GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, aspects, cancelToken);
+                }
             }
 #else
             if (TryGetConnectionType(container.ContainerType, ServiceHostAttr, out var hostConnection, out var tls, out var check, out var maxAmplification, out var allowUntrustedPeers))
@@ -112,7 +133,8 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     else if (hostConnection == 2 && tls == TlsDefault)
                         contribution.ReportDiagnostic(Diagnostic.Create(PlaintextTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
 
-                    GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification, cancelToken);
+                    GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification,
+                        AspectChain.Create(DescribeContainer(container, PartialSide.Host, hostConnection, isLocal, tls, check), contribution), cancelToken);
                 }
             }
 #endif
@@ -380,5 +402,61 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         }
 
         return map;
+    }
+
+    /// <summary>Descriptor del contenedor para los escritores de los parciales LSL (transporte ya resuelto si era <c>Local</c>).</summary>
+    private static ContainerDescriptor DescribeContainer(ServiceProviderInfo container, PartialSide side, int connectionType, bool isLocal, int tls, int check)
+    {
+        var transport = connectionType switch
+        {
+            1 => LslTransport.Udp,
+            2 => LslTransport.Tcp,
+            3 => LslTransport.Quic,
+            UdsConnection => LslTransport.Uds,
+            _ => LslTransport.Memory
+        };
+
+        var services = ImmutableArray.CreateBuilder<ServiceDescriptor>(container.Services.Count);
+
+        foreach (var service in container.Services) services.Add(DescribeService(service));
+
+        return new(side, container.Namespace, container.ClassName, container.ContainerFullTypeName, container.ContainerType, container.Compilation,
+            container.GlobalOptions, transport, isLocal, tls, check,
+            side is PartialSide.Client ? "global::SourceCrafter.LiteSpeedLink.Client." + transport + "Connection" : null,
+            services.MoveToImmutable());
+    }
+
+    private static ServiceDescriptor DescribeService(ServiceInfo service) =>
+        new(DescribeType(service.ExportTypeFullName, service.ExportType), DescribeType(service.ImplTypeFullName, service.ImplType), service.Key,
+            (LslLifetime)(byte)service.Lifetime, (LslAsyncKind)(byte)service.AsyncKind, service.MemberName, service.MemberIsMethodShaped);
+
+    private static TypeDescriptor DescribeType(ITypeSymbol type) => DescribeType(type.GlobalNamespaced, type);
+
+    private static TypeDescriptor DescribeType(string fullName, ITypeSymbol? type) =>
+        new(fullName, type, type?.TypeKind ?? TypeKind.Unknown, type?.IsRecord ?? false, type?.IsValueType ?? false,
+            type is { NullableAnnotation: NullableAnnotation.Annotated } or INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T });
+
+    /// <summary>Unidad de un contrato; <paramref name="name"/> es el del contrato sin la <c>I</c> inicial.</summary>
+    private static UnitDescriptor DescribeUnit(ITypeSymbol contract, ServiceInfo? service, string? propertyName, string? clientClassName)
+    {
+        var name = contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
+
+        return new(DescribeType(contract), name, service is null ? null : DescribeService(service), propertyName, clientClassName);
+    }
+
+    /// <param name="onWire">Si este lado envia/lee el parametro, con la misma regla que ya aplica su generador.</param>
+    private static OperationDescriptor DescribeOperation(in UnitDescriptor unit, IMethodSymbol method, long opId, Func<IParameterSymbol, bool> onWire)
+    {
+        bool isAwaitable = method.ReturnType.TryGetAsyncType(out var awaitedType, out var awaitedHasRet, out _),
+            returnsType = isAwaitable ? awaitedHasRet : !method.ReturnsVoid;
+
+        var parameters = ImmutableArray.CreateBuilder<ParameterDescriptor>(method.Parameters.Length);
+
+        foreach (var p in method.Parameters) parameters.Add(new(p.Name, DescribeType(p.Type), p.RefKind, onWire(p)));
+
+        return new(unit, opId, method.NameOnly, method, parameters.MoveToImmutable(),
+            DescribeType(isAwaitable && awaitedHasRet ? awaitedType : method.ReturnType),
+            IsStream(method.ReturnType) ? OperationShape.Stream : returnsType ? OperationShape.Unary : OperationShape.Void,
+            isAwaitable);
     }
 }

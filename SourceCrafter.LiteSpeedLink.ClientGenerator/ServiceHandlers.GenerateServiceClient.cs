@@ -28,6 +28,7 @@ public partial class ServiceHandlersGenerator
         bool isLocal,
         int tls,
         int check,
+        SourceCrafter.LiteSpeedLink.Generation.AspectChain aspects,
         System.Threading.CancellationToken cancellationToken)
     {
         var compilation = container.Compilation;

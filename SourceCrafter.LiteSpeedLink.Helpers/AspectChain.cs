@@ -1,0 +1,182 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using SourceCrafter.DependencyInjection.Generation;
+
+namespace SourceCrafter.LiteSpeedLink.Generation;
+
+/// <summary>
+/// Cadena de escritores de un contenedor (un lado). Cada aspecto se compone de dentro afuera: el primer escritor (menor
+/// <c>Priority</c>) queda justo encima del codigo de LSL y su <c>base</c> lo escribe; cada siguiente envuelve al anterior.
+///
+/// <para>
+/// Sin ningun escritor que sobrescriba el aspecto, LSL escribe directo en su builder (sin pasar por texto): la salida es
+/// identica a la de hoy. Con escritores, la capa inferior se renderiza a profundidad 0 como mucho una vez (tiene efectos:
+/// miembros auxiliares, flags) y el texto final se anade con el builder de LSL, que lo sangra.
+/// </para>
+/// </summary>
+internal sealed class AspectChain
+{
+    internal static readonly AspectChain Empty = new(PartialSide.Host, [], [], null!, null, "");
+
+    private readonly PartialSide side;
+    private readonly WriterBinding[] bindings;
+    private readonly object[] instances;
+    private readonly PartialContribution contribution;
+    private readonly object?[]? containerRow;
+    private readonly string containerName;
+
+    private AspectChain(PartialSide side, WriterBinding[] bindings, object[] instances, PartialContribution contribution, object?[]? containerRow, string containerName)
+    {
+        this.side = side;
+        this.bindings = bindings;
+        this.instances = instances;
+        this.contribution = contribution;
+        this.containerRow = containerRow;
+        this.containerName = containerName;
+    }
+
+    /// <summary>
+    /// SCLSL029 por cada tipo que no se pudo enlazar; instancia los escritores del lado del contenedor, ejecuta su
+    /// <c>OnContainer</c> y reenvia archivos, diagnosticos y liberadores a <paramref name="contribution"/>. Un escritor
+    /// que falla aqui (SCLSL028) queda fuera de la cadena de este contenedor.
+    /// </summary>
+    internal static AspectChain Create(in ContainerDescriptor c, PartialContribution contribution)
+    {
+        var location = c.Symbol.Locations.FirstOrDefault();
+
+        foreach (var (typeName, reason) in LslPartialRegistry.Failures)
+            contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterNotBound, location, typeName, reason));
+
+        List<WriterBinding> bindings = [];
+        List<object> instances = [];
+        object?[]? row = null;
+
+        foreach (var binding in LslPartialRegistry.Writers)
+        {
+            if (binding.Side != c.Side) continue;
+
+            object instance;
+
+            try
+            {
+                instance = binding.Create();
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterNotBound, location, binding.TypeName, Unwrap(e).Message));
+                continue;
+            }
+
+            try
+            {
+                if (binding.OverridesOnContainer)
+                    Forward(binding.OnContainer(instance, row ??= LslCodec.Encode(c)), contribution);
+
+                bindings.Add(binding);
+                instances.Add(instance);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterThrew, location,
+                    binding.TypeName, nameof(LslWriterBase.OnContainer), c.ClassName, Unwrap(e).Message));
+            }
+        }
+
+        return bindings.Count == 0
+            ? Empty
+            : new(c.Side, [.. bindings], [.. instances], contribution, row ?? LslCodec.Encode(c), c.ClassName);
+    }
+
+    private static void Forward(object?[][] rows, PartialContribution contribution)
+    {
+        foreach (var r in rows)
+        {
+            switch (r)
+            {
+                case ["file", string name, string code]: contribution.AddSource(name, code); break;
+                case ["diagnostic", Diagnostic d]: contribution.ReportDiagnostic(d); break;
+                case ["disposer", string member, string kind]: contribution.AddDisposer(member, (PartialDisposability)byte.Parse(kind)); break;
+            }
+        }
+    }
+
+    /// <summary>Algun escritor sobrescribe <paramref name="aspect"/>.</summary>
+    internal bool Intercepts(int aspect)
+    {
+        foreach (var b in bindings)
+            if (b.Overrides(aspect)) return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Escribe <paramref name="aspect"/> en <paramref name="target"/>: directo con <paramref name="lower"/> si nadie lo
+    /// sobrescribe; si no, compone los escritores (interior a exterior) y anade el texto del exterior. Un escritor que lanza
+    /// da SCLSL028 y su capa se salta (se usa el texto de la inferior). Devuelve las capturas pedidas (union, en orden).
+    /// </summary>
+    /// <param name="descriptor">Fila del objetivo (<see cref="LslCodec"/>): operacion, unidad, o <c>null</c> en los aspectos de contenedor.</param>
+    internal IReadOnlyList<string> Write(int aspect, CodeBuilder target, object?[] descriptor, in EmissionContext ctx, Action<CodeBuilder> lower, Location? location)
+    {
+        if (!Intercepts(aspect))
+        {
+            lower(target);
+            return [];
+        }
+
+        string? lowerText = null;
+        Func<string> current = () => lowerText ??= Render(lower);
+        List<string> captures = [];
+        object?[] row = [containerRow, descriptor];
+        var context = LslCodec.Encode(ctx);
+
+        for (var i = 0; i < bindings.Length; i++)
+        {
+            if (!bindings[i].Overrides(aspect)) continue;
+
+            var (binding, instance, below) = (bindings[i], instances[i], current);
+            string? text = null;
+
+            current = () =>
+            {
+                if (text != null) return text;
+
+                try
+                {
+                    text = binding.Write(instance, aspect, row, context, below, captures);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterThrew, location,
+                        binding.TypeName, AspectName(aspect), TargetName(aspect, descriptor), Unwrap(e).Message));
+                    text = below();
+                }
+
+                return text;
+            };
+        }
+
+        target.Append(current());
+        return captures;
+    }
+
+    private static string Render(Action<CodeBuilder> lower)
+    {
+        CodeBuilder code = new();
+        lower(code);
+        return code.ToString();
+    }
+
+    private string AspectName(int aspect) => side is PartialSide.Host ? ((HostAspect)aspect).ToString() : ((ClientAspect)aspect).ToString();
+
+    /// <summary>Operacion (<c>Unidad.Metodo</c>), unidad o contenedor, segun la fila del objetivo.</summary>
+    private string TargetName(int aspect, object?[]? descriptor) => descriptor switch
+    {
+        [object?[] unit, _, string method, ..] when unit is [_, string unitName, ..] => unitName + "." + method,
+        [_, string unitName, ..] when side is PartialSide.Client && aspect == (int)ClientAspect.UnitAccessor => unitName,
+        _ => containerName
+    };
+
+    private static Exception Unwrap(Exception e) => e is System.Reflection.TargetInvocationException { InnerException: { } inner } ? inner : e;
+}

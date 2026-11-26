@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
+
+namespace SourceCrafter.LiteSpeedLink.Generation;
+
+/// <summary>
+/// Registro de los escritores de los parciales LSL: ensamblados cargados cuyo nombre empieza por
+/// <c>SourceCrafter.LiteSpeedLink.Partial</c>. Espejo del <c>PartialGeneratorRegistry</c> de DI: sin E/S (RS1035), se
+/// mira lo que el anfitrion ya cargo, en todos los contextos de carga, y se vuelve a barrer mientras cambie el conteo
+/// (Roslyn carga los analizadores de forma perezosa).
+///
+/// <para>
+/// El enlace es por nombre completo y reflexion: el contrato del parcial es su propia copia, con otros <see cref="Type"/>.
+/// Un tipo que deriva de un escritor base pero no se puede construir ni enlazar queda en <see cref="Failures"/>
+/// (SCLSL029 en cada contenedor), nunca se ignora en silencio.
+/// </para>
+/// </summary>
+internal static class LslPartialRegistry
+{
+    internal const string PartialAssemblyPrefix = "SourceCrafter.LiteSpeedLink.Partial";
+
+    private static readonly object gate = new();
+    private static WriterBinding[] writers = [];
+    private static (string TypeName, string Reason)[] failures = [];
+    private static int scannedAssemblies = -1;
+
+    /// <summary>Escritores enlazados de ambos lados, por <c>Priority</c> ascendente y nombre de tipo.</summary>
+    internal static IReadOnlyList<WriterBinding> Writers
+    {
+        get { Scan(); return writers; }
+    }
+
+    internal static IReadOnlyList<(string TypeName, string Reason)> Failures
+    {
+        get { Scan(); return failures; }
+    }
+
+    private static void Scan()
+    {
+        lock (gate)
+        {
+            var loaded = EnumerateCandidates().ToArray();
+
+            if (loaded.Length == scannedAssemblies) return;
+
+            scannedAssemblies = loaded.Length;
+            (writers, failures) = Discover(loaded);
+        }
+    }
+
+    private static IEnumerable<Assembly> EnumerateCandidates()
+    {
+        foreach (var context in AssemblyLoadContext.All)
+            foreach (var assembly in context.Assemblies)
+                if (assembly.GetName().Name is { } name && name.StartsWith(PartialAssemblyPrefix, StringComparison.Ordinal))
+                    yield return assembly;
+    }
+
+    private static (WriterBinding[], (string, string)[]) Discover(Assembly[] loaded)
+    {
+        List<WriterBinding> bound = [];
+        List<(string, string)> failed = [];
+        // El mismo parcial puede estar cargado varias veces (copia en sombra, un contexto por directorio): una sola vez por tipo.
+        HashSet<string> seen = new(StringComparer.Ordinal);
+
+        foreach (var assembly in loaded)
+        {
+            foreach (var type in GetLoadableTypes(assembly))
+            {
+                if (type is not { IsClass: true, IsAbstract: false, IsPublic: true } || WriterSide(type) is not { } side) continue;
+
+                var typeName = type.FullName ?? type.Name;
+
+                if (!seen.Add(typeName)) continue;
+
+                try
+                {
+                    bound.Add(WriterBinding.Bind(type, side));
+                }
+                catch (Exception e)
+                {
+                    failed.Add((typeName, (e as TargetInvocationException)?.InnerException?.Message ?? e.Message));
+                }
+            }
+        }
+
+        // El desempate por nombre evita que el orden de carga (que Roslyn no garantiza) se cuele en el codigo emitido.
+        return ([.. bound.OrderBy(b => b.Priority).ThenBy(b => b.TypeName, StringComparer.Ordinal)], [.. failed]);
+    }
+
+    private static PartialSide? WriterSide(Type type)
+    {
+        for (var t = type.BaseType; t != null; t = t.BaseType)
+        {
+            if (t.FullName == typeof(LslHostWriter).FullName) return PartialSide.Host;
+            if (t.FullName == typeof(LslClientWriter).FullName) return PartialSide.Client;
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException e)
+        {
+            return e.Types.OfType<Type>();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+}
+
+/// <summary>
+/// Un tipo escritor enlazado: sus entradas de frontera (<c>__Write</c>, <c>__OnContainer</c> de su copia de
+/// <see cref="LslWriterBase"/>) como delegados sobre tipos BCL, y los aspectos que sobrescribe.
+/// </summary>
+internal sealed class WriterBinding
+{
+    private readonly Func<object> create;
+    private readonly bool[] overrides;
+    private readonly Func<object, int, object?[], object?[], Func<string>, List<string>, string> write;
+    private readonly Func<object, object?[], object?[][]> onContainer;
+
+    private WriterBinding(string typeName, PartialSide side, int priority, Func<object> create, bool[] overrides, bool overridesOnContainer,
+        Func<object, int, object?[], object?[], Func<string>, List<string>, string> write, Func<object, object?[], object?[][]> onContainer)
+    {
+        TypeName = typeName;
+        Side = side;
+        Priority = priority;
+        this.create = create;
+        this.overrides = overrides;
+        OverridesOnContainer = overridesOnContainer;
+        this.write = write;
+        this.onContainer = onContainer;
+    }
+
+    internal string TypeName { get; }
+
+    internal PartialSide Side { get; }
+
+    internal int Priority { get; }
+
+    internal bool OverridesOnContainer { get; }
+
+    internal bool Overrides(int aspect) => aspect >= 0 && aspect < overrides.Length && overrides[aspect];
+
+    /// <summary>Una instancia por contenedor y pasada: el escritor puede guardar estado sin bloqueos.</summary>
+    internal object Create() => create();
+
+    internal string Write(object w, int aspect, object?[] d, object?[] ctx, Func<string> lower, List<string> captures) =>
+        write(w, aspect, d, ctx, lower, captures);
+
+    internal object?[][] OnContainer(object w, object?[] c) => onContainer(w, c);
+
+    /// <summary>Enlaza <paramref name="type"/> o lanza con el motivo (SCLSL029).</summary>
+    internal static WriterBinding Bind(Type type, PartialSide side)
+    {
+        var baseName = typeof(LslWriterBase).FullName;
+        var writerBase = type.BaseType;
+
+        while (writerBase != null && writerBase.FullName != baseName) writerBase = writerBase.BaseType;
+
+        if (writerBase is null) throw new InvalidOperationException("it doesn't derive from " + baseName);
+
+        var version = writerBase.GetField(nameof(LslWriterBase.ContractVersion), BindingFlags.Public | BindingFlags.Static)?.GetRawConstantValue();
+
+        if (version is not int v || v != LslWriterBase.ContractVersion)
+            throw new InvalidOperationException("it was built against LSL partial contract version " + (version ?? "?") + ", expected " + LslWriterBase.ContractVersion);
+
+        var ctor = type.GetConstructor(Type.EmptyTypes) ?? throw new InvalidOperationException("it has no public parameterless constructor");
+
+        var write = (Func<object, int, object?[], object?[], Func<string>, List<string>, string>)Entry(writerBase, nameof(LslWriterBase.__Write),
+            typeof(Func<object, int, object?[], object?[], Func<string>, List<string>, string>));
+        var onContainer = (Func<object, object?[], object?[][]>)Entry(writerBase, nameof(LslWriterBase.__OnContainer), typeof(Func<object, object?[], object?[][]>));
+
+        var sideBase = side is PartialSide.Host ? typeof(LslHostWriter).FullName : typeof(LslClientWriter).FullName;
+        var aspects = side is PartialSide.Host ? Enum.GetNames(typeof(HostAspect)) : Enum.GetNames(typeof(ClientAspect));
+        var overrides = new bool[aspects.Length];
+
+        for (var i = 0; i < aspects.Length; i++)
+            overrides[i] = type.GetMethod("Write" + aspects[i], BindingFlags.Public | BindingFlags.Instance) is not { } m
+                ? throw new InvalidOperationException("it has no Write" + aspects[i] + " aspect")
+                : m.DeclaringType?.FullName != sideBase;
+
+        var overridesOnContainer = type.GetMethod(nameof(LslWriterBase.OnContainer), BindingFlags.Public | BindingFlags.Instance)?.DeclaringType?.FullName != baseName;
+
+        object Create() => ctor.Invoke(null);
+
+        var priority = type.GetProperty(nameof(LslWriterBase.Priority), BindingFlags.Public | BindingFlags.Instance)?.GetValue(Create()) as int? ?? 0;
+
+        return new(type.FullName ?? type.Name, side, priority, Create, overrides, overridesOnContainer, write, onContainer);
+    }
+
+    private static Delegate Entry(Type writerBase, string name, Type delegateType) =>
+        writerBase.GetMethod(name, BindingFlags.Public | BindingFlags.Static)?.CreateDelegate(delegateType)
+            ?? throw new InvalidOperationException("its contract has no " + name + " entry");
+}

@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\TestPartials.props" />
+
+	<PropertyGroup>
+		<AssemblyName>SourceCrafter.LiteSpeedLink.Partial.TestA</AssemblyName>
+		<RootNamespace>SourceCrafter.LiteSpeedLink.Partial.TestA</RootNamespace>
+	</PropertyGroup>
+
+</Project>

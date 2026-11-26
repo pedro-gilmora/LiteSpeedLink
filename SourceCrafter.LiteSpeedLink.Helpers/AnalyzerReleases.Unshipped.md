@@ -17,3 +17,5 @@ SCLSL018 | LiteSpeedLink | Info | Cache key falls back to bytes
 SCLSL019 | LiteSpeedLink | Error | Invalid cache key
 SCLSL020 | LiteSpeedLink | Error | Invalid middleware
 SCLSL021 | LiteSpeedLink | Warning | Middleware ignored on streams
+SCLSL028 | SourceCrafter.LiteSpeedLink | Error | LSL partial writer failed
+SCLSL029 | SourceCrafter.LiteSpeedLink | Error | LSL partial writer can't be bound
