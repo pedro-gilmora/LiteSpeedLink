@@ -37,6 +37,7 @@
   <Folder Name="/Tests/">
     <Project Path="Application.Contracts/Application.Contracts.csproj" />
     <Project Path="LiteSpeedLink.Benchmarks/LiteSpeedLink.Benchmarks.csproj" />
+    <Project Path="LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj" />
     <Project Path="LiteSpeedLink.Partials.MismatchTests/LiteSpeedLink.Partials.MismatchTests.csproj" />
     <Project Path="LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj" />
     <Project Path="LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj" />
@@ -70,6 +71,7 @@
     <Project Path="SourceCrafter.LiteSpeedLink.ClientGenerator/SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.ServerGenerator/SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Core/SourceCrafter.LiteSpeedLink.Core.csproj" />
+    <Project Path="SourceCrafter.LiteSpeedLink.Grains/SourceCrafter.LiteSpeedLink.Grains.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Kestrel/SourceCrafter.LiteSpeedLink.Kestrel.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Hosting/SourceCrafter.LiteSpeedLink.Hosting.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Server/SourceCrafter.LiteSpeedLink.Server.csproj" />
