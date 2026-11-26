@@ -39,19 +39,27 @@ internal sealed class AspectChain
     }
 
     /// <summary>
-    /// SCLSL029 por cada tipo que no se pudo enlazar; instancia los escritores del lado del contenedor, ejecuta su
-    /// <c>OnContainer</c> y reenvia archivos, diagnosticos y liberadores a <paramref name="contribution"/>. Un escritor
-    /// que falla aqui (SCLSL028) queda fuera de la cadena de este contenedor.
+    /// Sin parciales activados devuelve <see cref="Empty"/> sin describir el contenedor. Si no, SCLSL029 por cada tipo que no
+    /// se pudo enlazar y por cada nombre activado que no esta cargado; instancia los escritores del lado del contenedor,
+    /// ejecuta su <c>OnContainer</c> y reenvia archivos, diagnosticos y liberadores a <paramref name="contribution"/>. Un
+    /// escritor que falla aqui (SCLSL028) queda fuera de la cadena de este contenedor.
     /// </summary>
-    internal static AspectChain Create(in ContainerDescriptor c, PartialContribution contribution)
+    internal static AspectChain Create(AnalyzerConfigOptions? options, Func<ContainerDescriptor> describe, PartialContribution contribution)
     {
         // Solo los parciales que la compilacion activa: el servidor de compilacion y el IDE comparten proceso entre
         // proyectos, y un parcial cargado como analizador de otro proyecto no debe cambiar la salida de este.
-        var optedIn = OptedIn(c.GlobalOptions);
+        var optedIn = OptedIn(options);
 
         if (optedIn.Count == 0) return Empty;
 
+        var c = describe();
         var location = c.Symbol.Locations.FirstOrDefault();
+        var loaded = LslPartialRegistry.Assemblies;
+
+        // Un parcial activado que no se cargo cambiaria la semantica en silencio (p. ej. sin turno por clave).
+        foreach (var name in optedIn.OrderBy(n => n, StringComparer.Ordinal))
+            if (!loaded.Contains(name))
+                contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterNotBound, location, name, "listed in LiteSpeedLinkPartials but not loaded"));
 
         foreach (var (assembly, typeName, reason) in LslPartialRegistry.Failures)
             if (optedIn.Contains(assembly))

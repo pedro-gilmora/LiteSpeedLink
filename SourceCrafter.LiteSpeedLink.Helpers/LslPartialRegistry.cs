@@ -31,6 +31,7 @@ internal static class LslPartialRegistry
     private static readonly object gate = new();
     private static WriterBinding[] writers = [];
     private static (string Assembly, string TypeName, string Reason)[] failures = [];
+    private static HashSet<string> assemblies = [];
     private static int scannedAssemblies = -1;
 
     /// <summary>Escritores enlazados de ambos lados, por <c>Priority</c> ascendente y nombre de tipo.</summary>
@@ -44,6 +45,12 @@ internal static class LslPartialRegistry
         get { Scan(); return failures; }
     }
 
+    /// <summary>Nombres simples de los ensamblados parciales cargados (con o sin escritores).</summary>
+    internal static IReadOnlyCollection<string> Assemblies
+    {
+        get { Scan(); return assemblies; }
+    }
+
     private static void Scan()
     {
         lock (gate)
@@ -54,6 +61,7 @@ internal static class LslPartialRegistry
 
             scannedAssemblies = loaded.Length;
             (writers, failures) = Discover(loaded);
+            assemblies = new(loaded.Select(a => a.GetName().Name ?? "?"), StringComparer.Ordinal);
         }
     }
 

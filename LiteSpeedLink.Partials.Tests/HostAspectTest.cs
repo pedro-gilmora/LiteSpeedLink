@@ -379,14 +379,18 @@ public class HostAspectTest
     [Fact]
     public void OptIn_ListsOnlySome()
     {
-        // Solo TestA (con espacios, coma y un nombre que no esta cargado): MarkB y MarkThrow no hacen nada.
+        // Solo TestA (con espacios, coma y un nombre que no esta cargado): MarkB y MarkThrow no hacen nada, y el nombre que no
+        // esta cargado es SCLSL029 (un parcial que falta cambia la semantica).
         var r = PartialHarness.Run(Plain("[MarkA, MarkB, MarkThrow]"), new Dictionary<string, string>
         {
             [PartialHarness.PartialsOption] = " SourceCrafter.LiteSpeedLink.Partial.TestA , SourceCrafter.LiteSpeedLink.Partial.Missing;",
         });
 
-        NoErrors(r);
-        Assert.DoesNotContain(r.All, d => d.Id is "SCLSL028" or "SCLSL029");
+        var missing = Assert.Single(r.Errors);
+        Assert.Equal("SCLSL029", missing.Id);
+        Assert.Contains("SourceCrafter.LiteSpeedLink.Partial.Missing", missing.GetMessage());
+        Assert.Contains("listed in LiteSpeedLinkPartials but not loaded", missing.GetMessage());
+        Assert.DoesNotContain(r.All, d => d.Id is "SCLSL028");
         var add = Handler(r.Host, "Add");
         Assert.Contains("var __a = global::PartialProbe.Counters.Enter(\"Add\");", add);
         Assert.DoesNotContain("Counters.Hit(\"B\")", add);

@@ -114,7 +114,8 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     contribution.ReportDiagnostic(Diagnostic.Create(QuicWithoutTls, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
                 else
                 {
-                    var aspects = AspectChain.Create(DescribeContainer(container, PartialSide.Client, clientConnection, isLocal, tls, check), contribution);
+                    var aspects = AspectChain.Create(container.GlobalOptions,
+                        () => DescribeContainer(container, PartialSide.Client, clientConnection, isLocal, tls, check), contribution);
                     GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, aspects, cancelToken);
                 }
             }
@@ -134,7 +135,8 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                         contribution.ReportDiagnostic(Diagnostic.Create(PlaintextTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
 
                     GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification,
-                        AspectChain.Create(DescribeContainer(container, PartialSide.Host, hostConnection, isLocal, tls, check), contribution), cancelToken);
+                        AspectChain.Create(container.GlobalOptions,
+                            () => DescribeContainer(container, PartialSide.Host, hostConnection, isLocal, tls, check), contribution), cancelToken);
                 }
             }
 #endif
