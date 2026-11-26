@@ -38,8 +38,24 @@ public class OrleansComparisonBenchmarks
     private IBenchGrain _grain = null!;
     private IBenchGrain[] _grains = null!;
 
-    [GlobalSetup]
+    // Cada fila monta solo lo suyo: con MemoryRandomization, BenchmarkDotNet repite GlobalSetup/GlobalCleanup en cada iteracion, y un unico
+    // montaje arrancaba un silo de Orleans junto a cada iteracion de LSL (compitiendo por los cores y el pool: Async 447-493 us frente a 273).
+
+    /// <summary>Ambos sistemas (<c>--check</c>).</summary>
     public async Task Setup()
+    {
+        await SetupLsl();
+        await SetupOrleans();
+    }
+
+    public async Task Cleanup()
+    {
+        await CleanupLsl();
+        await CleanupOrleans();
+    }
+
+    [GlobalSetup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline)])]
+    public async Task SetupLsl()
     {
         _lslHost = LslBenchHost.Start(0);
         int lslPort = ((IPEndPoint)_lslHost.LocalEndpoint).Port;
@@ -50,6 +66,17 @@ public class OrleansComparisonBenchmarks
         _lslInlineClient = new LslBenchRemoteInline("127.0.0.1", lslPort);
         _lslInline = _lslInlineClient.Bench;
 
+        // Calienta y valida antes de medir: una cifra de algo incorrecto no significa nada.
+        await Lsl_Unary();
+        await Lsl_Stream();
+        await Lsl_Unary_x100();
+        await Lsl_Unary_x100_PerRead();
+        await Lsl_Unary_x100_Inline().ConfigureAwait(ConfigureAwaitOptions.ForceYielding);   // fuera del lector de la conexion Inline
+    }
+
+    [GlobalSetup(Targets = [nameof(Orleans_Unary), nameof(Orleans_Stream), nameof(Orleans_Unary_x100)])]
+    public async Task SetupOrleans()
+    {
         int siloPort = FreePort(), gatewayPort = FreePort();
 
         var silo = Host.CreateApplicationBuilder();
@@ -68,20 +95,24 @@ public class OrleansComparisonBenchmarks
         _grain = cluster.GetGrain<IBenchGrain>(0);
         _grains = [.. Enumerable.Range(0, Concurrent).Select(k => cluster.GetGrain<IBenchGrain>(k))];
 
-        // Calienta (y activa los 100 grains) y valida antes de medir: una cifra de algo incorrecto no significa nada.
-        await Lsl_Unary(); await Orleans_Unary();
-        await Lsl_Stream(); await Orleans_Stream();
-        await Lsl_Unary_x100(); await Orleans_Unary_x100();
-        await Lsl_Unary_x100_PerRead(); await Lsl_Unary_x100_Inline();
+        // Calienta (y activa los 100 grains) y valida antes de medir.
+        await Orleans_Unary();
+        await Orleans_Stream();
+        await Orleans_Unary_x100();
     }
 
-    [GlobalCleanup]
-    public async Task Cleanup()
+    [GlobalCleanup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline)])]
+    public async Task CleanupLsl()
     {
         await _lslClient.DisposeAsync();
         await _lslPerReadClient.DisposeAsync();
         await _lslInlineClient.DisposeAsync();
         _lslHost.Stop();
+    }
+
+    [GlobalCleanup(Targets = [nameof(Orleans_Unary), nameof(Orleans_Stream), nameof(Orleans_Unary_x100)])]
+    public async Task CleanupOrleans()
+    {
         await _orleansClientHost.StopAsync();
         await _silo.StopAsync();
         _orleansClientHost.Dispose();
