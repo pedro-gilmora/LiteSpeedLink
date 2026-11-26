@@ -1,7 +1,8 @@
 # LSL Grains: availability design (draft for review, rev. 3)
 
-Status: **draft, not approved**. Builds on the grains plan in `PLAN.md` ("Alternativa a Orleans", G1-G3) and on the generator
-partials (`2026-11-25-lsl-generator-partials-design.md`). Nothing here is implemented.
+Status: **approved by delegation** (2026-11-26; the user delegated the technical decisions, see 11). Builds on the grains plan in
+`PLAN.md` ("Alternativa a Orleans", G1-G3) and on the generator partials (`2026-11-25-lsl-generator-partials-design.md`).
+Implementation proceeds phase by phase (9).
 
 Revision history:
 - **Rev. 2**: the first draft invented its own ownership protocol (per-host-pair grants, "longest tail" recovery). An independent
@@ -93,7 +94,7 @@ Compile-time rules, each enforced by a diagnostic:
   through reads and streams. An operation that must return a value is `[Durable]` or `[ReadOnly]`. This one rule means a client
   never holds a tentative result that a failover could silently change.
 - `Replicas = 1` emits the plain G1 path: no Raft, no lease, no client id or sequence, no watermark, unchanged wire format.
-- With `R = 2`, a witness is required (6.10).
+- `Replicas` must be odd (1, 3 or 5): diagnostic otherwise (11.5).
 
 The generator emits a concrete closed type per unit, for example
 `KeyedActivations<long, PlayerState, PlayerGrain, __PlayerPolicy>`. Its `__PlayerPolicy : struct, IGrainPolicy` exposes
@@ -313,7 +314,7 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 |---|---|---|
 | P1 (G1) | Single-host keyed activations, per-key turn, turn timeout (30 s default), self-call detection, opt-in `[Reentrant]`/`[Interleave]`, compile-time rules of 4 | Calls on one key never overlap; different keys run in parallel; eviction and recreation |
 | P2 | Partitions + rendezvous, Raft core (elections, PreVote/CheckQuorum, leases, snapshots, learner rejoin), State mode, `[Durable]`, ids/dedup/contiguous frontiers, watermark/replay, `NotLeader`/`Electing`, `Failover` event | Deterministic simulation + kill-the-leader test under load |
-| P3 | Leadership transfer (planned handoff), resumable subscriptions + `Rewind`, `[ReadOnly]` stale reads, Log mode + diagnostics, witness, `Durability = LocalLog` | Rolling restart under load: zero lost or duplicated writes |
+| P3 | Leadership transfer (planned handoff), resumable subscriptions + `Rewind`, `[ReadOnly]` stale reads, Log mode + diagnostics, `Durability = LocalLog` (then the default) | Rolling restart under load: zero lost or duplicated writes |
 | P4 | Host-list changes (membership change, learners), zone-aware placement, G3 snapshots to an external store | Add/remove hosts under load |
 
 **Deterministic simulation testing** (FoundationDB/TigerBeetle style). The Raft core, dedup and watermark logic are a pure state
@@ -341,17 +342,27 @@ The networked implementation wraps the same state machine.
 - The Raft core is written in-house as a pure state machine, rather than taken from a library, so it can be simulated
   deterministically and kept AOT-friendly. This is the biggest cost of the design.
 
-## 11. Questions for the user
+## 11. Resolved questions (decisions delegated by the user)
 
-1. **Is the input/durable split right for your game?** Non-durable mutations return no value and are reliable through client
-   replay; operations that return values are `[Durable]` (purchases, rewards, trades) or `[ReadOnly]`.
-2. **Can the cluster lose all state on a full restart, or should `Durability = LocalLog` be the default?** It costs an fsync per
-   durable batch.
-3. **Is it acceptable to write and maintain our own Raft core,** to get deterministic simulation and keep everything
-   compile-time and AOT? The alternative is a library such as DotNext.Net.Cluster, which is less control and harder to simulate.
-4. **Should the client id travel on every keyed request (about 10 bytes), or once per connection?** Once per connection is close
-   to a handshake.
-5. **For two-host deployments, a witness (durable writes stall while a data replica is down), or reject `R = 2` at compile time?**
+The user delegated these technical decisions ("take the best technical decisions").
+
+1. **Input/durable split: adopted.**
+   - Non-durable mutations return no value; operations that return values are `[Durable]` or `[ReadOnly]`.
+   - Why: it is the only option that never shows the client a result that a failover could change.
+2. **Durability: memory-only in P2. `Durability = LocalLog` becomes the default once it ships (P3).**
+   - Losing all economy data on a full restart is not acceptable for a game, so memory-only stays only for P2.
+   - The fsync cost lands only on the commit latency of `[Durable]` calls, with group commit. Inputs reply before commit and are
+     unaffected.
+   - Raft hard state is persisted from P2 regardless (6.4).
+3. **Raft core: written in-house.**
+   - It is required for deterministic simulation, Native AOT and having no runtime dependency.
+   - Scope is limited to the standard algorithm, implemented as a pure state machine with the paper's invariants as tests.
+4. **Client id: carried on every keyed mutation of replicated units.**
+   - The project rules forbid handshakes and connection prefaces.
+   - It costs 8 bytes plus a varint, and only on those operations.
+5. **Replica count: odd only (`1`, `3` or `5`), checked at compile time. No witness.**
+   - YAGNI: two-host deployments use `Replicas = 1` or add a third host.
+   - Section 6.10 is kept as a possible future extension and is out of scope.
 
 ## 12. Review findings and their fixes
 
