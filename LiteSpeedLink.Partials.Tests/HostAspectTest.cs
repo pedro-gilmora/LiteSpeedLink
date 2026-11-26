@@ -291,6 +291,8 @@ public class HostAspectTest
             "Microsoft.Extensions.Logging", "Microsoft.Extensions.Logging.Abstractions");
 
         NoErrors(r);
+        // #nullable queda fuera del aspecto, sola en su linea: el texto del escritor empieza en la siguiente.
+        Assert.StartsWith("#nullable enable annotations\n/*Usings{*/using global::", r.Host);
 
         foreach (var (aspect, fragment) in (ReadOnlySpan<(string, string)>)[
             ("Scope", "CreateScope()"), ("RequestRead", "__Req"), ("Invocation", ".Add("), ("Response", "Return"),
@@ -308,7 +310,7 @@ public class HostAspectTest
     {
         // TestB lee Lower antes de base; TestThrow (la capa mas interna) lee Lower y lanza, y la recuperacion vuelve a pedir
         // la capa de LSL: sin el memo de AspectChain el lector __ReqX se emitiria dos veces (CS0111).
-        var r = PartialHarness.Run(Plain("[MarkB, MarkThrow]"));
+        var r = PartialHarness.Run(Plain("[MarkB, MarkThrowRead]"));
 
         Assert.DoesNotContain(r.All, d => d.Id == "CS0111");
         Assert.Contains(r.All, d => d.Id == "SCLSL028" && d.GetMessage().Contains("RequestRead"));
@@ -327,6 +329,59 @@ public class HostAspectTest
         Assert.True(r.HasDiagnostic("SCLSL028"), string.Join("\n", r.All));
         Assert.Contains(r.All, d => d.Id == "SCLSL028" && d.GetMessage() is var m
             && m.Contains("TestThrow") && m.Contains("BeforeCall") && m.Contains("boom"));
+    }
+
+    [Fact]
+    public void Throwing_DropsWriterForContainer()
+    {
+        // Add lanza primero en RequestRead: ni su BeforeCall ni el de Sub (otra operacion del contenedor) vuelven a ejecutarlo.
+        var r = PartialHarness.Run(Usings + """
+            public interface IContract : IServiceUnit
+            {
+                [MarkThrowRead, MarkThrow] int Add(int a, int b);
+                [MarkThrow] int Sub(int a, int b);
+            }
+
+            public sealed class Impl : IContract
+            {
+                public int Add(int a, int b) => a + b;
+                public int Sub(int a, int b) => a - b;
+            }
+
+            [ServiceHost]
+            [ServiceProvider]
+            [Scoped<IContract, Impl>]
+            public partial class Host;
+            """);
+
+        var thrown = Assert.Single(r.All, d => d.Id == "SCLSL028");
+        Assert.Contains("RequestRead", thrown.GetMessage());
+        Assert.True(r.Errors.All(d => d.Id == "SCLSL028"), string.Join("\n", r.Errors));
+    }
+
+    [Fact]
+    public void RequestRead_OnWire_ExcludesOut()
+    {
+        // El host nunca lee los out (ni el token): OnWire los excluye.
+        var r = PartialHarness.Run(Usings + """
+            public interface IContract : IServiceUnit
+            {
+                [MarkAll] bool TryGet(int key, out string value, CancellationToken token);
+            }
+
+            public sealed class Impl : IContract
+            {
+                public bool TryGet(int key, out string value, CancellationToken token) { value = ""; return true; }
+            }
+
+            [ServiceHost]
+            [ServiceProvider]
+            [Scoped<IContract, Impl>]
+            public partial class Host;
+            """);
+
+        NoErrors(r);
+        Assert.Contains("/*wire:key*/", Handler(r.Host, "TryGet"));
     }
 
     [Fact]

@@ -27,6 +27,7 @@ internal sealed class AspectChain
     private readonly PartialContribution contribution;
     private readonly object?[]? containerRow;
     private readonly string containerName;
+    private readonly bool[] dropped;
 
     private AspectChain(PartialSide side, WriterBinding[] bindings, object[] instances, PartialContribution contribution, object?[]? containerRow, string containerName)
     {
@@ -36,6 +37,7 @@ internal sealed class AspectChain
         this.contribution = contribution;
         this.containerRow = containerRow;
         this.containerName = containerName;
+        dropped = new bool[bindings.Length];
     }
 
     /// <summary>
@@ -126,11 +128,11 @@ internal sealed class AspectChain
         }
     }
 
-    /// <summary>Algun escritor sobrescribe <paramref name="aspect"/>.</summary>
+    /// <summary>Algun escritor (que no haya lanzado antes en este contenedor) sobrescribe <paramref name="aspect"/>.</summary>
     internal bool Intercepts(int aspect)
     {
-        foreach (var b in bindings)
-            if (b.Overrides(aspect)) return true;
+        for (var i = 0; i < bindings.Length; i++)
+            if (!dropped[i] && bindings[i].Overrides(aspect)) return true;
 
         return false;
     }
@@ -138,7 +140,8 @@ internal sealed class AspectChain
     /// <summary>
     /// Escribe <paramref name="aspect"/> en <paramref name="target"/>: directo con <paramref name="lower"/> si nadie lo
     /// sobrescribe; si no, compone los escritores (interior a exterior) y anade el texto del exterior. Un escritor que lanza
-    /// da SCLSL028 y su capa se salta (se usa el texto de la inferior). Devuelve las capturas pedidas (union, en orden).
+    /// da SCLSL028, su capa se salta (se usa el texto de la inferior) y queda fuera del resto del contenedor. Devuelve las
+    /// capturas pedidas (union, en orden).
     /// </summary>
     /// <param name="descriptor">Fila del objetivo (<see cref="LslCodec"/>): operacion, unidad, o <c>null</c> en los aspectos de contenedor.</param>
     internal IReadOnlyList<string> Write(int aspect, CodeBuilder target, object?[] descriptor, in EmissionContext ctx, Action<CodeBuilder> lower, Location? location)
@@ -157,9 +160,9 @@ internal sealed class AspectChain
 
         for (var i = 0; i < bindings.Length; i++)
         {
-            if (!bindings[i].Overrides(aspect)) continue;
+            if (dropped[i] || !bindings[i].Overrides(aspect)) continue;
 
-            var (binding, instance, below) = (bindings[i], instances[i], current);
+            var (index, binding, instance, below) = (i, bindings[i], instances[i], current);
             string? text = null;
 
             current = () =>
@@ -174,6 +177,8 @@ internal sealed class AspectChain
                 {
                     contribution.ReportDiagnostic(Diagnostic.Create(ServiceHandlersGenerator.WriterThrew, location,
                         binding.TypeName, AspectName(aspect), TargetName(aspect, descriptor), Unwrap(e).Message));
+                    // Su estado puede haber quedado a medias: no vuelve a escribir en este contenedor.
+                    dropped[index] = true;
                     text = below();
                 }
 

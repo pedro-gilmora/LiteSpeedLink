@@ -102,11 +102,14 @@ public partial class ServiceHandlersGenerator
 
         var handlerType = context.Replace("Context", "Handler");
 
-        // WriteUsings: la cabecera entera (usings, namespace y atributos del tipo), hasta la declaracion de la clase.
+        // WriteUsings: la cabecera (usings, namespace y atributos del tipo), hasta la declaracion de la clase. La directiva
+        // #nullable y el salto que la sigue quedan fuera: el texto de un escritor empieza en su propia linea.
+        hostCode.Append("#nullable enable annotations");
+
+        if (isMsLoggerInstalled) hostCode.Line(); else hostCode.Blank();
+
         aspects.Write((int)HostAspect.Usings, hostCode, [], containerContext, code =>
         {
-            code.Append("#nullable enable annotations");
-
             if (isMsLoggerInstalled)
                 code.Line("using global::Microsoft.Extensions.Logging;");
 
@@ -299,7 +302,7 @@ public partial class ServiceHandlersGenerator
                 // Descriptor de la operacion para los escritores de parciales LSL: solo se construye si alguno intercepta.
                 object?[]? opRow = null;
                 object?[] OpRow() => opRow ??= LslCodec.Encode(DescribeOperation(DescribeUnit(exportType, dependency, null, null), method, serviceId,
-                    p => p.Type.GlobalNamespaced != cancelTokenFullTypeName
+                    p => p.RefKind != RefKind.Out && p.Type.GlobalNamespaced != cancelTokenFullTypeName
                         && !p.GetAttributes().Any(a => TryResolveAnnotatedParameter(services, a, p, out _))
                         && !(isMsLoggerInstalled && p.Type is INamedTypeSymbol { IsGenericType: true }
                             && p.Type.GlobalNonGenericNamespace == "global::Microsoft.Extensions.Logging.ILogger")));

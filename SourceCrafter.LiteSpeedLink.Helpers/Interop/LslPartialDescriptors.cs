@@ -18,8 +18,10 @@ public enum LslAsyncKind : byte { None, ValueTask, Task }
 
 public enum OperationShape : byte { Unary, Void, Stream }
 
+// Solo se anaden al final: reordenar o quitar valores exige subir ContractVersion (el aspecto cruza como int).
 public enum HostAspect { Usings, Start, Dispatch, Members, Scope, RequestRead, BeforeCall, Resolution, Invocation, Response }
 
+// Solo se anaden al final: reordenar o quitar valores exige subir ContractVersion (el aspecto cruza como int).
 public enum ClientAspect { Connection, UnitAccessor, ConnectionChoice, CallShape, RequestWriter, ResponseReader }
 
 /// <param name="FullName">Nombre completo, cualificado con <c>global::</c>.</param>

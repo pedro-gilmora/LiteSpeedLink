@@ -65,6 +65,16 @@ public class RegistryTest
     }
 
     [Fact]
+    public void Bind_Override_CountsAndNewHiding_Fails()
+    {
+        Assert.True(WriterBinding.Bind(typeof(OverridingWriter), PartialSide.Host).Overrides((int)HostAspect.BeforeCall));
+        Assert.False(WriterBinding.Bind(typeof(OverridingWriter), PartialSide.Host).Overrides((int)HostAspect.Resolution));
+
+        var e = Assert.Throws<InvalidOperationException>(() => WriterBinding.Bind(typeof(HidingWriter), PartialSide.Host));
+        Assert.Equal("hides WriteBeforeCall with new instead of override", e.Message);
+    }
+
+    [Fact]
     public void TypeLoadFailure_IsReported()
     {
         var missing = Compile("MissingBase", "public class Base;");
@@ -97,5 +107,16 @@ public class RegistryTest
 }
 
 public sealed class PublicWriter : LslHostWriter;
+
+public sealed class OverridingWriter : LslHostWriter
+{
+    public override void WriteBeforeCall(in OperationDescriptor op, CodeWriter w) => base.WriteBeforeCall(op, w);
+}
+
+// El generador llama al virtual: un metodo 'new' nunca correria.
+public sealed class HidingWriter : LslHostWriter
+{
+    public new void WriteBeforeCall(in OperationDescriptor op, CodeWriter w) { }
+}
 
 internal sealed class InternalWriter : LslHostWriter;

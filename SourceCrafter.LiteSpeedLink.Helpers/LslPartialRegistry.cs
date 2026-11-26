@@ -244,9 +244,7 @@ internal sealed class WriterBinding
         var overrides = new bool[aspects.Length];
 
         for (var i = 0; i < aspects.Length; i++)
-            overrides[i] = type.GetMethod("Write" + aspects[i], BindingFlags.Public | BindingFlags.Instance) is not { } m
-                ? throw new InvalidOperationException("it has no Write" + aspects[i] + " aspect")
-                : m.DeclaringType?.FullName != sideBase;
+            overrides[i] = Overrides(type, "Write" + aspects[i], sideBase);
 
         var overridesOnContainer = type.GetMethod(nameof(LslWriterBase.OnContainer), BindingFlags.Public | BindingFlags.Instance)?.DeclaringType?.FullName != baseName;
 
@@ -255,6 +253,33 @@ internal sealed class WriterBinding
         var priority = type.GetProperty(nameof(LslWriterBase.Priority), BindingFlags.Public | BindingFlags.Instance)?.GetValue(Create()) as int? ?? 0;
 
         return new(type.Assembly.GetName().Name ?? "?", type.FullName ?? type.Name, side, priority, Create, overrides, overridesOnContainer, write, onContainer);
+    }
+
+    private const string CodeWriterName = "SourceCrafter.LiteSpeedLink.Generation.CodeWriter";
+
+    /// <summary>
+    /// Si <paramref name="type"/> sobrescribe el aspecto <paramref name="name"/>: su definicion mas derivada redefine el
+    /// virtual de <paramref name="sideBase"/>. Un metodo <c>new</c> lo oculta sin sobrescribirlo (el generador llama al
+    /// virtual y nunca correria): lanza (SCLSL029).
+    /// </summary>
+    private static bool Overrides(Type type, string name, string? sideBase)
+    {
+        MethodInfo? found = null;
+
+        foreach (var m in type.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            if (m.Name == name && m.GetParameters() is [_, { ParameterType.FullName: CodeWriterName }]
+                && (found is null || m.DeclaringType!.IsSubclassOf(found.DeclaringType!)))
+                found = m;
+
+        if (found is null) throw new InvalidOperationException("it has no " + name + " aspect");
+
+        if (found.DeclaringType?.FullName == sideBase) return false;
+
+        var baseDefinition = found.GetBaseDefinition();
+
+        return baseDefinition != found && baseDefinition.DeclaringType?.FullName == sideBase
+            ? true
+            : throw new InvalidOperationException("hides " + name + " with new instead of override");
     }
 
     private static Delegate Entry(Type writerBase, string name, Type delegateType) =>

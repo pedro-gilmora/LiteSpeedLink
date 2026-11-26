@@ -64,20 +64,20 @@ public sealed class TestAWriter : LslHostWriter
 
     public override void WriteScope(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Scope", w);
 
-    public override void WriteRequestRead(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "RequestRead", w);
+    public override void WriteRequestRead(in OperationDescriptor op, CodeWriter w)
+    {
+        Wrap(op.Method, "MarkAll", "RequestRead", w);
+
+        // Fija la regla OnWire del host: lee todo salvo el token, los resueltos por DI, el logger y los out.
+        if (Has(op.Method, "MarkAll"))
+            w.Append("/*wire:" + string.Join(",", op.Parameters.Where(p => p.OnWire).Select(p => p.Name)) + "*/");
+    }
 
     public override void WriteInvocation(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Invocation", w);
 
     public override void WriteResponse(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Response", w);
 
-    // La cabecera empieza con #nullable: una directiva tiene que ir sola al principio de su linea.
-    public override void WriteUsings(in ContainerDescriptor c, CodeWriter w)
-    {
-        if (Has(c.Symbol, "MarkContainer"))
-            w.Line("/*Usings{*/").Line(w.Lower).Line("/*}Usings*/");
-        else
-            w.Append(w.Lower);
-    }
+    public override void WriteUsings(in ContainerDescriptor c, CodeWriter w) => Wrap(c.Symbol, "MarkContainer", "Usings", w);
 
     public override void WriteStart(in ContainerDescriptor c, CodeWriter w) => Wrap(c.Symbol, "MarkContainer", "Start", w);
 
