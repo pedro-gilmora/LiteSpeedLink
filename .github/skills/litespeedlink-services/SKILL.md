@@ -84,7 +84,9 @@ public sealed class NonEmptySku : IPipeline<string>
 | Cache | `[ClientCache(ms)]` (typed, skips the network) / `[ServerCache(ms)]` (bytes → bytes, shared by all callers: never cache caller-specific data), `[CacheKey]` on parameters | Not on streams, `void`, `out`/`ref` (**SCLSL017**). |
 | Streams | `IAsyncEnumerable<T>` / `IEnumerable<T>` result, `[Stream(Batch = 16, MaxDelayMs = 1)]` | Take a `CancellationToken` and mark it `[EnumeratorCancellation]` in the implementation. Breaking out of `await foreach` stops the host producer. |
 | Large messages | `[MaxMessageSize(bytes)]` | Default 4 MB per request, max 16 MB (**SCLSL023**). |
+| Large messages | `[MaxMessageSize(bytes)]` | Default 4 MB per request, max 16 MB (**SCLSL023**). |
 | Big responses / long streams on QUIC | `[DedicatedStream]` | Own QUIC stream instead of the shared pool. |
+| Keyed grains | `[Grain]` unit (`Transient<IContract, Impl>`, host `ServiceProvider(exportTransients: true)`), `[GrainKey]` on one parameter per operation, `[Interleave]` on a method | One instance per key, one call at a time per key; turn timeout 30 s (`TimeoutException`), idle eviction 15 min (state lost). Single host in P1. Needs the `SourceCrafter.LiteSpeedLink.Grains` package (its props enable the partial). |
 
 ## Common mistakes
 
@@ -100,3 +102,9 @@ public sealed class NonEmptySku : IPipeline<string>
 | **SCLSL028** | An LSL partial writer threw while generating: its layer is skipped, the text below it is used and the writer is dropped for the rest of that container. Fix or remove the partial. See the README section "Extending the generators". |
 | **SCLSL029** | An opted-in LSL partial writer can't be bound, or a partial listed in `LiteSpeedLinkPartials` isn't loaded. The message gives the reason: no public parameterless constructor, `ContractVersion` mismatch (built against another LiteSpeedLink version), type or assembly failed to load, type not public, its constructor throws, it hides an aspect with `new` instead of `override`, or "listed in LiteSpeedLinkPartials but not loaded" (reference the partial as an analyzer, or remove it from the property). Fix the partial and rebuild it against the same LiteSpeedLink. |
 | Validation inside the handler body | Use `[ServerProcessor<T>]` so it runs before the handler (and before any `[ServerCache]` lookup). |
+| **LSLGR001** | A grain operation must have exactly one `[GrainKey]` parameter. |
+| **LSLGR002** | All operations of a grain unit must use the same `[GrainKey]` type. |
+| **LSLGR003** | Register the grain unit `Transient` (`Transient<IContract, Impl>`) and set `[ServiceProvider(exportTransients: true)]` on the host: the grain table keeps one instance per key. |
+| **LSLGR004** | Grain units registered with an async factory aren't supported yet: use a plain constructor. |
+| **LSLGR005** | The `[GrainKey]` parameter must travel on the wire: not a `CancellationToken`, `[Service]` or `out` parameter. |
+| **LSLGR006** | `IdleTimeoutMs` and `TurnTimeoutMs` on `[Grain]` must be positive. |

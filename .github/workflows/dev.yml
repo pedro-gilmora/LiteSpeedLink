@@ -155,6 +155,9 @@ jobs:
       # NO_POSTGRES desactiva los tests que necesitan un servidor PostgreSQL local.
       run: dotnet test LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj -c Release -p:TestConstants=NO_POSTGRES -p:Version=${{ env.VERSION }}
 
+    - name: Test grains
+      run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release
+
     - name: Package
       run: |
         for project in \
@@ -164,6 +167,7 @@ jobs:
           SourceCrafter.LiteSpeedLink.Server/SourceCrafter.LiteSpeedLink.Server.csproj \
           SourceCrafter.LiteSpeedLink.Kestrel/SourceCrafter.LiteSpeedLink.Kestrel.csproj \
           SourceCrafter.LiteSpeedLink.Hosting/SourceCrafter.LiteSpeedLink.Hosting.csproj \
+          SourceCrafter.LiteSpeedLink.Grains/SourceCrafter.LiteSpeedLink.Grains.csproj \
           SourceCrafter.LiteSpeedLink.ClientGenerator/SourceCrafter.LiteSpeedLink.ClientGenerator.csproj \
           SourceCrafter.LiteSpeedLink.ServerGenerator/SourceCrafter.LiteSpeedLink.ServerGenerator.csproj
         do

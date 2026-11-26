@@ -1109,7 +1109,7 @@ Que capas inferiores pueden sustituir campos de LSL: QUIC no conserva limites de
   - Pruebas: `LiteSpeedLink.Partials.Tests` 61/61 (cargador real, texto generado, apilado, SCLSL028); `LiteSpeedLink.Partials.MismatchTests` 1/1 (SCLSL029 en cada contenedor); `GoldenOutputTest` 16/16; `LiteSpeedLink.Tests` 246/247 (la que falla, `PipelineExamplesTest.PostgresAuthorization`, necesita Postgres local).
   - Base de los grains (G1/G2 abajo): enchufan por aqui el turno por clave y la resolucion de instancia en el host, y el enrutado por clave en el cliente.
 
-## Alternativa a Orleans: complemento de grains sobre LiteSpeedLink (plan; nada implementado)
+## Alternativa a Orleans: complemento de grains sobre LiteSpeedLink (plan; G1 implementado en P1)
 
 Objetivo: cubrir las razones para elegir Orleans (instancias con estado por clave, una llamada a la vez por instancia, repartir por servidores) sin perder lo que LSL decide en compilacion. Fuera de alcance por las reglas del proyecto: descubrimiento dinamico y negociacion de versiones.
 
@@ -1138,12 +1138,19 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
 
 ### Elementos
 
-- [ ] **G1. Instancias por clave en un host** (paquetes nuevos `SourceCrafter.LiteSpeedLink.Grains` + su generador).
+- [x] **G1. Instancias por clave en un host** (paquetes nuevos `SourceCrafter.LiteSpeedLink.Grains` + su generador).
   - Clave: parametro `[GrainKey]` o el primero de cada operacion; mismo tipo en todas (diagnostico si no). Viaja como un parametro mas (Orleans la lleva en la referencia).
   - Una llamada a la vez por clave: semaforo por activacion (`WaitAsync`; `Wait` en operaciones sincronas). Un stream conserva el turno hasta terminar (simple y seguro; documentado).
   - Creacion por factoria del contenedor (la instancia, `Transient`, recibe sus dependencias por DI en compilacion); desalojo tras un plazo ocioso (JSON, un temporizador por tabla), con `Dispose`/`DisposeAsync` de la instancia.
   - Coste por llamada: busqueda en diccionario + semaforo sin contencion.
   - Prueba: N llamadas concurrentes a una clave nunca se solapan; claves distintas en paralelo; desalojo y recreacion.
+  - Hecho (P1, `LiteSpeedLink.Grains.Tests`): `GrainTableTest`, `GeneratorTest` y `EndToEndTest`. Reglas de P1:
+    - Autollamada: no se detecta. Un grano que se llama a si mismo espera el plazo de turno (30 s) y lanza `TimeoutException`. Coste aceptado: espera de 30 s en vez de error inmediato. Sin AsyncLocal, porque en P1 la llamada entre granos viaja por la red.
+    - Streams: conservan el turno durante toda la enumeracion; `[Interleave]` en una operacion de stream lo evita. "Las suscripciones no retienen el turno" (spec 6.9) es del modelo replicado de P3.
+    - Ajustes (plazos, desalojo, reentrancia): argumentos del constructor de `GrainTable`, no una politica static-abstract. Se leen al crear o desalojar una instancia, nunca por llamada.
+    - Instancia: la da el contenedor. La unidad se registra `Transient` y la tabla guarda una por clave; otro ciclo de vida da LSLGR003.
+    - Unidades con factoria asincrona: LSLGR004 en P1.
+    - Alcance: un solo host, sin replicacion ni persistencia hasta P2 (spec `docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md`).
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).

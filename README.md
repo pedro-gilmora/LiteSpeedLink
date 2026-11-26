@@ -348,6 +348,31 @@ Opt-in exists because the compiler server and the IDE share one process across p
 
 The writer API (`LslWriterBase`, `LslHostWriter`, `LslClientWriter`, `CodeWriter`, the descriptors) is the contract source in [`SourceCrafter.LiteSpeedLink.Helpers/Interop/`](SourceCrafter.LiteSpeedLink.Helpers/Interop/): `LslWriters.cs`, `LslCodeWriter.cs`, `LslPartialDescriptors.cs`. Design: [docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md](docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md).
 
+## Grains (keyed instances)
+
+Each key gets its own handler instance, with one call at a time per key. Package `SourceCrafter.LiteSpeedLink.Grains` (its props turn on the partial that generates the per-key code).
+
+```csharp
+public interface ICounter : IServiceUnit
+{
+	ValueTask Add([GrainKey] long id, int n);
+	int Get([GrainKey] long id);
+	[Interleave] int Peek([GrainKey] long id);
+}
+
+[Grain] sealed class Counter : ICounter { /* state per key */ }
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual), ServiceProvider(exportTransients: true), Transient<ICounter, Counter>]
+partial class CounterHost;
+```
+
+- **Registration:** `Transient` is required and the host needs `exportTransients: true`; the table keeps one instance per key, any other lifetime is LSLGR003. Callers keep using `ICounter`.
+- **Keys:** one `[GrainKey]` parameter per operation, same type across the unit (LSLGR001/002/005); `long`, `string`, `Guid` and record structs all work.
+- **Turns:** `[Interleave]` on a contract method or `Reentrant = true` on `[Grain]` skips the turn; a stream holds it for its whole enumeration.
+- **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) throws `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
+- **Eviction:** an instance idle for `IdleTimeoutMs` (15 min) is disposed and its in-memory state is lost.
+- **Scope (P1):** single host, no replication or persistence. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md).
+
 ## Benchmarks
 
 `LiteSpeedLink.Benchmarks`, BenchmarkDotNet publication harness (mask 6305 = Control + Streaming + Comparison + QuicComparison + Features; P-core affinity, 10 warmup / 15 iterations, memory randomization), .NET 10.0.12, i9-14900HX, loopback. Control rows stayed grouped (0.63–0.71 ns, 2.88–2.90 ns). Mean / allocated per operation.
@@ -378,6 +403,7 @@ Run: `dotnet run -c Release --project LiteSpeedLink.Benchmarks -- <mask>` (`--li
 | `LiteSpeedLink.Abstractions` | Contracts: `ResponseStatus`, pipelines, attributes, `ServiceConnectionType` |
 | `SourceCrafter.LiteSpeedLink.ServerGenerator` / `ClientGenerator` | Source generators (SourceCrafter.DependencyInjection partials) |
 | `SourceCrafter.LiteSpeedLink.Server` / `Client` | Transport runtimes |
+| `SourceCrafter.LiteSpeedLink.Grains` / `Partial.Grains` | Keyed grains runtime (`[Grain]`, `GrainTable`) and its generator partial |
 | `Application.Contracts`, `LiteSpeedLink` | Sample contracts and demo app (all transports; `MiddlewareSample.cs`, `ComplexSample.cs`) |
 | `LiteSpeedLink.Tests`, `LiteSpeedLink.Benchmarks` | xUnit suite and BenchmarkDotNet |
 | `test/POC` | Proofs of concept (auth + retry, middlewares, wrappers, retry policy, shared memory channels), grouped in the `Tests/POC` solution folder |

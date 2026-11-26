@@ -13,4 +13,11 @@
 		<Description>LiteSpeedLink grains: keyed handler instances with one call at a time per key.</Description>
 	</PropertyGroup>
 
+	<ItemGroup>
+		<!-- El parcial de grains viaja como analizador; no entra en lib/ (ReferenceOutputAssembly=false). -->
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" ReferenceOutputAssembly="false" />
+		<None Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\bin\$(Configuration)\net10.0\SourceCrafter.LiteSpeedLink.Partial.Grains.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+		<None Include="build\SourceCrafter.LiteSpeedLink.Grains.props" Pack="true" PackagePath="build" Visible="false" />
+	</ItemGroup>
+
 </Project>
