@@ -24,11 +24,18 @@
 	<!--
 		Arnes Roslyn en memoria (PartialHarness.cs de LiteSpeedLink.Partials.Tests): carga por ruta el generador de DI (paquete),
 		los dos parciales de LiteSpeedLink y el parcial de grains; los ensamblados de LSL se copian a la salida para referenciarlos.
+		Ademas, para EndToEndTest.cs, los generadores de LSL y el parcial de grains se cablean como analizadores (cargador real de Roslyn).
 	-->
 	<PropertyGroup>
 		<!-- El contrato enlazado incluye LslPartialLoadTrigger (analizador sin reglas); aqui no se carga como analizador. -->
 		<NoWarn>$(NoWarn);RS1036</NoWarn>
+		<!-- Cargador real (EndToEndTest.cs): como haria el props del paquete, el parcial de grains se activa en esta compilacion. -->
+		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
 	</PropertyGroup>
+
+	<ItemGroup>
+		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<Compile Include="..\LiteSpeedLink.Partials.Tests\PartialHarness.cs" Link="Shared\PartialHarness.cs" />
@@ -47,9 +54,9 @@
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Client\SourceCrafter.LiteSpeedLink.Client.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Server\SourceCrafter.LiteSpeedLink.Server.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Hosting\SourceCrafter.LiteSpeedLink.Hosting.csproj" />
-		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ServerGenerator\SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" ReferenceOutputAssembly="false" />
-		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ClientGenerator\SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" ReferenceOutputAssembly="false" />
-		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ServerGenerator\SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ClientGenerator\SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 		<AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
 			<_Parameter1>DiGenerator</_Parameter1>
 			<_Parameter2>$(PkgSourceCrafter_DependencyInjection)\analyzers\dotnet\cs\SourceCrafter.DependencyInjection.dll</_Parameter2>
