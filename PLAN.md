@@ -1100,11 +1100,20 @@ Que capas inferiores pueden sustituir campos de LSL: QUIC no conserva limites de
   - Comprobado con un consumidor que solo referencia `SourceCrafter.DependencyInjection.MsConfiguration`: compila sin avisos y lee la configuracion ejecutado desde `%TEMP%`.
 - LSL: generadores con `SourceCrafter.DependencyInjection.Metadata` `ExcludeAssets=compile;runtime` (compilan las fuentes de los atributos como internas; sin ello CS0436 al depender el generador DI de `Metadata`). DI 212/212, LSL 221/221, `KestrelPoc` y demo OK.
 
+## Parciales de generadores LSL (rama `feature/lsl-partials`)
+
+- [x] **Parciales LSL: escritores de aspectos sobre los descriptores, opt-in por compilacion.** Diseno: `docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md`; plan: `docs/superpowers/plans/2026-11-25-lsl-generator-partials.md`.
+  - Escritores `LslHostWriter` / `LslClientWriter` con aspectos virtuales (`base.WriteX` para componer), enlazados por nombre desde ensamblados `SourceCrafter.LiteSpeedLink.Partial*` listados en la propiedad `LiteSpeedLinkPartials`. Sin parcial activo la salida es identica (golden test).
+  - SCLSL028 (el escritor lanza: su capa se salta) y SCLSL029 (no se puede enlazar: tipo base o `ContractVersion` distinto), en cada contenedor afectado.
+  - Con `[ServerCache]`, `WriteResponse` cubre solo el retorno crudo (`ReturnRaw(__cached)`); el helper `__ResX` y `__cached = __ResX(...)` siguen siendo maquinaria de cache.
+  - Pruebas: `LiteSpeedLink.Partials.Tests` 61/61 (cargador real, texto generado, apilado, SCLSL028); `LiteSpeedLink.Partials.MismatchTests` 1/1 (SCLSL029 en cada contenedor); `GoldenOutputTest` 16/16; `LiteSpeedLink.Tests` 246/247 (la que falla, `PipelineExamplesTest.PostgresAuthorization`, necesita Postgres local).
+  - Base de los grains (G1/G2 abajo): enchufan por aqui el turno por clave y la resolucion de instancia en el host, y el enrutado por clave en el cliente.
+
 ## Alternativa a Orleans: complemento de grains sobre LiteSpeedLink (plan; nada implementado)
 
 Objetivo: cubrir las razones para elegir Orleans (instancias con estado por clave, una llamada a la vez por instancia, repartir por servidores) sin perder lo que LSL decide en compilacion. Fuera de alcance por las reglas del proyecto: descubrimiento dinamico y negociacion de versiones.
 
-**Decisiones del usuario:** direcciones de los hosts por JSON; un complemento enchufable encima de LSL, en paquetes nuevos, sin tocar el estado actual (ni la API interna ni la publica); avisar si algo exigiera cambiar la API interna (no lo exige, ver abajo).
+**Decisiones del usuario:** direcciones de los hosts por JSON; un complemento enchufable encima de LSL, en paquetes nuevos, sin tocar el estado actual (ni la API interna ni la publica); avisar si algo exigiera cambiar la API interna (la exige en un punto: los escritores de parciales, ver abajo).
 
 ### Correspondencia
 
@@ -1118,10 +1127,12 @@ Objetivo: cubrir las razones para elegir Orleans (instancias con estado por clav
 
 Cada copia del host sirve todas las unidades (como silos con todos los tipos de grain). Las unidades sin clave siguen exactamente como hoy.
 
-### Sin cambios en LSL: puntos de enganche ya publicos
+### Puntos de enganche: parciales LSL (sustituyen al "sin cambios en LSL")
 
-- **Host:** el host generado resuelve el handler de un scope por peticion (`CreateScope()` y `scope.Calc.Add(...)`). El complemento genera una clase que implementa el contrato y reenvia a la instancia de la clave; se registra en su lugar (`[Scoped<ICalc, CalcGrain>]`). El host no lo distingue.
-- **Cliente:** el cliente generado esta atado a una conexion (`__connection` en su constructor) y no se toca. El complemento genera un enrutador que implementa el contrato con un cliente generado por direccion (constructor publico).
+Decision superada: el complemento ya no se apoya solo en puntos publicos; se enchufa a LSL con escritores de parciales (seccion *Parciales de generadores LSL*), en la misma compilacion y sin texto post-proceso.
+
+- **Host:** `WriteBeforeCall` toma el turno de la clave (`EnterAsync` sobre la clave; `using` que cubre la llamada y, en streams, toda la enumeracion) y `WriteResolution` resuelve la instancia de la clave en lugar del manejador con ambito (`scope.Calc.Add(...)`). Middleware, procesadores, cache y reintentos siguen como hoy.
+- **Cliente:** `WriteConnectionChoice` elige la conexion por clave (un cliente generado por direccion, mismos `Tls`/`Check`); el cliente generado no cambia.
 - **Configuracion:** `[JsonSetting<T>]` del paquete de configuracion de DI, el mismo que ya da `RemoteOptions`.
 - Los generadores no ven la salida de otros generadores: el registro en el contenedor lo escribe el usuario (no puede emitirlo el complemento para que lo lea el generador DI). El generador del complemento lo comprueba y da un diagnostico si falta o no coincide.
 

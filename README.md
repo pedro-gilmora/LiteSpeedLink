@@ -303,6 +303,41 @@ Only what the transport needs, decided at compile time:
 | SCLSL025 | Error | Udp host with a negative `MaxAmplification` |
 | SCLSL026 | Error | Two operations of a host hash to the same 32-bit operation id: rename one |
 
+## Extending the generators
+
+An **LSL partial** plugs writer classes into LiteSpeedLink's own generation, the same way SourceCrafter.DependencyInjection partials plug into DI. A partial is an analyzer assembly whose name starts with `SourceCrafter.LiteSpeedLink.Partial` (for example `SourceCrafter.LiteSpeedLink.Partial.Grains`), referenced as an analyzer. It holds public, non-abstract writers with a parameterless constructor, deriving from `LslHostWriter` (host) or `LslClientWriter` (client).
+
+Each virtual method is one aspect of the generated code: `WriteBeforeCall`, `WriteResolution`, `WriteResponse` on the host; `WriteConnectionChoice`, `WriteCallShape` on the client. Follow the EF Core visitor style: override the aspect, call `base.WriteX(...)` to get what the layer below writes (another partial, or LiteSpeedLink itself), and skip the call to replace it:
+
+```csharp
+public sealed class TraceHostWriter : LslHostWriter
+{
+	public override void WriteBeforeCall(in OperationDescriptor op, CodeWriter w)
+	{
+		base.WriteBeforeCall(op, w);
+		w.Line($"System.Console.WriteLine(\"{op.MethodName}\");");
+	}
+}
+```
+
+Partials are **opt-in per compilation**: a partial applies only when its assembly name is listed in the `LiteSpeedLinkPartials` MSBuild property (`;` or `,` separated). The partial's own build props set it, and it must be made visible to the compiler:
+
+```xml
+<PropertyGroup>
+	<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+</PropertyGroup>
+<ItemGroup>
+	<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+</ItemGroup>
+```
+
+Opt-in exists because the compiler server and the IDE share one process across projects: a partial loaded by one project must not change another.
+
+- **SCLSL028** (Error): a writer threw while generating. Its layer is skipped and the text below it is used.
+- **SCLSL029** (Error): an opted-in writer can't be bound, because its base type isn't an LSL writer or it was built against another LiteSpeedLink version (`ContractVersion`). It is reported on every container.
+
+The writer API (`LslWriterBase`, `LslHostWriter`, `LslClientWriter`, `CodeWriter`, the descriptors) is the contract source in [`SourceCrafter.LiteSpeedLink.Helpers/Interop/`](SourceCrafter.LiteSpeedLink.Helpers/Interop/): `LslWriters.cs`, `LslCodeWriter.cs`, `LslPartialDescriptors.cs`. Design: [docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md](docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md).
+
 ## Benchmarks
 
 `LiteSpeedLink.Benchmarks`, BenchmarkDotNet publication harness (mask 6305 = Control + Streaming + Comparison + QuicComparison + Features; P-core affinity, 10 warmup / 15 iterations, memory randomization), .NET 10.0.12, i9-14900HX, loopback. Control rows stayed grouped (0.63–0.71 ns, 2.88–2.90 ns). Mean / allocated per operation.
