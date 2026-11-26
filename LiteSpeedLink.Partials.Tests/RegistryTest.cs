@@ -14,7 +14,7 @@ public class RegistryTest
     {
         // El arnes carga TestA en el contexto por defecto; aqui se carga una copia en otro contexto, como haria Roslyn.
         _ = PartialHarness.Run("");
-        var original = PartialHarness.Meta("TestPartialA");
+        var original = PartialHarness.Meta("LslPartial:SourceCrafter.LiteSpeedLink.Partial.TestA");
         var dir = Path.Combine(AppContext.BaseDirectory, "TestPartialACopy");
         Directory.CreateDirectory(dir);
         var copy = Path.Combine(dir, Path.GetFileName(original));

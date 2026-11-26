@@ -8,10 +8,10 @@ using Microsoft.CodeAnalysis.Diagnostics;
 namespace LiteSpeedLink.Partials.Tests;
 
 /// <summary>
-/// Copia de <c>GeneratorHarness</c> (LiteSpeedLink.Tests) que ademas carga los parciales LSL de prueba (TestA, TestB,
-/// TestThrow) y anade a cada compilacion la fuente <c>PartialProbe</c> (marcadores y contadores). Los generadores de LSL los
-/// descubren entre los ensamblados cargados cuyo nombre empieza por <c>SourceCrafter.LiteSpeedLink.Partial</c> y aplican los
-/// listados en <c>build_property.LiteSpeedLinkPartials</c>.
+/// Copia de <c>GeneratorHarness</c> (LiteSpeedLink.Tests) que ademas carga los parciales LSL de prueba que declara el proyecto
+/// (<c>AssemblyMetadata</c> <c>LslPartial:&lt;ensamblado&gt;</c>) y, si el proyecto embebe <c>PartialProbe.cs</c>, anade esa fuente
+/// (marcadores y contadores) a cada compilacion. Los generadores de LSL los descubren entre los ensamblados cargados cuyo nombre
+/// empieza por <c>SourceCrafter.LiteSpeedLink.Partial</c> y aplican los listados en <c>build_property.LiteSpeedLinkPartials</c>.
 /// </summary>
 static class PartialHarness
 {
@@ -30,11 +30,20 @@ static class PartialHarness
     internal static string Meta(string key) =>
         typeof(PartialHarness).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().First(a => a.Key == key).Value!;
 
-    internal static readonly string ProbeSource = ReadProbe();
+    const string PartialKey = "LslPartial:";
 
-    static string ReadProbe()
+    /// <summary>Parciales de prueba que declara el proyecto: nombre del ensamblado y ruta de su dll.</summary>
+    static readonly (string Name, string Dll)[] Partials = [.. typeof(PartialHarness).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .Where(a => a.Key.StartsWith(PartialKey, StringComparison.Ordinal))
+        .Select(a => (a.Key[PartialKey.Length..], a.Value!))];
+
+    /// <summary>Fuente <c>PartialProbe</c>; <see langword="null"/> si el proyecto no la embebe.</summary>
+    internal static readonly string? ProbeSource = ReadProbe();
+
+    static string? ReadProbe()
     {
-        using var stream = typeof(PartialHarness).Assembly.GetManifestResourceStream("PartialProbe.cs")!;
+        using var stream = typeof(PartialHarness).Assembly.GetManifestResourceStream("PartialProbe.cs");
+        if (stream is null) return null;
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
@@ -43,9 +52,8 @@ static class PartialHarness
     {
         Assembly.LoadFrom(Meta("LslServerPartial"));
         Assembly.LoadFrom(Meta("LslClientPartial"));
-        Assembly.LoadFrom(Meta("TestPartialA"));
-        Assembly.LoadFrom(Meta("TestPartialB"));
-        Assembly.LoadFrom(Meta("TestPartialThrow"));
+
+        foreach (var (_, dll) in Partials) Assembly.LoadFrom(dll);
 
         var type = Assembly.LoadFrom(Meta("DiGenerator")).GetTypes()
             .First(t => typeof(IIncrementalGenerator).IsAssignableFrom(t) && !t.IsAbstract);
@@ -80,9 +88,9 @@ static class PartialHarness
 
     internal const string PartialsOption = "build_property.LiteSpeedLinkPartials";
 
-    internal const string AllPartials = "SourceCrafter.LiteSpeedLink.Partial.TestA;SourceCrafter.LiteSpeedLink.Partial.TestB;SourceCrafter.LiteSpeedLink.Partial.TestThrow";
+    static readonly string AllPartials = string.Join(';', Partials.Select(p => p.Name));
 
-    /// <summary>Con TestA, TestB y TestThrow activados (<see cref="PartialsOption"/>), salvo que <paramref name="globalOptions"/> lo fije.</summary>
+    /// <summary>Con todos los parciales del proyecto activados (<see cref="PartialsOption"/>), salvo que <paramref name="globalOptions"/> lo fije.</summary>
     /// <param name="references">Ensamblados extra (por nombre, desde la carpeta de salida) solo para esta compilacion.</param>
     internal static Result Run(string source, IReadOnlyDictionary<string, string>? globalOptions = null, params string[] references)
     {
@@ -97,13 +105,17 @@ static class PartialHarness
 
     static Result Compile(string source, IReadOnlyDictionary<string, string>? globalOptions, string[] references)
     {
+        List<SyntaxTree> trees =
+        [
+            CSharpSyntaxTree.ParseText(source, ParseOptions, "Probe.cs"),
+            CSharpSyntaxTree.ParseText(GlobalUsings, ParseOptions, "Usings.cs"),
+        ];
+
+        if (ProbeSource is not null) trees.Add(CSharpSyntaxTree.ParseText(ProbeSource, ParseOptions, "PartialProbe.cs"));
+
         var compilation = CSharpCompilation.Create(
             "Probe",
-            [
-                CSharpSyntaxTree.ParseText(source, ParseOptions, "Probe.cs"),
-                CSharpSyntaxTree.ParseText(GlobalUsings, ParseOptions, "Usings.cs"),
-                CSharpSyntaxTree.ParseText(ProbeSource, ParseOptions, "PartialProbe.cs"),
-            ],
+            trees,
             [.. References.Value, .. references.Select(name => MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")))],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true));
 

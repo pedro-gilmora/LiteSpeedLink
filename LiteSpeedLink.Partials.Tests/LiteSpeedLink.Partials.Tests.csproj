@@ -80,15 +80,15 @@
 			<_Parameter2>$(MSBuildThisFileDirectory)..\SourceCrafter.LiteSpeedLink.ClientGenerator\bin\$(Configuration)\net10.0\SourceCrafter.DependencyInjection.Partial.LiteSpeedLink.Client.dll</_Parameter2>
 		</AssemblyAttribute>
 		<AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
-			<_Parameter1>TestPartialA</_Parameter1>
+			<_Parameter1>LslPartial:SourceCrafter.LiteSpeedLink.Partial.TestA</_Parameter1>
 			<_Parameter2>$(MSBuildThisFileDirectory)TestPartials\PartialA\bin\$(Configuration)\net10.0\SourceCrafter.LiteSpeedLink.Partial.TestA.dll</_Parameter2>
 		</AssemblyAttribute>
 		<AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
-			<_Parameter1>TestPartialB</_Parameter1>
+			<_Parameter1>LslPartial:SourceCrafter.LiteSpeedLink.Partial.TestB</_Parameter1>
 			<_Parameter2>$(MSBuildThisFileDirectory)TestPartials\PartialB\bin\$(Configuration)\net10.0\SourceCrafter.LiteSpeedLink.Partial.TestB.dll</_Parameter2>
 		</AssemblyAttribute>
 		<AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
-			<_Parameter1>TestPartialThrow</_Parameter1>
+			<_Parameter1>LslPartial:SourceCrafter.LiteSpeedLink.Partial.TestThrow</_Parameter1>
 			<_Parameter2>$(MSBuildThisFileDirectory)TestPartials\PartialThrow\bin\$(Configuration)\net10.0\SourceCrafter.LiteSpeedLink.Partial.TestThrow.dll</_Parameter2>
 		</AssemblyAttribute>
 	</ItemGroup>

@@ -1,3 +1,5 @@
+using LiteSpeedLink.Partials.Tests;
+
 namespace LiteSpeedLink.Partials.MismatchTests;
 
 public class MismatchTest
@@ -45,5 +47,10 @@ public class MismatchTest
             Assert.Contains("TestMismatch", message);
             Assert.Contains("ContractVersion", message);
         }
+
+        // Un diagnostico por contenedor: cada uno apunta a la declaracion de su propio Host o Client.
+        var containers = diagnostics.Select(d => d.Location.SourceTree!.GetText().ToString(d.Location.SourceSpan)).Order().ToArray();
+
+        Assert.Equal(new[] { "Client", "Host" }, containers);
     }
 }
