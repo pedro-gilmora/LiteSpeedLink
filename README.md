@@ -302,8 +302,8 @@ Only what the transport needs, decided at compile time:
 | SCLSL024 | Warning | Tcp host with `Tls = TlsMode.Default`: plaintext and unauthenticated when started without a certificate |
 | SCLSL025 | Error | Udp host with a negative `MaxAmplification` |
 | SCLSL026 | Error | Two operations of a host hash to the same 32-bit operation id: rename one |
-| SCLSL028 | Error | An LSL partial writer threw while generating: its layer is skipped |
-| SCLSL029 | Error | An opted-in LSL partial writer can't be bound: the message gives the reason (see "Extending the generators") |
+| SCLSL028 | Error | An LSL partial writer threw while generating: its layer is skipped and the writer is dropped for the rest of that container |
+| SCLSL029 | Error | An opted-in LSL partial writer can't be bound, or a partial listed in `LiteSpeedLinkPartials` isn't loaded: the message gives the reason (see "Extending the generators") |
 
 ## Extending the generators
 
@@ -322,11 +322,11 @@ public sealed class TraceHostWriter : LslHostWriter
 }
 ```
 
-Partials are **opt-in per compilation**: a partial applies only when its assembly name is listed in the `LiteSpeedLinkPartials` MSBuild property (`;` or `,` separated). The partial's own build props set it, and it must be made visible to the compiler:
+Partials are **opt-in per compilation**: a partial applies only when its assembly name is listed in the `LiteSpeedLinkPartials` MSBuild property (`;` or `,` separated). The partial's own build props append it (keeping any partial another package already listed), and it must be made visible to the compiler:
 
 ```xml
 <PropertyGroup>
-	<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+	<LiteSpeedLinkPartials>$(LiteSpeedLinkPartials);SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
 </PropertyGroup>
 <ItemGroup>
 	<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
@@ -335,8 +335,8 @@ Partials are **opt-in per compilation**: a partial applies only when its assembl
 
 Opt-in exists because the compiler server and the IDE share one process across projects: a partial loaded by one project must not change another.
 
-- **SCLSL028** (Error): a writer threw while generating. Its layer is skipped and the text below it is used.
-- **SCLSL029** (Error): an opted-in writer can't be bound. The message gives the reason: no public parameterless constructor, built against another LiteSpeedLink version (`ContractVersion`), the type or its assembly failed to load, the type isn't public, or its constructor throws. It is reported on every container.
+- **SCLSL028** (Error): a writer threw while generating. Its layer is skipped, the text below it is used, and the writer is dropped for the rest of that container.
+- **SCLSL029** (Error): an opted-in writer can't be bound, or a name listed in `LiteSpeedLinkPartials` matches no loaded partial assembly. The message gives the reason: no public parameterless constructor, built against another LiteSpeedLink version (`ContractVersion`), the type or its assembly failed to load, the type isn't public, its constructor throws, it hides an aspect with `new` instead of `override`, or the partial is listed in `LiteSpeedLinkPartials` but not loaded (not referenced as an analyzer). It is reported on every container.
 
 The writer API (`LslWriterBase`, `LslHostWriter`, `LslClientWriter`, `CodeWriter`, the descriptors) is the contract source in [`SourceCrafter.LiteSpeedLink.Helpers/Interop/`](SourceCrafter.LiteSpeedLink.Helpers/Interop/): `LslWriters.cs`, `LslCodeWriter.cs`, `LslPartialDescriptors.cs`. Design: [docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md](docs/superpowers/specs/2026-11-25-lsl-generator-partials-design.md).
 
