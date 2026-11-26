@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		Parcial LSL de grains: turno por clave y activacion por clave en las unidades [Grain] del host.
+		El nombre del ensamblado debe empezar por 'SourceCrafter.LiteSpeedLink.Partial'; enlaza el contrato compartido como fuente.
+	-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<AssemblyName>SourceCrafter.LiteSpeedLink.Partial.Grains</AssemblyName>
+		<RootNamespace>SourceCrafter.LiteSpeedLink.Partial.Grains</RootNamespace>
+		<EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+		<IsRoslynComponent>true</IsRoslynComponent>
+		<LangVersion>latest</LangVersion>
+		<Nullable>enable</Nullable>
+		<IsPackable>false</IsPackable>
+		<Configurations>Debug;Release;DEBUG_SG</Configurations>
+		<!-- Los mensajes LSLGR00x son frases fijadas por el plan, con punto final. -->
+		<NoWarn>$(NoWarn);RS1032</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.9.2" PrivateAssets="all" />
+		<Compile Include="..\SourceCrafter.LiteSpeedLink.Helpers\Interop\*.cs" Link="Interop\%(Filename)%(Extension)" />
+		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
+		<AdditionalFiles Include="AnalyzerReleases.Shipped.md" />
+		<AdditionalFiles Include="AnalyzerReleases.Unshipped.md" />
+	</ItemGroup>
+
+</Project>
