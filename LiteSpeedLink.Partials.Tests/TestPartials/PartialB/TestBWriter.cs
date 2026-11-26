@@ -37,3 +37,32 @@ public sealed class TestBWriter : LslHostWriter
             base.WriteResolution(op, w);
     }
 }
+
+/// <summary>
+/// Cliente, prioridad 1. Sobre <c>MarkB</c> reemplaza la conexion por el miembro <c>__altConnection</c> del contenedor (que
+/// anade su <c>OnContainer</c>); sobre <c>MarkToken</c> anade el token como comentario (en la variante sync lanza: SCLSL028).
+/// </summary>
+public sealed class TestBClientWriter : LslClientWriter
+{
+    public override int Priority => 1;
+
+    private static bool Has(ISymbol symbol, string mark) => symbol.GetAttributes().Any(a => a.AttributeClass?.Name == mark);
+
+    public override void WriteConnectionChoice(in OperationDescriptor op, CodeWriter w)
+    {
+        if (Has(op.Method, "MarkB"))
+        {
+            w.Append(w.Member("__altConnection"));
+            return;
+        }
+
+        base.WriteConnectionChoice(op, w);
+
+        if (Has(op.Method, "MarkToken")) w.Append(" /*" + w.Token + "*/");
+    }
+
+    public override void OnContainer(in ContainerDescriptor container, PartialOutput output) =>
+        output.AddSource("PartialProbe.TestB." + container.ClassName, "// added by TestB\n"
+            + (container.Namespace is { Length: > 0 } ns ? "namespace " + ns + ";\n" : "")
+            + "partial class " + container.ClassName + "\n{\n    internal " + container.ConnectionTypeFullName + " __altConnection => __connection;\n}\n");
+}

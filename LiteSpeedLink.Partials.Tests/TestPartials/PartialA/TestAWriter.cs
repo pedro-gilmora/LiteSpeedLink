@@ -17,7 +17,7 @@ public sealed class TestAWriter : LslHostWriter
 
     public override int Priority => 0;
 
-    private static bool Has(ISymbol symbol, string mark) => symbol.GetAttributes().Any(a => a.AttributeClass?.Name == mark);
+    internal static bool Has(ISymbol symbol, string mark) => symbol.GetAttributes().Any(a => a.AttributeClass?.Name == mark);
 
     public override void WriteBeforeCall(in OperationDescriptor op, CodeWriter w)
     {
@@ -47,7 +47,7 @@ public sealed class TestAWriter : LslHostWriter
         w.Append("global::PartialProbe.Counters.Pass(" + w.Local("__a") + ", " + w.Lower + ")");
     }
 
-    private static void Wrap(ISymbol symbol, string mark, string aspect, CodeWriter w)
+    internal static void Wrap(ISymbol symbol, string mark, string aspect, CodeWriter w)
     {
         if (Has(symbol, mark))
             w.Append("/*" + aspect + "{*/").Append(w.Lower).Append("/*}" + aspect + "*/");
@@ -94,4 +94,40 @@ public sealed class TestAWriter : LslHostWriter
         output.ReportDiagnostic(Diagnostic.Create(Seen, container.Symbol.Locations.FirstOrDefault(), container.ClassName));
         output.AddDisposer("__probeA", false);
     }
+}
+
+/// <summary>
+/// Cliente, prioridad 0. Sobre <c>MarkA</c> la conexion pasa por <c>Counters.Route(...)</c>; sobre <c>MarkAll</c> (operacion,
+/// contrato o contenedor) cada aspecto restante envuelve su capa inferior en <c>/*Aspecto{*/ ... /*}Aspecto*/</c>.
+/// </summary>
+public sealed class TestAClientWriter : LslClientWriter
+{
+    public override int Priority => 0;
+
+    public override void WriteConnectionChoice(in OperationDescriptor op, CodeWriter w)
+    {
+        if (TestAWriter.Has(op.Method, "MarkA"))
+            w.Append("global::PartialProbe.Counters.Route(" + w.Lower + ")");
+        else if (TestAWriter.Has(op.Method, "MarkAwait"))
+            w.Append("(" + w.Await("global::System.Threading.Tasks.Task.FromResult(" + w.Lower + ")") + ")");
+        else
+            base.WriteConnectionChoice(op, w);
+    }
+
+    public override void WriteConnection(in ContainerDescriptor c, CodeWriter w) => TestAWriter.Wrap(c.Symbol, "MarkAll", "Connection", w);
+
+    public override void WriteUnitAccessor(in UnitDescriptor unit, CodeWriter w) => TestAWriter.Wrap(unit.Contract.Symbol!, "MarkAll", "UnitAccessor", w);
+
+    public override void WriteCallShape(in OperationDescriptor op, CodeWriter w) => TestAWriter.Wrap(op.Method, "MarkAll", "CallShape", w);
+
+    public override void WriteRequestWriter(in OperationDescriptor op, CodeWriter w)
+    {
+        TestAWriter.Wrap(op.Method, "MarkAll", "RequestWriter", w);
+
+        // Fija la regla OnWire del cliente: viaja todo salvo el token y los out.
+        if (TestAWriter.Has(op.Method, "MarkAll"))
+            w.Append("/*wire:" + string.Join(",", op.Parameters.Where(p => p.OnWire).Select(p => p.Name)) + "*/");
+    }
+
+    public override void WriteResponseReader(in OperationDescriptor op, CodeWriter w) => TestAWriter.Wrap(op.Method, "MarkAll", "ResponseReader", w);
 }
