@@ -46,6 +46,7 @@
 		<Compile Include="$(MSBuildThisFileDirectory)*.cs">
 			<Link>Shared\%(Filename)%(Extension)</Link>
 		</Compile>
+		<Compile Include="$(MSBuildThisFileDirectory)Interop\*.cs" Link="Interop\%(Filename)%(Extension)" />
 		<AdditionalFiles Include="$(MSBuildThisFileDirectory)AnalyzerReleases.*.md" Link="%(Filename)%(Extension)" />
 		<None Include="$(OutputPath)$(AssemblyName).dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
 	</ItemGroup>

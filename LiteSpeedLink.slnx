@@ -35,6 +35,7 @@
   <Folder Name="/Tests/">
     <Project Path="Application.Contracts/Application.Contracts.csproj" />
     <Project Path="LiteSpeedLink.Benchmarks/LiteSpeedLink.Benchmarks.csproj" />
+    <Project Path="LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj" />
     <Project Path="LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj" />
     <Project Path="LiteSpeedLink/LiteSpeedLink.csproj" />
   </Folder>
