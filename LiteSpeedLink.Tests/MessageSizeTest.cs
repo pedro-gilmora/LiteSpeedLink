@@ -165,7 +165,7 @@ public class MessageSizeTest
             public int Echo(int value) => value;
         }
 
-        [ServiceHost(ServiceConnectionType.Tcp)]
+        [ServiceHost(ServiceConnectionType.Tcp, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         public sealed partial class Host;

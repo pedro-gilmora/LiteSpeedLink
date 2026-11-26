@@ -200,7 +200,7 @@ public class CompactFramingTest
             IMPLS
         }
 
-        [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+        [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         public sealed partial class Host;

@@ -363,7 +363,7 @@ public class SecurityHardeningTest
             public int Echo(int value) => value;
         }
 
-        [ServiceHost(ServiceConnectionType.TRANSPORT TLS)]
+        [ServiceHost(ServiceConnectionType.TRANSPORT TLS HOST)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         public sealed partial class Host;
@@ -374,8 +374,8 @@ public class SecurityHardeningTest
         public sealed partial class Client;
         """;
 
-    static GeneratorHarness.Result Generate(string transport, string tls = "", string? target = "net10.0-windows") => GeneratorHarness.Run(
-        Source.Replace("TRANSPORT", transport).Replace("TLS", tls),
+    static GeneratorHarness.Result Generate(string transport, string tls = "", string? target = "net10.0-windows", string host = "") => GeneratorHarness.Run(
+        Source.Replace("TRANSPORT", transport).Replace("TLS", tls).Replace("HOST", host),
         target is null ? null : new Dictionary<string, string> { ["build_property.TargetFramework"] = target });
 
     static string HostOf(GeneratorHarness.Result r) => r.Sources.Single(s => s.Key.Contains("Host.host")).Value;
@@ -399,7 +399,7 @@ public class SecurityHardeningTest
     [Fact]
     public void ServerChainClientTakesNoCertificate()
     {
-        var r = Generate("Tcp", ", Tls = TlsMode.Server, Check = CertificateCheck.Chain");
+        var r = Generate("Tcp", ", Tls = TlsMode.Server, Check = CertificateCheck.Chain", host: ", AllowUntrustedPeers = true");
 
         r.Errors.Should().BeEmpty();
         ClientOf(r).Should().Contain("(string hostname, int port)")
@@ -421,6 +421,28 @@ public class SecurityHardeningTest
     public void QuicWithoutTlsIsRejected()
         => Generate("Quic", ", Tls = TlsMode.None").HasDiagnostic("SCLSL022").Should().BeTrue();
 
+    /// <summary>
+    /// MemoryPack solo es seguro con datos de confianza: un host de red debe autenticar a sus pares con TLS mutuo antes de deserializar,
+    /// o declarar que todos son de confianza (<c>AllowUntrustedPeers</c>). Tcp por defecto sin certificado es texto plano: no lo garantiza.
+    /// </summary>
+    [Theory]
+    [InlineData("Tcp", "", true)]
+    [InlineData("Tcp", ", Tls = TlsMode.None", true)]
+    [InlineData("Tcp", ", Tls = TlsMode.Server", true)]
+    [InlineData("Quic", ", Tls = TlsMode.Server", true)]
+    [InlineData("Udp", "", true)]
+    [InlineData("Tcp", ", Tls = TlsMode.Mutual", false)]
+    [InlineData("Quic", "", false)]
+    [InlineData("Quic", ", Tls = TlsMode.Mutual, Check = CertificateCheck.Chain", false)]
+    [InlineData("Local", "", false)]
+    [InlineData("Memory", "", false)]
+    public void NetworkHostsMustAuthenticateTheirPeers(string transport, string tls, bool rejected)
+    {
+        Generate(transport, tls).HasDiagnostic("SCLSL027").Should().Be(rejected);
+
+        if (rejected) Generate(transport, tls, host: ", AllowUntrustedPeers = true").Errors.Should().BeEmpty();
+    }
+
     /// <summary>Hallazgo 4: limite de amplificacion UDP fijado en compilacion; 3 por defecto (RFC 9000 8.1), 0 explicito = sin limite.</summary>
     [Theory]
     [InlineData("", "maxAmplification: 3", null)]
@@ -429,7 +451,7 @@ public class SecurityHardeningTest
     [InlineData(", MaxAmplification = -1", null, "SCLSL025")]
     public void UdpMaxAmplificationIsFixedAtCompileTime(string amplification, string? emitted, string? error)
     {
-        var r = GeneratorHarness.Run(Source.Replace("[ServiceHost(ServiceConnectionType.TRANSPORT TLS)]", "[ServiceHost(ServiceConnectionType.Udp" + amplification + ")]")
+        var r = GeneratorHarness.Run(Source.Replace("[ServiceHost(ServiceConnectionType.TRANSPORT TLS HOST)]", "[ServiceHost(ServiceConnectionType.Udp, AllowUntrustedPeers = true" + amplification + ")]")
             .Replace("TRANSPORT", "Udp").Replace("TLS", ""), new Dictionary<string, string> { ["build_property.TargetFramework"] = "net10.0-windows" });
 
         if (error is not null)

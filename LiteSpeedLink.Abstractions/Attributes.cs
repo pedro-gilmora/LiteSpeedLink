@@ -38,6 +38,12 @@ public sealed class ServiceHostAttribute(ServiceConnectionType connectionType = 
     /// 3 por defecto; 0 = sin limite (solo redes de confianza).
     /// </summary>
     public int MaxAmplification { get; set; } = 3;
+    /// <summary>
+    /// Tcp/Quic/Udp sin TLS mutuo (Tcp por defecto, <see cref="TlsMode.None"/>, <see cref="TlsMode.Server"/>, Udp) aceptan pares sin autenticar
+    /// cuyos bytes deserializa MemoryPack, que solo es seguro con datos de confianza: SCLSL027 salvo que se declare aqui que todos los pares lo son
+    /// (red privada, pruebas locales).
+    /// </summary>
+    public bool AllowUntrustedPeers { get; set; }
 }
 
 [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]

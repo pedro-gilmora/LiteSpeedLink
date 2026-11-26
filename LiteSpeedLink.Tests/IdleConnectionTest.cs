@@ -220,7 +220,7 @@ public class IdleConnectionTest
             public int Echo(int value) => value;
         }
 
-        [ServiceHost(ServiceConnectionType.Tcp TLS)]
+        [ServiceHost(ServiceConnectionType.Tcp TLS, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         public sealed partial class Host;

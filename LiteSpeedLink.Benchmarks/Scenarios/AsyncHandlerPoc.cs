@@ -27,7 +27,7 @@ public sealed class AsyncWorkImpl : IAsyncWork
     }
 }
 
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None),
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true),
  ServiceProvider,
  Scoped<IAsyncWork, AsyncWorkImpl>]
 public partial class AsyncWorkService;

@@ -43,7 +43,7 @@ public sealed class ChatHandler(ChatRooms rooms, ILogger<ChatHandler> logger) : 
     }
 }
 
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
 [ServiceProvider]
 [Singleton<ChatRooms>]
 [Hosted<ILogger<ChatHandler>>]

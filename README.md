@@ -44,19 +44,19 @@ public interface IAuth : IServiceUnit
 ### 2. Host
 
 ```csharp
-[ServiceHost(ServiceConnectionType.Tcp)]
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // plaintext on localhost; see Security
 [ServiceProvider]
 [Singleton<TrimName>]
 [Scoped<IAuth, AuthService>]
 public partial class TcpTextService;
 
-using var host = TcpTextService.Start(5102, null);
+using var host = TcpTextService.Start(5102);
 ```
 
 ### 3. Client
 
 ```csharp
-[ServiceClient(ServiceConnectionType.Tcp)]
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
 [ServiceUnit<IAuth>]
 [ServiceProvider]
 [Singleton<Exclaim>]
@@ -108,9 +108,9 @@ TLS is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`. The generator
 
 | `Tls` | Effect |
 |---|---|
-| `Default` | Tcp: mutual TLS when a certificate is passed, plaintext otherwise. Quic: `Mutual` |
-| `None` | No TLS and no certificate parameter. Not allowed on Quic (SCLSL022) |
-| `Server` | Only the host presents a certificate; the client validates it |
+| `Default` | Tcp: mutual TLS when a certificate is passed, plaintext otherwise (so a host needs `AllowUntrustedPeers`, SCLSL027). Quic: `Mutual` |
+| `None` | No TLS and no certificate parameter. Not allowed on Quic (SCLSL022). Needs `AllowUntrustedPeers` (SCLSL027) |
+| `Server` | Only the host presents a certificate; the client validates it. Needs `AllowUntrustedPeers` (SCLSL027) |
 | `Mutual` | Both ends present and validate a certificate |
 
 | `Check` | Remote certificate accepted when |
@@ -145,16 +145,22 @@ Message size and memory per connection:
 
 A request id that repeats while its stream is still running is rejected.
 
-These limits bound what one peer holds, but a peer that keeps sending valid requests is never idle: without authentication it can still keep up to 64 connections per address open. Only mutual TLS stops unknown peers from connecting at all, so a Tcp host left on `Tls = TlsMode.Default` gets warning SCLSL024. Set `Mutual` (or `Server`) to require TLS, or `None` to state that plaintext is intended.
+These limits bound what one peer holds, but a peer that keeps sending valid requests is never idle: without authentication it can still keep up to 64 connections per address open. Only mutual TLS stops unknown peers from connecting at all.
+
+**Network hosts must authenticate their peers.** Requests are deserialized with [MemoryPack](https://github.com/Cysharp/MemoryPack), which its authors recommend for trusted data only, not for input from untrusted parties. So a Tcp, Quic or Udp host whose peers aren't guaranteed to be mutually authenticated at compile time (Tcp with `Default`, `None` or `Server`; Quic with `Server`; any Udp host) is error **SCLSL027**. Set `Tls = TlsMode.Mutual`, or state that every peer that can reach the host is trusted (private network, local tests):
+```csharp
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
+```
+With the opt-out, a Tcp host left on `Tls = TlsMode.Default` still gets warning SCLSL024, because it runs in plaintext when started without a certificate: set `Server` to require TLS, or `None` to state that plaintext is intended.
 
 `Local` outside Windows puts its socket in a directory only its user can use: `$XDG_RUNTIME_DIR`; otherwise `/var/run/lsl` for root, or `~/.lsl` with mode 0700 for anyone else (never the shared `/tmp`, where another user could create or swap the path). Startup fails if that directory is a link or belongs to another user.
 
 `Memory` (and `Local` on Windows) uses named shared memory in the session with default security, so only processes of the same user can open it. Even so, nothing a peer writes into the rings is trusted: their layout and node offsets are checked against the local mapping, message lengths are capped at 16 MB (64 MB of partial messages per endpoint), and a malformed message is dropped without stopping the reader.
 
-**Udp has no authentication, and replies go to the source address of the request, which can be spoofed**, so a host could be used to reflect traffic at someone else. Like QUIC before it validates an address (RFC 9000 §8.1, also recommended for CoAP in RFC 9175), a host never sends more than 3× the bytes it received for a request, counted on the wire (IP and UDP headers included):
+**Udp has no authentication, and replies go to the source address of the request, which can be spoofed**, so a host could be used to reflect traffic at someone else. That's why every Udp host needs `AllowUntrustedPeers = true` (SCLSL027). Like QUIC before it validates an address (RFC 9000 §8.1, also recommended for CoAP in RFC 9175), a host never sends more than 3× the bytes it received for a request, counted on the wire (IP and UDP headers included):
 ```csharp
-[ServiceHost(ServiceConnectionType.Udp)]                        // 3× (default)
-[ServiceHost(ServiceConnectionType.Udp, MaxAmplification = 0)]  // no limit: trusted networks only
+[ServiceHost(ServiceConnectionType.Udp, AllowUntrustedPeers = true)]                        // 3× (default)
+[ServiceHost(ServiceConnectionType.Udp, AllowUntrustedPeers = true, MaxAmplification = 0)]  // no limit: trusted networks only
 ```
 A reply that doesn't fit isn't sent. The host sends a 5-byte `TooLarge` notice instead (its cost is reserved up front, so it always fits), and the call fails at once with an `InvalidOperationException` instead of waiting for a timeout. A stream that runs over stops at that point. A negative value is **SCLSL025**. Use Tcp or Quic for large replies to untrusted peers.
 

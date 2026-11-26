@@ -77,7 +77,7 @@
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration.Metadata" Version="2.26.329.330" />
-		<PackageReference Include="MemoryPack" Version="1.21.4" />
+		<PackageReference Include="MemoryPack" Version="1.22.0" />
 		<ProjectReference Include="..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
 
 	</ItemGroup>

@@ -359,7 +359,7 @@ public sealed class FeaturesImpl : IFeatures
     }
 }
 
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None),
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true),
  ServiceProvider,
  Singleton<FeatureTokens>,
  Singleton<FeatureAuth>,

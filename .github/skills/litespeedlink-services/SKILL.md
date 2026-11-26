@@ -94,5 +94,6 @@ public sealed class NonEmptySku : IPipeline<string>
 | CS0103 `Lifetime` | `using SourceCrafter.DependencyInjection.Constants;` |
 | Host and client disagree after a contract change | Rebuild both from the same contract version; ids are hashes of the signatures. |
 | **SCLSL026** | Two operations hash to the same id: rename one. |
+| **SCLSL027** | Network host without mutual TLS: set `Tls = TlsMode.Mutual`, or `AllowUntrustedPeers = true` only if every peer is trusted. See skill `litespeedlink-security`. |
 | **SCLSL024** warning | Tcp host without explicit TLS: see skill `litespeedlink-security`. |
 | Validation inside the handler body | Use `[ServerProcessor<T>]` so it runs before the handler (and before any `[ServerCache]` lookup). |

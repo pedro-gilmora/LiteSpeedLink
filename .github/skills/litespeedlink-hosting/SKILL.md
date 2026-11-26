@@ -22,7 +22,7 @@ Both make the generated host a singleton of the app, set its `HostServices` to t
 ## App services in handlers
 
 ```csharp
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None)]   // trusted internal network: plaintext on purpose
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // trusted internal network: plaintext on purpose (else SCLSL027)
 [ServiceProvider]
 [Hosted<ILogger<NotesHandler>>]            // app singleton/transient: resolved from builder.Services
 [Hosted<NotesStore>]

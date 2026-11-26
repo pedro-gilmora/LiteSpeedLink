@@ -38,7 +38,7 @@ public class ServerCacheGeneratorTest
             public int Plain(int n) => n;
         }
 
-        [ServiceHost(ServiceConnectionType.CONN)]
+        [ServiceHost(ServiceConnectionType.CONN, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<Trim>]
         [Scoped<IContract, Impl>]

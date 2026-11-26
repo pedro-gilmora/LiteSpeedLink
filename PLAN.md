@@ -1062,6 +1062,9 @@ Revision de seguridad local con el skill `claude-security-review` (prompt de Ant
 - [x] Revision final del diff `dev...security/hardening` (con submodulos; skill en modo DIFF + HARDENING): sin hallazgos >= 0,8 (comprobado: el reintento solo repite lo que el host no despacho, QUIC solo reintenta la apertura del stream, aritmetica en long, TLS falla cerrado, ningun hilo deja escapar excepciones). Dos limites por debajo del umbral:
   - Corregido: sin `XDG_RUNTIME_DIR`, `<tmp>/lsl-<usuario>` dejaba una carrera entre comprobar el enlace y el `chmod` (otro usuario es dueno de la entrada en `/tmp` y puede cambiarla entre las dos y devolverla antes de la comprobacion final, asi que recomprobar no la cierra). Ahora `~/.lsl` (nadie mas crea entradas en el home); sin `HOME` falla con un mensaje claro. Check en `LocalSocketDirectoryMustBePrivate` (Linux).
   - Sin cambio en la revision final, corregido despues: el listener QUIC no tenia tope global ni por direccion (anterior a la rama). Con mTLS + `Pinned` solo afectaba al coste del handshake, pero con `Tls = Server` (clientes sin autenticar) cualquiera podia abrir conexiones sin limite, cada una con 256 streams y su presupuesto de 4 MB: el mismo bloqueo ya cerrado en TCP. Ahora `StartQuicServerAsync` tiene `maxConnections` (1024) y `maxConnectionsPerAddress` (64, `AddressLimiter`) como TCP: lleno no acepta (MsQuic rechaza al llenarse su cola), la conexion sobrante de una direccion se cierra al aceptarla, antes de abrir streams. Coste solo al abrir/cerrar conexion (`--alloc quiccmp` Lsl_Unary 926 B, Lsl_Stream 1010 B, igual). Test `QuicHasThePerAddressLimitToo` (sin el tope falla). `TestQuicCallDoesNotThrowInternally` cuenta las `QuicException` de todo el proceso y fallaba en paralelo con el nuevo (que las provoca a proposito): pasa a su propia coleccion sin paralelismo. LSL 206/206 (x3).
+- [x] MemoryPack 1.21.4 -> 1.22.0 (Cysharp/MemoryPack#477: lector y formatters de string, arrays multidimensionales, BrotliString y BitArray endurecidos frente a datos malformados; formato de los datos validos sin cambios). Todo es net10.0, asi que MEMPACK043 (`DateTimeOffset` < .NET 10) no aplica. LSL 221/221.
+  - Aviso del README de MemoryPack (11/2026): solo datos de confianza; no recomendado con entradas de terceros no autenticados (endpoints publicos), recomiendan MessagePack v4. Para LSL: expuesto a redes no confiables solo con `Tls = Mutual` + `Check = Pinned` (el handshake rechaza al par antes de deserializar).
+- [x] SCLSL027 (error): host de red cuyos pares no estan autenticados con TLS mutuo garantizado en compilacion (Tcp `Default`/`None`/`Server`, Quic `Server`, todo Udp) salvo `[ServiceHost(..., AllowUntrustedPeers = true)]` (declaracion de que todo par que llega es de confianza). Tcp `Default` cuenta como no autenticado (sin certificado es texto plano); con el opt-out sigue SCLSL024. Memory/Local no salen de la maquina. El host se genera igual (el error ya para la compilacion; sin errores CS de rebote). Solo hosts: son los que deserializan peticiones de pares desconocidos. Opt-out en demos, muestras, bancos, plantillas de tests y KestrelPoc (todos texto plano en localhost a proposito). Test `NetworkHostsMustAuthenticateTheirPeers` (10 casos; 5 fallan sin la regla). README, skills `litespeedlink-security`/`-hosting`/`-services`. LSL 231/231.
 
 ## Tramas compactas (rama `perf/compact-framing`, sobre `security/hardening`)
 
@@ -1096,6 +1099,79 @@ Que capas inferiores pueden sustituir campos de LSL: QUIC no conserva limites de
   - `appsettings` se resolvia contra el directorio actual (`Path.GetFullPath`): lanzada desde otra carpeta o como servicio, configuracion vacia sin error (el fichero es opcional). Ahora `AppContext.BaseDirectory`. Test `TheSettingsFileIsResolvedNextToTheApplication`.
   - Comprobado con un consumidor que solo referencia `SourceCrafter.DependencyInjection.MsConfiguration`: compila sin avisos y lee la configuracion ejecutado desde `%TEMP%`.
 - LSL: generadores con `SourceCrafter.DependencyInjection.Metadata` `ExcludeAssets=compile;runtime` (compilan las fuentes de los atributos como internas; sin ello CS0436 al depender el generador DI de `Metadata`). DI 212/212, LSL 221/221, `KestrelPoc` y demo OK.
+
+## Alternativa a Orleans: complemento de grains sobre LiteSpeedLink (plan; nada implementado)
+
+Objetivo: cubrir las razones para elegir Orleans (instancias con estado por clave, una llamada a la vez por instancia, repartir por servidores) sin perder lo que LSL decide en compilacion. Fuera de alcance por las reglas del proyecto: descubrimiento dinamico y negociacion de versiones.
+
+**Decisiones del usuario:** direcciones de los hosts por JSON; un complemento enchufable encima de LSL, en paquetes nuevos, sin tocar el estado actual (ni la API interna ni la publica); avisar si algo exigiera cambiar la API interna (no lo exige, ver abajo).
+
+### Correspondencia
+
+| Orleans | LiteSpeedLink + complemento |
+|---|---|
+| Silo | Host generado (`[ServiceHost]`), un proceso |
+| Tipo de grain | Unidad de servicio marcada como de clave (contrato `IServiceUnit` + su handler) |
+| Grain (instancia por clave) | Instancia de la unidad para una clave: se crea en la primera llamada y se desaloja ociosa |
+| Cluster | El mismo host desplegado N veces, direcciones en JSON |
+| Membresia + directorio + colocacion | Hash de la clave sobre la lista de direcciones, en el cliente; sin directorio |
+
+Cada copia del host sirve todas las unidades (como silos con todos los tipos de grain). Las unidades sin clave siguen exactamente como hoy.
+
+### Sin cambios en LSL: puntos de enganche ya publicos
+
+- **Host:** el host generado resuelve el handler de un scope por peticion (`CreateScope()` y `scope.Calc.Add(...)`). El complemento genera una clase que implementa el contrato y reenvia a la instancia de la clave; se registra en su lugar (`[Scoped<ICalc, CalcGrain>]`). El host no lo distingue.
+- **Cliente:** el cliente generado esta atado a una conexion (`__connection` en su constructor) y no se toca. El complemento genera un enrutador que implementa el contrato con un cliente generado por direccion (constructor publico).
+- **Configuracion:** `[JsonSetting<T>]` del paquete de configuracion de DI, el mismo que ya da `RemoteOptions`.
+- Los generadores no ven la salida de otros generadores: el registro en el contenedor lo escribe el usuario (no puede emitirlo el complemento para que lo lea el generador DI). El generador del complemento lo comprueba y da un diagnostico si falta o no coincide.
+
+### Elementos
+
+- [ ] **G1. Instancias por clave en un host** (paquetes nuevos `SourceCrafter.LiteSpeedLink.Grains` + su generador).
+  - Clave: parametro `[GrainKey]` o el primero de cada operacion; mismo tipo en todas (diagnostico si no). Viaja como un parametro mas (Orleans la lleva en la referencia).
+  - Una llamada a la vez por clave: semaforo por activacion (`WaitAsync`; `Wait` en operaciones sincronas). Un stream conserva el turno hasta terminar (simple y seguro; documentado).
+  - Creacion por factoria del contenedor (la instancia, `Transient`, recibe sus dependencias por DI en compilacion); desalojo tras un plazo ocioso (JSON, un temporizador por tabla), con `Dispose`/`DisposeAsync` de la instancia.
+  - Coste por llamada: busqueda en diccionario + semaforo sin contencion.
+  - Prueba: N llamadas concurrentes a una clave nunca se solapan; claves distintas en paralelo; desalojo y recreacion.
+- [ ] **G2. Varios hosts desde JSON** (mismo paquete).
+  - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
+  - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).
+  - Caida: si no se puede conectar con el host de la clave, la siguiente direccion. Una llamada que falla a mitad NO se reintenta en otro host (no se sabe si se ejecuto); solo importa si la operacion no es idempotente.
+  - Limite aceptado: al mover una clave se pierde su estado en memoria (G3 lo cubre para quien persista).
+  - Prueba: tres hosts locales; claves repartidas; con uno parado, sus claves van al siguiente y las demas no se mueven.
+- [ ] **G3. Estado persistente (opcional, despues de G1/G2).** Interfaz de almacen por tipo de estado registrada en DI (el usuario aporta la implementacion): carga al activar, guarda cuando la instancia lo pide.
+- Descartados, con motivo:
+  - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
+  - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.
+  - Transacciones distribuidas y recordatorios durables: mucho coste (almacen + planificador) para el uso previsto.
+
+### Evaluacion: que se sigue decidiendo en compilacion
+
+| Pieza | En compilacion | En ejecucion | Coste por llamada |
+|---|---|---|---|
+| Contrato, transporte, TLS, tramas, serializacion, DI | Todo, igual que hoy | Nada | 0 |
+| Tipo de clave y de instancia, operaciones con clave | Generador del complemento | - | 0 |
+| Activacion por clave | - | Tabla de instancias vivas | 1 busqueda |
+| Turno por clave | - | Semaforo de la activacion | 1 `WaitAsync` sin contencion |
+| Desalojo | - | Plazo (JSON) y temporizador | 0 |
+| Colocacion | Funcion de hash y politica de caida | Lista de direcciones (JSON) | 1 hash + 1 llamada por interfaz |
+
+Ninguna decision que hoy es de compilacion pasa a ejecucion: lo nuevo en ejecucion es lo que por naturaleza es dato de ejecucion (que claves estan vivas, que hosts responden, la lista de direcciones, que ya hoy viene de JSON para un host). Sin reflexion ni genericos abiertos: Native AOT se mantiene.
+
+### Medicion contra Orleans 10.4.2 (`LiteSpeedLink.Benchmarks.Orleans`)
+
+Proyecto aparte (Orleans y su generador no entran en `LiteSpeedLink.Benchmarks`; fuera de `LiteSpeedLink.slnx`). Cada uno como lo usaria una aplicacion: contrato tipado y codigo generado, servidor y cliente en un proceso sobre TCP loopback, sin TLS ni logging. Orleans: un silo con clustering de localhost y un cliente externo por el gateway. `--check` valida cada fila; la medicion valida antes de medir. `HarnessConfig` enlazado (afinidad a P-cores). Arnes de publicacion, .NET 10.0.15, i9-14900HX:
+
+| Fila | LSL | Orleans | Orleans / LSL |
+|---|---|---|---|
+| Unaria (1, 2) -> 3 | 57,9 us, 503 B | 65,1 us, 1574 B | 1,13x tiempo, 3,1x memoria |
+| Stream de 1000 enteros | 85,2 us, 509 B | 734,0 us, 47 064 B | 8,6x tiempo, 92x memoria |
+| 100 unarias concurrentes | 1697 us (+-274), 61 624 B | 324,7 us, 157 045 B | **0,20x tiempo**, 2,5x memoria |
+
+- Una llamada sola: parejos en tiempo (domina el loopback), LSL asigna un tercio. Streams: LSL 8,6x mas rapido.
+- **Concurrencia en una conexion: Orleans 5x mas rapido** (3,2 frente a 17 us por llamada). No es un artefacto del banco: coincide con lo medido antes (`--alloc conc`, UDS: 18,9 us/op con 64 a la vez). Orleans reparte entre 100 grains (claves 0..99, como se usa); LSL atiende las 100 en paralelo en un host.
+- [ ] **C1. Rendimiento de llamadas concurrentes por conexion** (nucleo de LSL: fuera de este complemento, necesita aprobacion aparte porque toca el estado actual). Buscar la causa raiz antes de proponer nada; la tabla de Orleans da la referencia (~3 us/llamada con 100 en vuelo).
+- CSV y log de BDN: carpeta de la sesion `files/bdn-orleans` (no versionada).
 
 ## Resultados vigentes (BDN `--fast`, mascara 6369, .NET 10.0.12, i9-14900HX)
 

@@ -9,7 +9,7 @@ namespace SourceCrafter.LiteSpeedLink;
 
 // Mismo contrato y pipeline que TextService/TextServiceClient (Memory), por transporte.
 
-[ServiceHost(ServiceConnectionType.Udp)]
+[ServiceHost(ServiceConnectionType.Udp, AllowUntrustedPeers = true)]
 [ServiceProvider]
 [Singleton<TrimName>]
 [Singleton<Upper>]
@@ -31,7 +31,7 @@ public partial class UdpTextService;
 [Singleton<IntToString>]
 public sealed partial class UdpTextServiceClient;
 
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
 [ServiceProvider]
 [Singleton<TrimName>]
 [Singleton<Upper>]

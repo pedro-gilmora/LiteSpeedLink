@@ -89,7 +89,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
 
 #if CLIENT_PARTIAL
 
-            if (TryGetConnectionType(container.ContainerType, ServiceClientAttr, out var clientConnection, out var tls, out var check, out _))
+            if (TryGetConnectionType(container.ContainerType, ServiceClientAttr, out var clientConnection, out var tls, out var check, out _, out _))
             {
                 var isLocal = ResolveLocal(container, ref clientConnection);
                 if (clientConnection == 3 && tls == TlsNone)
@@ -98,7 +98,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, cancelToken);
             }
 #else
-            if (TryGetConnectionType(container.ContainerType, ServiceHostAttr, out var hostConnection, out var tls, out var check, out var maxAmplification))
+            if (TryGetConnectionType(container.ContainerType, ServiceHostAttr, out var hostConnection, out var tls, out var check, out var maxAmplification, out var allowUntrustedPeers))
             {
                 var isLocal = ResolveLocal(container, ref hostConnection);
                 if (hostConnection == 3 && tls == TlsNone)
@@ -107,7 +107,9 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     contribution.ReportDiagnostic(Diagnostic.Create(InvalidMaxAmplification, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name, maxAmplification));
                 else
                 {
-                    if (hostConnection == 2 && tls == TlsDefault)
+                    if (!allowUntrustedPeers && AcceptsUnauthenticatedPeers(hostConnection, tls))
+                        contribution.ReportDiagnostic(Diagnostic.Create(UnauthenticatedPeers, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name, ConnectionNames[hostConnection]));
+                    else if (hostConnection == 2 && tls == TlsDefault)
                         contribution.ReportDiagnostic(Diagnostic.Create(PlaintextTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
 
                     GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification, cancelToken);
@@ -226,26 +228,28 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         out int connectionType,
         out int tls,
         out int check,
-        out int maxAmplification)
+        out int maxAmplification,
+        out bool allowUntrustedPeers)
     {
         foreach (var attr in containerType.GetAttributes())
         {
             if (attr.AttributeClass?.ToDisplayString() != attributeMetadataName) continue;
 
             connectionType = (int?)attr.ConstructorArguments.FirstOrDefault().Value ?? 0;
-            (tls, check, maxAmplification) = (0, 0, DefaultMaxAmplification);
+            (tls, check, maxAmplification, allowUntrustedPeers) = (0, 0, DefaultMaxAmplification, false);
 
             foreach (var arg in attr.NamedArguments)
             {
                 if (arg.Key == "Tls" && arg.Value.Value is int t) tls = t;
                 else if (arg.Key == "Check" && arg.Value.Value is int c) check = c;
                 else if (arg.Key == "MaxAmplification" && arg.Value.Value is int a) maxAmplification = a;
+                else if (arg.Key == "AllowUntrustedPeers" && arg.Value.Value is bool u) allowUntrustedPeers = u;
             }
 
             return true;
         }
 
-        (connectionType, tls, check, maxAmplification) = (0, 0, 0, 0);
+        (connectionType, tls, check, maxAmplification, allowUntrustedPeers) = (0, 0, 0, 0, false);
         return false;
     }
 
@@ -261,7 +265,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         true);
 
     // Espejo de SourceCrafter.LiteSpeedLink.TlsMode/CertificateCheck (Abstractions): el generador no la referencia.
-    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, CheckChain = 1;
+    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckChain = 1;
     private static readonly string[] TlsModeNames = ["Default", "None", "Server", "Mutual"];
     private static readonly string[] CheckNames = ["Pinned", "Chain", "ChainOrPinned"];
 
@@ -295,6 +299,29 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         "'{0}' is a TCP host with Tls = TlsMode.Default: started without a certificate it accepts plaintext, unauthenticated connections. Set Tls = TlsMode.Mutual (or Server) to require TLS, or Tls = TlsMode.None to accept plaintext explicitly.",
         "SourceCrafter.LiteSpeedLink",
         DiagnosticSeverity.Warning,
+        true);
+
+    // Indices de ServiceConnectionType (Abstractions): Memory, Udp, Tcp, Quic.
+    private static readonly string[] ConnectionNames = ["Memory", "Udp", "Tcp", "Quic"];
+
+    /// <summary>
+    /// Red sin TLS mutuo garantizado en compilacion: Udp (sin TLS), Tcp salvo <c>Mutual</c> (por defecto es texto plano sin certificado) y Quic con <c>Server</c>
+    /// (su <c>Default</c> es mutuo). Memory/Local no salen de la maquina.
+    /// </summary>
+    private static bool AcceptsUnauthenticatedPeers(int connectionType, int tls) => connectionType switch
+    {
+        1 => true,
+        2 => tls != TlsMutual,
+        3 => tls == TlsServer,
+        _ => false
+    };
+
+    private static readonly DiagnosticDescriptor UnauthenticatedPeers = new(
+        "SCLSL027",
+        "Network host accepts unauthenticated peers",
+        "'{0}' is a {1} host that accepts peers without mutual TLS, and their bytes are deserialized with MemoryPack, which is only safe for trusted data. Set Tls = TlsMode.Mutual (Tcp/Quic), or AllowUntrustedPeers = true if every peer that can reach it is trusted (private network, local tests).",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
         true);
 
     // Espejo de Framing.MaxMessageSize (Core): tope del protocolo menos corrId y opId.
