@@ -1169,8 +1169,17 @@ Proyecto aparte (Orleans y su generador no entran en `LiteSpeedLink.Benchmarks`;
 | 100 unarias concurrentes | 1697 us (+-274), 61 624 B | 324,7 us, 157 045 B | **0,20x tiempo**, 2,5x memoria |
 
 - Una llamada sola: parejos en tiempo (domina el loopback), LSL asigna un tercio. Streams: LSL 8,6x mas rapido.
-- **Concurrencia en una conexion: Orleans 5x mas rapido** (3,2 frente a 17 us por llamada). No es un artefacto del banco: coincide con lo medido antes (`--alloc conc`, UDS: 18,9 us/op con 64 a la vez). Orleans reparte entre 100 grains (claves 0..99, como se usa); LSL atiende las 100 en paralelo en un host.
-- [ ] **C1. Rendimiento de llamadas concurrentes por conexion** (nucleo de LSL: fuera de este complemento, necesita aprobacion aparte porque toca el estado actual). Buscar la causa raiz antes de proponer nada; la tabla de Orleans da la referencia (~3 us/llamada con 100 en vuelo).
+- **Concurrencia en una conexion: Orleans 5x mas rapido** (3,2 frente a 17 us por llamada). No es un artefacto del banco: coincide con lo medido antes (`--alloc conc`, UDS: 18,9 us/op con 64 a la vez). Orleans reparte entre 100 grains (claves 0..99, como se usa); LSL atiende las 100 en paralelo en un host. **Resuelto en C1** (abajo).
+- [x] **C1. Rendimiento de llamadas concurrentes por conexion** (nucleo de LSL, aprobado aparte). La tabla de Orleans daba la referencia (~3 us/llamada con 100 en vuelo).
+  - **Causa raiz (medida): dos envios por llamada en serie, uno en cada extremo.** Un envio por socket termina en linea (~11 us), asi que nada se agrupaba:
+    - Cliente: en `MultiplexedChannel.SendRequestAsync` quien gana `_flushing` hacia el flush en linea y lo soltaba antes de la siguiente llamada del mismo hilo: 100 llamadas = 100 envios. Sonda: de 1533 us por x100, 1129 us solo en emitir.
+    - Host: cada `ReturnAsync` hacia su flush dentro del bucle de lectura (handler sincrono en linea): 100 respuestas = 100 envios. Quedaba oculto tras el cliente (las peticiones llegaban de una en una); con el cliente arreglado, emitir bajo a 112 us pero el total solo a 1288.
+  - Arreglo:
+    - Cliente: con otras llamadas en vuelo (contador en `Register`/`Unregister`) el envio va al pool (el canal es el `IThreadPoolWorkItem`, sin asignar) y las siguientes se suman a la cola. Sola, en linea: `Lsl_Unary` sin salto al pool. ponytail: un stream abierto cuenta como en vuelo.
+    - Host: el lector retiene las respuestas finales (`ResponseChannel.Hold`, `WriteAsync`/`WriteRawAsync`) de las tramas de una lectura y hace un unico flush al acabarla (`FlushHeldAsync`), en el mismo hilo: sin salto al pool. Si tiene que esperar hueco o presupuesto (`AdmitAsync`), envia antes lo retenido; respuestas de mas de 32 KB y las de handlers con el candado ocupado salen ya.
+  - Tests: `TestClientBatchesBurstFromOneThread` y `TestHostBatchesResponsesOfOneRead` (envio en linea de ~1 ms: 100 envios antes, <= 10 ahora).
+  - Resultado (BDN, misma maquina): `Lsl_Unary_x100` 1697 -> **345 us** (Orleans 313; ruido alto, +-116), 63 KB frente a 155 KB. `Lsl_Unary` 42,3 us (sin regresion), `Lsl_Stream` 76,5 us. CSV: `files/bdn-orleans-c1`.
+- CSV y log de BDN: carpeta de la sesion `files/bdn-orleans` (no versionada).
 - CSV y log de BDN: carpeta de la sesion `files/bdn-orleans` (no versionada).
 
 ## Resultados vigentes (BDN `--fast`, mascara 6369, .NET 10.0.12, i9-14900HX)

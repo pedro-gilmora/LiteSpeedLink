@@ -285,6 +285,95 @@ public partial class ServersTest
         (await Reply(stream)).Should().Be(ResponseStatus.TooLarge);
     }
 
+    /// <summary>
+    /// C1: llamadas emitidas desde un mismo hilo se agrupan en pocos envios aunque cada envio termine en linea (como el de un socket).
+    /// Antes, cada llamada hacia su propio envio: 100 llamadas = 100 envios.
+    /// </summary>
+    [Fact]
+    public async Task TestClientBatchesBurstFromOneThread()
+    {
+        var type = typeof(TcpConnection).Assembly.GetType("SourceCrafter.LiteSpeedLink.Client.MultiplexedChannel", throwOnError: true)!;
+        var wire = new SyncSendStream();
+        var channel = Activator.CreateInstance(type, [new System.IO.Pipelines.Pipe().Reader,
+            System.IO.Pipelines.PipeWriter.Create(wire), "test", false, null, null])!;
+        var get = type.GetMethod("GetAsync")!.MakeGenericMethod(typeof(int), typeof(int));
+
+        var calls = new Task<int>[100];
+        for (int i = 0; i < calls.Length; i++)
+            calls[i] = ((ValueTask<int>)get.Invoke(channel, [0L, i, true, CancellationToken.None])!).AsTask();
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (wire.Frames < calls.Length && DateTime.UtcNow < deadline) await Task.Delay(5);
+
+        wire.Frames.Should().Be(calls.Length);
+        wire.Writes.Should().BeLessThanOrEqualTo(10);
+
+        await ((ValueTask)type.GetMethod("DisposeAsync")!.Invoke(channel, null)!);
+        await Task.WhenAny(Task.WhenAll(calls));
+    }
+
+    /// <summary>C1: las respuestas de las peticiones que llegan en una misma lectura salen juntas, no con un envio cada una.</summary>
+    [Fact]
+    public async Task TestHostBatchesResponsesOfOneRead()
+    {
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new SyncSendStream();
+        var serving = Server.ServePipeAsync(input.Reader, System.IO.Pipelines.PipeWriter.Create(wire),
+            new DelegateRequestHandler((op, ctx, _) => ctx.ReturnAsync(1)), default);
+
+        await input.Writer.WriteAsync(Enumerable.Range(1, 100).SelectMany(id => TestFrames.Request(id, 0, [])).ToArray());
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (wire.Frames < 100 && DateTime.UtcNow < deadline) await Task.Delay(5);
+
+        wire.Frames.Should().Be(100);
+        wire.Writes.Should().BeLessThanOrEqualTo(10);
+
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>Envio que termina en linea y tarda (~1 ms), como un send de socket: sin el, todo flush seria asincrono y ya agruparia.</summary>
+    private sealed class SyncSendStream : Stream
+    {
+        private readonly MemoryStream _sent = new();
+        public int Writes;
+
+        public int Frames
+        {
+            get
+            {
+                lock (_sent)
+                {
+                    var buffer = new ReadOnlySequence<byte>(_sent.ToArray());
+                    int frames = 0;
+                    while (Framing.TryReadFrame(ref buffer, out _)) frames++;
+                    return frames;
+                }
+            }
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Thread.Sleep(1);
+            lock (_sent) _sent.Write(buffer.Span);
+            Interlocked.Increment(ref Writes);
+            return default;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override void Flush() { }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
     private sealed class Segment : ReadOnlySequenceSegment<byte>
     {
         public Segment(ReadOnlyMemory<byte> memory) => Memory = memory;

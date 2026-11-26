@@ -13,7 +13,7 @@ namespace SourceCrafter.LiteSpeedLink.Client;
 /// las respuestas <c>[len][corrId][estado][cuerpo]</c> a quien las espera, de modo que las
 /// llamadas concurrentes nunca reciben una respuesta ajena.
 /// </summary>
-internal sealed class MultiplexedChannel
+internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 {
     private readonly PipeReader _reader;
     private readonly PipeWriter _writer;
@@ -28,6 +28,8 @@ internal sealed class MultiplexedChannel
     // ponytail: tope de 4096 llamadas en vuelo por conexion (como MemChannel); llena -> InvalidOperationException. Subir SlotBits si hiciera falta.
     private const int SlotBits = 12, SlotMask = (1 << SlotBits) - 1;
     private readonly object?[] _pending = new object?[1 << SlotBits];
+    // Llamadas registradas en _pending: con otras en vuelo el envio se difiere al pool para agrupar la rafaga (ver SendRequestAsync).
+    private int _inFlight;
     private readonly ConcurrentBag<UnarySink> _sinks = [];
     private readonly ConcurrentBag<StreamSink> _streams = [];
     private readonly string _remote;
@@ -567,7 +569,14 @@ internal sealed class MultiplexedChannel
 
         try
         {
-            if (flush) await FlushQueuedAsync().ConfigureAwait(false);
+            if (flush)
+            {
+                // Un send de socket suele terminar en linea y soltaria _flushing antes de la siguiente llamada de este hilo: cada una
+                // pagaria su envio. Con otras en vuelo (rafaga probable) el envio va al pool y las siguientes se suman a la cola.
+                // Sola, en linea: sin salto al pool. ponytail: un stream abierto cuenta como en vuelo; las unarias a su lado pagan el salto.
+                if (invalid is null && Volatile.Read(ref _inFlight) > 1) ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                else await FlushQueuedAsync().ConfigureAwait(false);
+            }
         }
         catch when (invalid is null)
         {
@@ -650,13 +659,20 @@ internal sealed class MultiplexedChannel
             if (sink is UnarySink unary) unary.Arm(id);
             else ((StreamSink)sink).Arm(id);
 
-            if (Interlocked.CompareExchange(ref _pending[id & SlotMask], sink, null) is null) return id;
+            if (Interlocked.CompareExchange(ref _pending[id & SlotMask], sink, null) is null)
+            {
+                Interlocked.Increment(ref _inFlight);
+                return id;
+            }
         }
 
         throw new InvalidOperationException($"Too many calls in flight on {_remote} (max {SlotMask + 1}).");
     }
 
-    private void Unregister(int id, object sink) => Interlocked.CompareExchange(ref _pending[id & SlotMask], null, sink);
+    private void Unregister(int id, object sink)
+    {
+        if (Interlocked.CompareExchange(ref _pending[id & SlotMask], null, sink) == sink) Interlocked.Decrement(ref _inFlight);
+    }
 
     /// <summary>
     /// Trama <c>[len=4][corrId]</c> sin opId (toda peticion lleva uno): el host cancela el productor de ese stream.
@@ -675,10 +691,13 @@ internal sealed class MultiplexedChannel
             _flushing = true;
         }
 
-        if (flush) _ = FlushCancelAsync();
+        if (flush) _ = FlushDetachedAsync();
     }
 
-    private async Task FlushCancelAsync()
+    /// <summary>Envio diferido de una rafaga (SendRequestAsync): el propio canal es el work item, encolarlo no asigna.</summary>
+    void IThreadPoolWorkItem.Execute() => _ = FlushDetachedAsync();
+
+    private async Task FlushDetachedAsync()
     {
         // Un fallo de envio ya cae a las llamadas en curso dentro de FlushQueuedAsync.
         try { await FlushQueuedAsync().ConfigureAwait(false); }
