@@ -77,7 +77,8 @@ static class PartialHarness
 
     const string GlobalUsings = "global using System; global using System.Threading; global using System.Threading.Tasks; global using System.Collections.Generic;";
 
-    internal static Result Run(string source, IReadOnlyDictionary<string, string>? globalOptions = null)
+    /// <param name="references">Ensamblados extra (por nombre, desde la carpeta de salida) solo para esta compilacion.</param>
+    internal static Result Run(string source, IReadOnlyDictionary<string, string>? globalOptions = null, params string[] references)
     {
         var compilation = CSharpCompilation.Create(
             "Probe",
@@ -86,7 +87,7 @@ static class PartialHarness
                 CSharpSyntaxTree.ParseText(GlobalUsings, ParseOptions, "Usings.cs"),
                 CSharpSyntaxTree.ParseText(ProbeSource, ParseOptions, "PartialProbe.cs"),
             ],
-            References.Value,
+            [.. References.Value, .. references.Select(name => MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")))],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true));
 
         var driver = CSharpGeneratorDriver.Create([Generator.Value.AsSourceGenerator()], parseOptions: ParseOptions,

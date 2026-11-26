@@ -4,8 +4,8 @@ using System.Text.RegularExpressions;
 namespace LiteSpeedLink.Partials.Tests;
 
 /// <summary>
-/// Aspectos del host <c>WriteBeforeCall</c> y <c>WriteResolution</c> con los parciales de prueba cargados (TestA, TestB,
-/// TestThrow), cada uno activo solo en las operaciones con su marcador.
+/// Aspectos del host con los parciales de prueba cargados (TestA, TestB, TestThrow), cada uno activo solo en las
+/// operaciones (o contenedores) con su marcador.
 /// </summary>
 public class HostAspectTest
 {
@@ -253,15 +253,52 @@ public class HostAspectTest
     }
 
     [Fact]
+    public void Replace_SelfContained_Compiles()
+    {
+        // TestA (interior) declara __a y envuelve la resolucion; TestB (exterior) la reemplaza sin base: __a queda sin usar.
+        var r = PartialHarness.Run(Plain("[MarkA, MarkReplace]"));
+
+        NoErrors(r);
+        var add = Handler(r.Host, "Add");
+        Assert.Contains("var __a = global::PartialProbe.Counters.Enter(\"Add\");", add);
+        Assert.Contains("new global::Probe.Impl().Add(", add);
+        Assert.DoesNotContain("Counters.Pass(", add);
+    }
+
+    [Fact]
+    public void EachHostAspect_WrapsItsSegment()
+    {
+        // Con Logging referenciado el host emite 'using global::Microsoft.Extensions.Logging;' (parte de WriteUsings).
+        var r = PartialHarness.Run(Plain("[MarkAll]", "[MarkContainer]"), null,
+            "Microsoft.Extensions.Logging", "Microsoft.Extensions.Logging.Abstractions");
+
+        NoErrors(r);
+
+        foreach (var (aspect, fragment) in (ReadOnlySpan<(string, string)>)[
+            ("Scope", "CreateScope()"), ("RequestRead", "__Req"), ("Invocation", ".Add("), ("Response", "Return"),
+            ("Usings", "using global::"), ("Start", "public static"), ("Dispatch", "switch"), ("Members", "__MemberA")])
+        {
+            var segments = Regex.Matches(r.Host, @"/\*" + aspect + @"\{\*/(.*?)/\*\}" + aspect + @"\*/", RegexOptions.Singleline);
+            Assert.True(segments.Any(s => s.Groups[1].Value.Contains(fragment, StringComparison.Ordinal)), aspect + ":\n" + r.Host);
+        }
+
+        Assert.DoesNotContain("/*", Handler(r.Host, "Sub"));
+    }
+
+    [Fact]
     public void BaseTwice_LowerOnce()
     {
-        var r = PartialHarness.Run(Plain("[MarkB]"));
+        // TestB lee Lower antes de base; TestThrow (la capa mas interna) lee Lower y lanza, y la recuperacion vuelve a pedir
+        // la capa de LSL: sin el memo de AspectChain el lector __ReqX se emitiria dos veces (CS0111).
+        var r = PartialHarness.Run(Plain("[MarkB, MarkThrow]"));
 
         Assert.DoesNotContain(r.All, d => d.Id == "CS0111");
-        NoErrors(r);
+        Assert.Contains(r.All, d => d.Id == "SCLSL028" && d.GetMessage().Contains("RequestRead"));
+        Assert.True(r.Errors.All(d => d.Id == "SCLSL028"), string.Join("\n", r.Errors));
         var suffix = Regex.Match(r.Host, @" __Add_(M?\d+)\(").Groups[1].Value;
         Assert.NotEmpty(suffix);
         Assert.Single(Regex.Matches(r.Host, @" __Req" + suffix + @"\(global::System\.ReadOnlySpan<byte>"));
+        Assert.Single(Regex.Matches(r.Host, @"var \(a, b\) = __Req" + suffix + @"\(__context\.Body\.Span\);"));
     }
 
     [Fact]
@@ -270,10 +307,8 @@ public class HostAspectTest
         var r = PartialHarness.Run(Plain("[MarkThrow]"));
 
         Assert.True(r.HasDiagnostic("SCLSL028"), string.Join("\n", r.All));
-        var message = r.All.First(d => d.Id == "SCLSL028").GetMessage();
-        Assert.Contains("TestThrow", message);
-        Assert.Contains("BeforeCall", message);
-        Assert.Contains("boom", message);
+        Assert.Contains(r.All, d => d.Id == "SCLSL028" && d.GetMessage() is var m
+            && m.Contains("TestThrow") && m.Contains("BeforeCall") && m.Contains("boom"));
     }
 
     [Fact]

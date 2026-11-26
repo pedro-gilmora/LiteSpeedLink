@@ -7,7 +7,9 @@ namespace SourceCrafter.LiteSpeedLink.Partial.TestA;
 /// <summary>
 /// Prioridad 0 (la mas interna). Sobre <c>MarkA</c>: antes de la llamada entra en <c>Counters</c> (en streams, un
 /// <c>using</c> que cubre la enumeracion) y la resolucion pasa por <c>Counters.Pass(__a, ...)</c>. Sobre <c>MarkAwait</c>:
-/// antes de la llamada espera. <c>OnContainer</c> solo actua en contenedores con <c>MarkContainer</c>.
+/// antes de la llamada espera. Sobre <c>MarkAll</c> (operacion) y <c>MarkContainer</c> (contenedor): cada aspecto restante
+/// envuelve su capa inferior en <c>/*Aspecto{*/ ... /*}Aspecto*/</c>; <c>WriteMembers</c> anade ademas <c>__MemberA</c>.
+/// <c>OnContainer</c> solo actua en contenedores con <c>MarkContainer</c>.
 /// </summary>
 public sealed class TestAWriter : LslHostWriter
 {
@@ -43,6 +45,43 @@ public sealed class TestAWriter : LslHostWriter
         }
 
         w.Append("global::PartialProbe.Counters.Pass(" + w.Local("__a") + ", " + w.Lower + ")");
+    }
+
+    private static void Wrap(ISymbol symbol, string mark, string aspect, CodeWriter w)
+    {
+        if (Has(symbol, mark))
+            w.Append("/*" + aspect + "{*/").Append(w.Lower).Append("/*}" + aspect + "*/");
+        else
+            w.Append(w.Lower);
+    }
+
+    public override void WriteScope(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Scope", w);
+
+    public override void WriteRequestRead(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "RequestRead", w);
+
+    public override void WriteInvocation(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Invocation", w);
+
+    public override void WriteResponse(in OperationDescriptor op, CodeWriter w) => Wrap(op.Method, "MarkAll", "Response", w);
+
+    // La cabecera empieza con #nullable: una directiva tiene que ir sola al principio de su linea.
+    public override void WriteUsings(in ContainerDescriptor c, CodeWriter w)
+    {
+        if (Has(c.Symbol, "MarkContainer"))
+            w.Line("/*Usings{*/").Line(w.Lower).Line("/*}Usings*/");
+        else
+            w.Append(w.Lower);
+    }
+
+    public override void WriteStart(in ContainerDescriptor c, CodeWriter w) => Wrap(c.Symbol, "MarkContainer", "Start", w);
+
+    public override void WriteDispatch(in ContainerDescriptor c, CodeWriter w) => Wrap(c.Symbol, "MarkContainer", "Dispatch", w);
+
+    public override void WriteMembers(in ContainerDescriptor c, CodeWriter w)
+    {
+        if (Has(c.Symbol, "MarkContainer"))
+            w.Append("/*Members{*/").Append(w.Lower).Append("internal static int __MemberA() => 1;").Append("/*}Members*/");
+        else
+            w.Append(w.Lower);
     }
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)

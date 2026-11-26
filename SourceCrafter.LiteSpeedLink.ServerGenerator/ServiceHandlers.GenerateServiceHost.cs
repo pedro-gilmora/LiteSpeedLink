@@ -42,12 +42,13 @@ public partial class ServiceHandlersGenerator
         // se deduce servicio a servicio.
         var containerDisposability = container.ContainerDisposability;
 
-        var hostCode = new CodeBuilder().Append("#nullable enable annotations");
+        var hostCode = new CodeBuilder();
 
-        if (isMsLoggerInstalled)
-            hostCode.Line("using global::Microsoft.Extensions.Logging;");
+        var containerLocation = serviceHost.Locations.FirstOrDefault();
+        // Aspectos de contenedor: fuera de cualquier metodo (sin token ni await).
+        EmissionContext containerContext = new("", false, false, false, null, null);
 
-        string nsStr = "";
+        string nsStr = serviceHost.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : "";
 
         string? typeName = serviceHost.TypeNameFormat;
         // Firma fijada en compilacion por [ServiceHost(Tls, Check)]: sin parametro, opcional (Tcp por defecto) u obligatorio.
@@ -101,10 +102,21 @@ public partial class ServiceHandlersGenerator
 
         var handlerType = context.Replace("Context", "Handler");
 
-        if (serviceHost.ContainingNamespace is { IsGlobalNamespace: false } ns)
-            hostCode.Blank().Line("namespace ").Append(nsStr = ns.ToDisplayString()).Append(';');
+        // WriteUsings: la cabecera entera (usings, namespace y atributos del tipo), hasta la declaracion de la clase.
+        aspects.Write((int)HostAspect.Usings, hostCode, [], containerContext, code =>
+        {
+            code.Append("#nullable enable annotations");
 
-        hostCode.Blank().Append(PlatformAttributes(connectionType).TrimStart()).Line("public partial class ").Append(typeName)
+            if (isMsLoggerInstalled)
+                code.Line("using global::Microsoft.Extensions.Logging;");
+
+            if (nsStr.Length > 0)
+                code.Blank().Line("namespace ").Append(nsStr).Append(';');
+
+            code.Blank().Append(PlatformAttributes(connectionType).TrimStart());
+        }, containerLocation);
+
+        hostCode.Line("public partial class ").Append(typeName)
             .Append(connectionType is 2 ? " : global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink" : null).Open();
 
         if (isMsLoggerInstalled)
@@ -127,52 +139,58 @@ public partial class ServiceHandlersGenerator
 
         var (endpointParam, endpointArg) = isLocal ? ("string name", "name") : connectionType is 0 ? ("string memoryRpcName", "memoryRpcName") : ("int port", "port");
 
-        hostCode.Blank().Line("public static ").Append(returnType).Append(" Start").Append(asyncSuffix).Append('(')
-            .Indent().Line(endpointParam).Append(certParam).Append(',')
-            .Line("global::System.Threading.CancellationToken cancelToken = default) => __Start").Append(asyncSuffix).Append("(new ").Append(typeName).Append("(), ").Append(endpointArg).Append(certParam is null ? null : ", certificate").Append(", cancelToken);")
-            .Unindent();
+        // WriteStart: los metodos Start (publicos) y __Start.
+        hostCode.Blank();
 
-        // Endpoint omitido: el de [JsonSetting<RemoteOptions|LocalOptions>] del contenedor (MsConfiguration).
-        if (EndpointSettings(container, connectionType is 1 or 2 or 3) is { } settings)
-            hostCode.Blank().Line("public static ").Append(returnType).Append(" Start").Append(asyncSuffix).Append('(').Append(certNullability switch
-                {
-                    null => null,
-                    "?" => "global::System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = default, ",
-                    _ => "global::System.Security.Cryptography.X509Certificates.X509Certificate2 certificate, "
-                }).Append("global::System.Threading.CancellationToken cancelToken = default)")
+        aspects.Write((int)HostAspect.Start, hostCode, [], containerContext, code =>
+        {
+            code.Blank().Line("public static ").Append(returnType).Append(" Start").Append(asyncSuffix).Append('(')
+                .Indent().Line(endpointParam).Append(certParam).Append(',')
+                .Line("global::System.Threading.CancellationToken cancelToken = default) => __Start").Append(asyncSuffix).Append("(new ").Append(typeName).Append("(), ").Append(endpointArg).Append(certParam is null ? null : ", certificate").Append(", cancelToken);")
+                .Unindent();
+
+            // Endpoint omitido: el de [JsonSetting<RemoteOptions|LocalOptions>] del contenedor (MsConfiguration).
+            if (EndpointSettings(container, connectionType is 1 or 2 or 3) is { } settings)
+                code.Blank().Line("public static ").Append(returnType).Append(" Start").Append(asyncSuffix).Append('(').Append(certNullability switch
+                    {
+                        null => null,
+                        "?" => "global::System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = default, ",
+                        _ => "global::System.Security.Cryptography.X509Certificates.X509Certificate2 certificate, "
+                    }).Append("global::System.Threading.CancellationToken cancelToken = default)")
+                    .Open()
+                    .Line("var provider = new ").Append(typeName).Append("();")
+                    .Line("return __Start").Append(asyncSuffix).Append("(provider, provider.").Append(settings).Append(connectionType is 1 or 2 or 3 ? ".Port" : ".Name").Append(certParam is null ? null : ", certificate").Append(", cancelToken);")
+                    .Close();
+
+            code.Blank().Line("private static ").Append(asyncKeyword).Append(returnType).Append(" __Start").Append(asyncSuffix).Append('(')
+                .Indent().Line(typeName).Append(" provider,")
+                .Line(endpointParam).Append(certParam).Append(',')
+                .Line("global::System.Threading.CancellationToken cancelToken)").Unindent()
                 .Open()
-                .Line("var provider = new ").Append(typeName).Append("();")
-                .Line("return __Start").Append(asyncSuffix).Append("(provider, provider.").Append(settings).Append(connectionType is 1 or 2 or 3 ? ".Port" : ".Name").Append(certParam is null ? null : ", certificate").Append(", cancelToken);")
-                .Close();
+                .Line("return ").Append(awaitKeyword).Append(isLocal ? "new global::SourceCrafter.LiteSpeedLink.LocalHost(" : null).Append("global::SourceCrafter.LiteSpeedLink.Server.").Append(startMethod).Append('(')
+                .Indent().Line(isLocal ? (connectionType is 0 ? "name" : LocalUdsPath) : endpointArg).Append(',')
+                .Line(connectionType > 1 ? "new __Handler(provider)" : "provider.HandleRequestsAsync").Append(',')
+                .Line(containerDisposability switch
+                {
+                    PartialDisposability.AsyncDisposable => "() => provider.DisposeAsync().GetAwaiter().GetResult()",
+                    PartialDisposability.Disposable => "() => provider.Dispose()",
+                    _ => "() => {}"
+                }).Append(',');
 
-        hostCode.Blank().Line("private static ").Append(asyncKeyword).Append(returnType).Append(" __Start").Append(asyncSuffix).Append('(')
-            .Indent().Line(typeName).Append(" provider,")
-            .Line(endpointParam).Append(certParam).Append(',')
-            .Line("global::System.Threading.CancellationToken cancelToken)").Unindent()
-            .Open()
-            .Line("return ").Append(awaitKeyword).Append(isLocal ? "new global::SourceCrafter.LiteSpeedLink.LocalHost(" : null).Append("global::SourceCrafter.LiteSpeedLink.Server.").Append(startMethod).Append('(')
-            .Indent().Line(isLocal ? (connectionType is 0 ? "name" : LocalUdsPath) : endpointArg).Append(',')
-            .Line(connectionType > 1 ? "new __Handler(provider)" : "provider.HandleRequestsAsync").Append(',')
-            .Line(containerDisposability switch
-            {
-                PartialDisposability.AsyncDisposable => "() => provider.DisposeAsync().GetAwaiter().GetResult()",
-                PartialDisposability.Disposable => "() => provider.Dispose()",
-                _ => "() => {}"
-            }).Append(',');
+            // Tcp/Quic: TLS fijado en compilacion; Tcp sin TLS (None) no tiene parametro y pasa null.
+            if (connectionType is 2 or 3) code.Line(certParam is null ? "null," : "certificate,");
 
-        // Tcp/Quic: TLS fijado en compilacion; Tcp sin TLS (None) no tiene parametro y pasa null.
-        if (connectionType is 2 or 3) hostCode.Line(certParam is null ? "null," : "certificate,");
+            code.Line("cancelToken");
 
-        hostCode.Line("cancelToken");
+            if (connectionType is 2 or 3)
+                code.Append(", tls: global::SourceCrafter.LiteSpeedLink.TlsMode.").Append(TlsModeNames[tls])
+                    .Append(", check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.").Append(CheckNames[check]);
 
-        if (connectionType is 2 or 3)
-            hostCode.Append(", tls: global::SourceCrafter.LiteSpeedLink.TlsMode.").Append(TlsModeNames[tls])
-                .Append(", check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.").Append(CheckNames[check]);
+            code.Append(udpArg);
 
-        hostCode.Append(udpArg);
-
-        hostCode.Append(')').Append(isLocal ? ")" : null).Append(awaitKeyword != null ? ".ConfigureAwait(false)" : null).Append(';')
-            .Unindent().Close();
+            code.Append(')').Append(isLocal ? ")" : null).Append(awaitKeyword != null ? ".ConfigureAwait(false)" : null).Append(';')
+                .Unindent().Close();
+        }, containerLocation);
 
         if (connectionType > 1)
             hostCode.Blank().Line("private readonly struct __Handler(").Append(typeName).Append(" provider) : global::SourceCrafter.LiteSpeedLink.IRequestHandler")
@@ -286,6 +304,14 @@ public partial class ServiceHandlersGenerator
                         && !(isMsLoggerInstalled && p.Type is INamedTypeSymbol { IsGenericType: true }
                             && p.Type.GlobalNonGenericNamespace == "global::Microsoft.Extensions.Logging.ILogger")));
 
+                var methodLocation = method.Locations.FirstOrDefault();
+
+                IReadOnlyList<string> WriteOp(HostAspect aspect, CodeBuilder target, in EmissionContext ctx, Action<CodeBuilder> lower) =>
+                    aspects.Write((int)aspect, target, aspects.Intercepts((int)aspect) ? OpRow() : [], ctx, lower, methodLocation);
+
+                // Aspectos en el cuerpo del manejador: siempre se puede esperar (EndOperation lo vuelve async).
+                EmissionContext handlerBody = new("", false, true, false, "__token", null);
+
 
 
                 //System.Console.WriteLine(@""Server received call to: ").Append(globalizedMethodName).Append(@"
@@ -309,23 +335,27 @@ public partial class ServiceHandlersGenerator
                 // Con middlewares la llamada va en una lambda static: los miembros del host se leen de __host (capturado en el estado).
                 var self = "";
 
-                if (dependency.Lifetime is PartialLifetime.Scoped)
+                bool scoped = dependency.Lifetime is PartialLifetime.Scoped;
+
+                if (scoped && dependency.IsCached) provider = "___scope.";
+
+                // WriteScope: la creacion del ambito (en todas las operaciones; vacio si el servicio no es scoped).
+                WriteOp(HostAspect.Scope, hostCode, handlerBody, code =>
                 {
+                    if (!scoped) return;
+
                     if (containerDisposability is PartialDisposability.AsyncDisposable)
                     {
-                        hostCode.Append("await using ");
+                        code.Append("await using ");
                     }
                     else if (containerDisposability is PartialDisposability.Disposable)
                     {
-                        hostCode.Append("using ");
+                        code.Append("using ");
                     }
 
                     if (dependency.IsCached)
-                    {
-                        hostCode.Append("var ___scope = CreateScope();").Blank();
-                        provider = "___scope.";
-                    }
-                }
+                        code.Append("var ___scope = CreateScope();").Blank();
+                });
 
                 bool isAwaitable = method.ReturnType.TryGetAsyncType(out var awaitedType, out var awaitedHasRet, out _);
 
@@ -334,11 +364,13 @@ public partial class ServiceHandlersGenerator
                     returnsType = isAwaitable ? awaitedHasRet : !method.ReturnsVoid,
                     useMetadata = returnsType || !hasEmptyParams;
 
-                Action?
+                // Escriben en el builder que reciben: un aspecto interceptado los renderiza en el suyo (profundidad 0).
+                Action<CodeBuilder>?
                     invokeParams = null,
                     resultExpression = null,
-                    requestTypes = null,
                     requestDeconstruct = null;
+
+                Action? requestTypes = null;
 
                 int requestParamsCount = 0, outCount = 0;
                 List<ITypeSymbol> requestWireTypes = [];
@@ -350,7 +382,6 @@ public partial class ServiceHandlersGenerator
                     separateRequestTypes = false,
                     cancelTokenIsSet = false;
 
-                var methodLocation = method.Locations.FirstOrDefault();
                 var serverPost = GetStages(method.GetReturnTypeAttributes(), true, container, contribution, methodLocation);
                 Action? applyPreStages = null;
 
@@ -367,9 +398,9 @@ public partial class ServiceHandlersGenerator
                     ValidateChain(compilation, awaitedType, serverPost, null, methodName + " server response", contribution, methodLocation);
 
                     outCount++;
-                    resultExpression += () =>
+                    resultExpression += code =>
                     {
-                        hostCode.Append(serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result");
+                        code.Append(serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result");
 
                         separateResponseParams = true;
                     };
@@ -389,11 +420,11 @@ public partial class ServiceHandlersGenerator
                             if (!TryResolveAnnotatedParameter(services, paramAttr, param, out var paramDependency))
                                 continue; //check next attribute
 
-                            invokeParams += () =>
+                            invokeParams += code =>
                                 {
-                                    if (Exchange(ref separateParams)) hostCode.Append(", ");
+                                    if (Exchange(ref separateParams)) code.Append(", ");
 
-                                    AppendResolution(hostCode, paramDependency, self);
+                                    AppendResolution(code, paramDependency, self);
                                 };
 
                             goto NEXT_PARAM;
@@ -404,9 +435,9 @@ public partial class ServiceHandlersGenerator
                             case "global::Microsoft.Extensions.Logging.ILogger"
                                 when isMsLoggerInstalled && param.Type is INamedTypeSymbol { IsGenericType: true, TypeArguments: [{ } genericLogger] }:
 
-                                invokeParams += () =>
+                                invokeParams += code =>
                                 {
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append("___loggerFactory.CreateLogger<").Append(genericLogger.GlobalNamespaced).Append(">()");
                                 };
 
@@ -417,8 +448,8 @@ public partial class ServiceHandlersGenerator
 
                                 cancelTokenIsSet = true;
 
-                                invokeParams += () =>
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                invokeParams += code =>
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append("__token");
 
                                 continue;
@@ -449,8 +480,8 @@ public partial class ServiceHandlersGenerator
                             }
 
                             //Register params to deconstruct request from deserialization
-                            requestDeconstruct += () =>
-                                (Exchange(ref separateRequestParams) ? hostCode.Append(", ") : hostCode).Append(wireName);
+                            requestDeconstruct += code =>
+                                (Exchange(ref separateRequestParams) ? code.Append(", ") : code).Append(wireName);
 
                             //Register types for request deserialization
                             requestTypes += () =>
@@ -463,8 +494,8 @@ public partial class ServiceHandlersGenerator
                         {
                             case RefKind.In:
 
-                                invokeParams += () =>
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                invokeParams += code =>
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append("in ").Append(param.Name);
 
                                 break;
@@ -473,15 +504,15 @@ public partial class ServiceHandlersGenerator
 
                                 outCount++;
 
-                                invokeParams += () =>
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                invokeParams += code =>
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append("ref ").Append(param.Name);
 
-                                resultExpression += () =>
+                                resultExpression += code =>
                                 {
                                     (Exchange(ref separateResponseParams)
-                                        ? hostCode.Append(", ")
-                                        : hostCode)
+                                        ? code.Append(", ")
+                                        : code)
                                     .Append(param.Name);
                                 };
 
@@ -492,23 +523,23 @@ public partial class ServiceHandlersGenerator
 
                                 requestParamsCount--;
 
-                                invokeParams += () =>
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                invokeParams += code =>
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append("out var ").Append(param.Name);
 
-                                resultExpression += () =>
+                                resultExpression += code =>
                                 {
                                     (Exchange(ref separateResponseParams)
-                                        ? hostCode.Append(", ")
-                                        : hostCode)
+                                        ? code.Append(", ")
+                                        : code)
                                     .Append(param.Name);
                                 };
 
                                 break;
                             default:
 
-                                invokeParams += () =>
-                                    (Exchange(ref separateParams) ? hostCode.Append(", ") : hostCode)
+                                invokeParams += code =>
+                                    (Exchange(ref separateParams) ? code.Append(", ") : code)
                                         .Append(param.Name);
 
                                 break;
@@ -544,15 +575,19 @@ public partial class ServiceHandlersGenerator
                 // Con param processors (p.ej. autorizacion) la consulta va despues: un acierto no puede saltarselos.
                 if (serverCache != null && applyPreStages == null && !typedKey) OpenServerCache(hostCode, opSuffix, "__context.Body");
 
-                if (requestParamsCount > 0 && requestTypes != null && requestDeconstruct != null)
+                // WriteRequestRead: la sentencia que deserializa la peticion y su lector __ReqX (en todas las operaciones;
+                // vacio sin parametros en la peticion). Reemplazarla sin base quita los dos.
+                WriteOp(HostAspect.RequestRead, hostCode, handlerBody, code =>
                 {
+                    if (requestParamsCount <= 0 || requestTypes == null || requestDeconstruct is not { } deconstruct) return;
+
                     var readerName = "__Req" + opSuffix;
 
                     EmitReader(policyTypes, readerName, requestWireTypes);
 
-                    hostCode.Append("var ").Parens(requestDeconstruct, requestParamsCount > 1)
+                    code.Append("var ").Parens(() => deconstruct(code), requestParamsCount > 1)
                         .Append(" = ").Append(readerName).Append("(__context.Body.Span);").Blank();
-                }
+                });
 
                 applyPreStages?.Invoke();
 
@@ -564,7 +599,7 @@ public partial class ServiceHandlersGenerator
                 {
                     int beforeCall = hostCode.Line().Length;
 
-                    aspects.Write((int)HostAspect.BeforeCall, hostCode, OpRow(), new EmissionContext("", false, true, false, "__token", null), static _ => { }, methodLocation);
+                    WriteOp(HostAspect.BeforeCall, hostCode, handlerBody, static _ => { });
 
                     if (hostCode.Length > beforeCall) hostCode.Blank();
                 }
@@ -578,25 +613,32 @@ public partial class ServiceHandlersGenerator
                 List<string>? chain = mws.Count > 0 ? MiddlewareChain(mws, mwAsync, provider, method, contribution) : null;
                 if (chain is { Count: > 0 }) self = "__host.";
                 int callStart = hostCode.Length;
-
-                if (isAwaitable) hostCode.Append("await ");
-
-                // WriteResolution: la expresion entera, con el (await ...) si la unidad se resuelve async; dentro de la lambda del
-                // middleware si hay cadena (sus capturas se anaden a las de la lambda).
+                bool callInLambda = chain is { Count: > 0 }, callCanAwait = mwAsync || chain is null;
                 var resolutionSelf = provider.Length > 0 ? provider : self;
-                IReadOnlyList<string> resolutionCaptures = aspects.Write((int)HostAspect.Resolution, hostCode, aspects.Intercepts((int)HostAspect.Resolution) ? OpRow() : [],
-                    new EmissionContext(resolutionSelf, chain is { Count: > 0 }, mwAsync || chain is null, false, "__token", null),
-                    code =>
+                IReadOnlyList<string> resolutionCaptures = [];
+
+                // WriteInvocation: la llamada entera (await, resolucion, metodo y argumentos) donde se construye su texto, dentro
+                // de la lambda del middleware si hay cadena (sus capturas se anaden a las de la lambda).
+                IReadOnlyList<string> invocationCaptures = WriteOp(HostAspect.Invocation, hostCode,
+                    new EmissionContext(self, callInLambda, callCanAwait, false, "__token", null),
+                    invocation =>
                     {
-                        if (dependencyIsAsync) code.Append("(await ");
+                        if (isAwaitable) invocation.Append("await ");
 
-                        AppendResolution(code, dependency, resolutionSelf);
+                        // WriteResolution: la expresion entera, con el (await ...) si la unidad se resuelve async.
+                        resolutionCaptures = WriteOp(HostAspect.Resolution, invocation,
+                            new EmissionContext(resolutionSelf, callInLambda, callCanAwait, false, "__token", null),
+                            code =>
+                            {
+                                if (dependencyIsAsync) code.Append("(await ");
 
-                        if (dependencyIsAsync) code.Append(".ConfigureAwait(false))");
-                    },
-                    methodLocation);
+                                AppendResolution(code, dependency, resolutionSelf);
 
-                hostCode.Append('.').Append(methodName).Parens(invokeParams).Append(isAwaitable ? ".ConfigureAwait(false)" : null);
+                                if (dependencyIsAsync) code.Append(".ConfigureAwait(false))");
+                            });
+
+                        invocation.Append('.').Append(methodName).Parens(() => invokeParams?.Invoke(invocation)).Append(isAwaitable ? ".ConfigureAwait(false)" : null);
+                    });
 
                 // Se escribe en hostCode solo para capturar el texto: la sangria de inicio de linea no es parte de la llamada.
                 var call = hostCode.ToString(callStart, hostCode.Length - callStart).TrimStart();
@@ -612,7 +654,7 @@ public partial class ServiceHandlersGenerator
                         && p.Type.GlobalNonGenericNamespace != "global::Microsoft.Extensions.Logging.ILogger");
                     captures.AddRange(refs.Select(p => (p.Name, p.Name)));
 
-                    foreach (var name in resolutionCaptures)
+                    foreach (var name in resolutionCaptures.Concat(invocationCaptures))
                         if ((name == "__host" ? ("this", "__host") : (name, name)) is var capture && !captures.Contains(capture)) captures.Add(capture);
 
                     EmitCall(hostCode, serverRetry, call, returnsType ? "___result" : null, "__token", mwAsync,
@@ -641,55 +683,63 @@ public partial class ServiceHandlersGenerator
                     ApplyStages(hostCode, "___result", serverPost, true, provider, HostReject(connectionType > 0));
 
                 if (serverCache != null)
-                {
-                    CloseServerCache(hostCode, opSuffix, serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result", connectionType > 0);
-                    operations.Add((serviceId, globalizedMethodName, opName, EndOperation(hostCode, signatureStart, signatureEnd, handlerReturnType, connectionType == 0)));
-                    continue;
-                }
+                    CloseServerCache(hostCode, opSuffix, serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result");
 
                 bool isStream = connectionType != 1 && returnsType && IsStream(method.ReturnType),
                     // Memory responde escribiendo en memoria compartida (sync); solo su stream async se espera.
                     awaitReply = connectionType > 0 || isStream && ((INamedTypeSymbol)method.ReturnType).Name == "IAsyncEnumerable";
 
-                hostCode.Append("return ").Append(awaitReply ? "await " : null).Append(connectionType == 0 ? isStream ? "__context.Yield(" : "__context.Return(" : isStream ? "__context.EnumerateAsync(" : "__context.ReturnAsync(");
-
-                if (isStream)
+                // WriteResponse: la sentencia que responde (con [ServerCache], los bytes guardados) y el tipo de politica de su stream.
+                WriteOp(HostAspect.Response, hostCode, handlerBody, code =>
                 {
-                    if (connectionType > 1 && method.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SourceCrafter.LiteSpeedLink.StreamAttribute") is { } streamAttr)
+                    if (serverCache != null)
                     {
-                        int batch = 0, delay = 0;
-                        foreach (var arg in streamAttr.NamedArguments)
-                        {
-                            if (arg.Key == "Batch") batch = (int)arg.Value.Value!;
-                            else if (arg.Key == "MaxDelayMs") delay = (int)arg.Value.Value!;
-                        }
-
-                        // Politica como tipo: el JIT pliega Items/MaxDelayTicks y elimina las ramas muertas.
-                        string policy = batch <= 0 ? "global::SourceCrafter.LiteSpeedLink.Unbatched" : "__Policy_B" + batch + "_D" + Math.Max(delay, 0);
-
-                        if (batch > 0 && emittedPolicies.Add(policy))
-                            policyTypes.PrependLine(2, "private readonly struct ").Append(policy).Append(" : global::SourceCrafter.LiteSpeedLink.IStreamPolicy")
-                                .Open()
-                                .Line("public static int Items => ").Append(batch).Append(';')
-                                .Line("public static long MaxDelayTicks => ").Append(delay <= 0 ? "long.MaxValue" : "global::System.Diagnostics.Stopwatch.Frequency * " + delay + " / 1000").Append(';')
-                                .Close();
-
-                        hostCode.Length -= 1;
-                        hostCode.Append('<').Append(((INamedTypeSymbol)method.ReturnType).TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(", ").Append(policy).Append(">(");
+                        code.Line("return ").Append(connectionType > 0 ? "await __context.ReturnRawAsync(__cached).ConfigureAwait(false);" : "__context.ReturnRaw(__cached);");
+                        return;
                     }
 
-                    hostCode.Append("___result");
-                }
-                else if (outCount > 0)
-                {
-                    hostCode.Parens(resultExpression, outCount > 1);
-                }
-                else
-                {
-                    hostCode.Append("false");
-                }
+                    code.Append("return ").Append(awaitReply ? "await " : null).Append(connectionType == 0 ? isStream ? "__context.Yield(" : "__context.Return(" : isStream ? "__context.EnumerateAsync(" : "__context.ReturnAsync(");
 
-                hostCode.Append(awaitReply ? ").ConfigureAwait(false);" : ");").Close();
+                    if (isStream)
+                    {
+                        if (connectionType > 1 && method.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SourceCrafter.LiteSpeedLink.StreamAttribute") is { } streamAttr)
+                        {
+                            int batch = 0, delay = 0;
+                            foreach (var arg in streamAttr.NamedArguments)
+                            {
+                                if (arg.Key == "Batch") batch = (int)arg.Value.Value!;
+                                else if (arg.Key == "MaxDelayMs") delay = (int)arg.Value.Value!;
+                            }
+
+                            // Politica como tipo: el JIT pliega Items/MaxDelayTicks y elimina las ramas muertas.
+                            string policy = batch <= 0 ? "global::SourceCrafter.LiteSpeedLink.Unbatched" : "__Policy_B" + batch + "_D" + Math.Max(delay, 0);
+
+                            if (batch > 0 && emittedPolicies.Add(policy))
+                                policyTypes.PrependLine(2, "private readonly struct ").Append(policy).Append(" : global::SourceCrafter.LiteSpeedLink.IStreamPolicy")
+                                    .Open()
+                                    .Line("public static int Items => ").Append(batch).Append(';')
+                                    .Line("public static long MaxDelayTicks => ").Append(delay <= 0 ? "long.MaxValue" : "global::System.Diagnostics.Stopwatch.Frequency * " + delay + " / 1000").Append(';')
+                                    .Close();
+
+                            code.Length -= 1;
+                            code.Append('<').Append(((INamedTypeSymbol)method.ReturnType).TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(", ").Append(policy).Append(">(");
+                        }
+
+                        code.Append("___result");
+                    }
+                    else if (outCount > 0)
+                    {
+                        code.Parens(() => resultExpression?.Invoke(code), outCount > 1);
+                    }
+                    else
+                    {
+                        code.Append("false");
+                    }
+
+                    code.Append(awaitReply ? ").ConfigureAwait(false);" : ");");
+                });
+
+                hostCode.Close();
 
                 operations.Add((serviceId, globalizedMethodName, opName, EndOperation(hostCode, signatureStart, signatureEnd, handlerReturnType, connectionType == 0)));
             }
@@ -708,21 +758,34 @@ public partial class ServiceHandlersGenerator
             else
                 seenIds[id] = signature;
 
-        hostCode.Blank().Line("private ").Append(syncMemory ? handlerReturnType : "global::System.Threading.Tasks.ValueTask<" + handlerReturnType + ">")
-            .Append(" HandleRequestsAsync(long id, ").Append(context).Append(" __context, global::System.Threading.CancellationToken __token) => id switch")
-            .Open();
+        // WriteDispatch: el switch por opId.
+        hostCode.Blank();
 
-        foreach (var (id, signature, name, sync) in operations)
-            hostCode.Line().Append(id).Append(" => ").Append(sync ? wrapOpen : null).Append(name).Append("(__context, __token)").Append(sync ? wrapClose : null)
-                .Append(", //Id for: [").Append(signature).Append(']');
+        aspects.Write((int)HostAspect.Dispatch, hostCode, [], containerContext, code =>
+        {
+            code.Line("private ").Append(syncMemory ? handlerReturnType : "global::System.Threading.Tasks.ValueTask<" + handlerReturnType + ">")
+                .Append(" HandleRequestsAsync(long id, ").Append(context).Append(" __context, global::System.Threading.CancellationToken __token) => id switch")
+                .Open();
 
-        hostCode.Line("_ => ").Append(connectionType is 0 ? wrapOpen + "__context.NotFound()" + wrapClose : "__context.NotFoundAsync()")
-            .Close(";");
+            foreach (var (id, signature, name, sync) in operations)
+                code.Line().Append(id).Append(" => ").Append(sync ? wrapOpen : null).Append(name).Append("(__context, __token)").Append(sync ? wrapClose : null)
+                    .Append(", //Id for: [").Append(signature).Append(']');
+
+            code.Line("_ => ").Append(connectionType is 0 ? wrapOpen + "__context.NotFound()" + wrapClose : "__context.NotFoundAsync()")
+                .Close(";");
+        }, containerLocation);
 
         if (connectionType > 1)
             hostCode.Blank().Line("private static int __MaxMessageSize(long id) => ").Append(MaxMessageSizeBody(messageSizes)).Append(';');
 
-        hostCode.Append(policyTypes).Close();
+        hostCode.Append(policyTypes);
+
+        // WriteMembers: miembros extra del contenedor, una vez, antes de cerrar la clase (LSL no escribe ninguno).
+        if (aspects.Intercepts((int)HostAspect.Members)) hostCode.Line();
+
+        aspects.Write((int)HostAspect.Members, hostCode, [], containerContext, static _ => { }, containerLocation);
+
+        hostCode.Close();
 
         if (syncMemory)
             hostCode.Replace("Server.StartMemoryServerAsync(", "Server.StartMemoryServer(");
@@ -797,8 +860,8 @@ public partial class ServiceHandlersGenerator
         return true;
     }
 
-    /// <summary>Guarda los bytes tras los return processors; fallo o rechazo no se cachean (Fail es idempotente).</summary>
-    private static void CloseServerCache(CodeBuilder code, string suffix, string result, bool canAwait)
+    /// <summary>Guarda los bytes tras los return processors; fallo o rechazo no se cachean (Fail es idempotente). La respuesta la escribe WriteResponse.</summary>
+    private static void CloseServerCache(CodeBuilder code, string suffix, string result)
     {
         code.TrimEnd().Blank()
             .Line("__cached = __Res").Append(suffix).Append('(').Append(result).Append(");")
@@ -809,9 +872,7 @@ public partial class ServiceHandlersGenerator
             .Line("finally")
             .Open().Line("__cache.Fail(__cacheKey, __flight, null);").Close()
             .Close()
-            .Blank()
-            .Line("return ").Append(canAwait ? "await __context.ReturnRawAsync(__cached).ConfigureAwait(false);" : "__context.ReturnRaw(__cached);")
-            .Close();
+            .Blank();
     }
 
     /// <summary>
