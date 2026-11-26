@@ -10,6 +10,11 @@
 		<Configurations>Debug;Release;DEBUG_SG</Configurations>
 		<!-- El contrato enlazado incluye LslPartialLoadTrigger (analizador sin reglas); aqui no se carga como analizador. -->
 		<NoWarn>$(NoWarn);RS1036</NoWarn>
+		<!--
+			TestA es analizador de este proyecto: en el servidor de compilacion compartido quedaria cargado y el registro de LSL
+			(que mira todos los ensamblados cargados) lo aplicaria a los proyectos que se compilen despues en ese proceso.
+		-->
+		<UseSharedCompilation>false</UseSharedCompilation>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -29,24 +34,25 @@
 		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
 	</ItemGroup>
 
-	<!-- Los parciales de prueba son proyectos propios (cada uno con su copia del contrato); el probe es fuente para el arnes. -->
+	<!-- Los parciales de prueba son proyectos propios (cada uno con su copia del contrato). -->
 	<PropertyGroup>
 		<DefaultItemExcludes>$(DefaultItemExcludes);TestPartials\**</DefaultItemExcludes>
 	</PropertyGroup>
 
+	<!-- El probe se compila aqui (cargador real) y el arnes en memoria lee el mismo archivo. -->
 	<ItemGroup>
-		<Compile Remove="PartialProbe.cs" />
-		<EmbeddedResource Include="PartialProbe.cs" LogicalName="PartialProbe.cs" />
+		<EmbeddedResource Include="RealLoader\Probe.cs" LogicalName="PartialProbe.cs" />
 	</ItemGroup>
 
 	<!--
-		Arnes Roslyn (PartialHarness.cs), como el de LiteSpeedLink.Tests: el generador de DI (paquete), los dos parciales de
-		LiteSpeedLink y los parciales LSL de prueba no se cablean como analizadores; solo se fijan sus rutas para cargarlos.
+		Arnes Roslyn (PartialHarness.cs), como el de LiteSpeedLink.Tests: carga por ruta el generador de DI (paquete), los dos parciales
+		de LiteSpeedLink y los parciales LSL de prueba. Ademas, para RealLoader\EndToEndTest.cs, el generador de DI, los dos de LSL y
+		solo TestA se cablean como analizadores de este proyecto (cargador real de Roslyn).
 	-->
 	<ItemGroup>
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
 		<PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.12" />
-		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" GeneratePathProperty="true" PrivateAssets="all" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration.Metadata" Version="2.26.329.330" />
 		<PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.12" />
@@ -55,9 +61,9 @@
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Client\SourceCrafter.LiteSpeedLink.Client.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Server\SourceCrafter.LiteSpeedLink.Server.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Hosting\SourceCrafter.LiteSpeedLink.Hosting.csproj" />
-		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ServerGenerator\SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" ReferenceOutputAssembly="false" />
-		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ClientGenerator\SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" ReferenceOutputAssembly="false" />
-		<ProjectReference Include="TestPartials\PartialA\PartialA.csproj" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ServerGenerator\SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ClientGenerator\SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="TestPartials\PartialA\PartialA.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 		<ProjectReference Include="TestPartials\PartialB\PartialB.csproj" ReferenceOutputAssembly="false" />
 		<ProjectReference Include="TestPartials\PartialThrow\PartialThrow.csproj" ReferenceOutputAssembly="false" />
 		<AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">

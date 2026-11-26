@@ -1,5 +1,6 @@
 // Fuente compartida por el arnes en memoria (PartialHarness) y el cargador real: marcadores y contadores que el
-// codigo escrito por los parciales de prueba llama. No se compila en el proyecto de pruebas (recurso incrustado).
+// codigo escrito por los parciales de prueba llama. Se compila en el proyecto de pruebas (EndToEndTest) y el arnes
+// lee este mismo archivo como recurso incrustado para sus compilaciones en memoria.
 namespace PartialProbe
 {
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkA : global::System.Attribute { }
