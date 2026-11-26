@@ -1,0 +1,33 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public sealed class Trim : IPipeline<string>
+{
+    public (ResponseStatus, string) Process(string input) => (ResponseStatus.Success, input.Trim());
+}
+
+public interface IContract : IServiceUnit
+{
+    string Server([ServerProcessor<Trim>] string value);
+    string Client([ClientProcessor<Trim>] string value);
+}
+
+public sealed class Impl : IContract
+{
+    public string Server(string value) => value;
+    public string Client(string value) => value;
+}
+
+[ServiceHost]
+[ServiceProvider]
+[Singleton<Trim>]
+[Scoped<IContract, Impl>]
+public partial class Host;
+
+[ServiceClient]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+[Singleton<Trim>]
+public sealed partial class Client;

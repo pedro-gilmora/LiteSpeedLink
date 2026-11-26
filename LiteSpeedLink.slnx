@@ -26,8 +26,10 @@
     <Project Path="samples/WinChat/WinChat.Server/WinChat.Server.csproj" />
   </Folder>
   <Folder Name="/Generators/Shared/">
+    <File Path="SourceCrafter.LiteSpeedLink.Helpers/AspectChain.cs" />
     <File Path="SourceCrafter.LiteSpeedLink.Helpers/Generator.props" />
     <File Path="SourceCrafter.LiteSpeedLink.Helpers/Helpers.cs" />
+    <File Path="SourceCrafter.LiteSpeedLink.Helpers/LslPartialRegistry.cs" />
     <File Path="SourceCrafter.LiteSpeedLink.Helpers/ServiceHandlers.Pipelines.cs" />
     <File Path="SourceCrafter.LiteSpeedLink.Helpers/ServiceHandlers.Raw.cs" />
     <File Path="SourceCrafter.LiteSpeedLink.Helpers/ServiceHandlersGenerator.cs" />
@@ -35,8 +37,17 @@
   <Folder Name="/Tests/">
     <Project Path="Application.Contracts/Application.Contracts.csproj" />
     <Project Path="LiteSpeedLink.Benchmarks/LiteSpeedLink.Benchmarks.csproj" />
+    <Project Path="LiteSpeedLink.Partials.MismatchTests/LiteSpeedLink.Partials.MismatchTests.csproj" />
+    <Project Path="LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj" />
     <Project Path="LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj" />
     <Project Path="LiteSpeedLink/LiteSpeedLink.csproj" />
+  </Folder>
+  <Folder Name="/Tests/Partials/">
+    <File Path="LiteSpeedLink.Partials.Tests/TestPartials/TestPartials.props" />
+    <Project Path="LiteSpeedLink.Partials.Tests/TestPartials/PartialA/PartialA.csproj" />
+    <Project Path="LiteSpeedLink.Partials.Tests/TestPartials/PartialB/PartialB.csproj" />
+    <Project Path="LiteSpeedLink.Partials.Tests/TestPartials/PartialMismatch/PartialMismatch.csproj" />
+    <Project Path="LiteSpeedLink.Partials.Tests/TestPartials/PartialThrow/PartialThrow.csproj" />
   </Folder>
   <Folder Name="/Tests/POC/">
     <Project Path="test/POC/AuthRetryPoc/AuthRetryPoc.csproj">

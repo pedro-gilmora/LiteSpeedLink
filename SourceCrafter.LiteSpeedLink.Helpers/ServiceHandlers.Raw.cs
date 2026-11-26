@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 using System;
 using System.Collections.Generic;
@@ -72,9 +73,9 @@ public partial class ServiceHandlersGenerator
     /// Lector estatico: <c>ReadOnlySpan&lt;byte&gt;</c> -> valor o tupla (orden del cable: retorno, luego out/ref), con los metodos
     /// especificos de cada tipo. El transporte lo invoca sobre su propio buffer: la respuesta nunca se copia.
     /// </summary>
-    private static void EmitReader(CodeBuilder code, string name, IReadOnlyList<ITypeSymbol> types)
+    private static void EmitReader(CodeBuilder code, string name, IReadOnlyList<ITypeSymbol> types, int breaks = 2)
     {
-        code.PrependLine(2, "private static ").Append(TupleOf(types)).Append(' ').Append(name).Append("(global::System.ReadOnlySpan<byte> __b)")
+        code.PrependLine(breaks, "private static ").Append(TupleOf(types)).Append(' ').Append(name).Append("(global::System.ReadOnlySpan<byte> __b)")
             .Open()
             .Line("using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);")
             .Line("var __r = new global::MemoryPack.MemoryPackReader(__b, __s);")
@@ -105,13 +106,13 @@ public partial class ServiceHandlersGenerator
     /// Escritor estatico: argumentos -> bytes de la peticion (cuerpo sin cabecera). Con <paramref name="direct"/> escribe en el
     /// <c>IBufferWriter</c> del transporte (su trama), sin buffer intermedio ni copia; si no, materializa (claves de cache por bytes).
     /// </summary>
-    private static void EmitWriter(CodeBuilder code, string name, IReadOnlyList<ITypeSymbol> types, bool direct = false)
+    private static void EmitWriter(CodeBuilder code, string name, IReadOnlyList<ITypeSymbol> types, bool direct = false, int breaks = 2)
     {
         string parameters = string.Join(", ", types.Select((t, i) => t.GlobalNamespaced + " __p" + i));
 
         if (direct)
         {
-            code.PrependLine(2, "private static void ").Append(name).Append("(global::System.Buffers.IBufferWriter<byte> __out, ").Append(parameters).Append(')')
+            code.PrependLine(breaks, "private static void ").Append(name).Append("(global::System.Buffers.IBufferWriter<byte> __out, ").Append(parameters).Append(')')
                 .Open()
                 .Line("using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);")
                 .Line("var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);");
@@ -123,7 +124,7 @@ public partial class ServiceHandlersGenerator
             return;
         }
 
-        code.PrependLine(2, "private static global::System.ReadOnlyMemory<byte> ").Append(name).Append('(').Append(parameters).Append(')')
+        code.PrependLine(breaks, "private static global::System.ReadOnlyMemory<byte> ").Append(name).Append('(').Append(parameters).Append(')')
             .Open()
             // ponytail: un ArrayBufferWriter por llamada; solo para bytes que deben sobrevivir a la llamada (claves de cache).
             // Primitivos exactos; strings con cota UTF-8 (cabecera 8 + 3/char, sin recorrer el string: nunca crece); packables/valores parten de 64 y crecen.
@@ -385,12 +386,53 @@ public partial class ServiceHandlersGenerator
             : null;
 
     /// <summary>
+    /// Aspectos de una operacion del cliente (parciales LSL). Sin escritor que intercepte un aspecto, LSL escribe directo como
+    /// siempre y la conexion es la de por defecto; el descriptor de la operacion solo se construye si alguno intercepta.
+    /// </summary>
+    private sealed class ClientOp(AspectChain aspects, Func<object?[]> describe, Location? location, string connection)
+    {
+        /// <summary>Auxiliares <c>static</c> (<c>__ReqN</c>/<c>__ResN</c>): sin contenedor, token ni await.</summary>
+        private static readonly EmissionContext HelperContext = new("", false, false, false, null, null, null);
+
+        private object?[]? row;
+
+        internal bool Intercepts(ClientAspect aspect) => aspects.Intercepts((int)aspect);
+
+        /// <summary>Contexto de una variante: el contenedor es <c>__provider.</c> y solo la variante async tiene token.</summary>
+        internal EmissionContext Context(bool isAsync, bool inLambda, bool canAwait, string? token) =>
+            new("__provider.", inLambda, canAwait, isAsync, isAsync ? token : null, connection, null);
+
+        internal IReadOnlyList<string> Write(ClientAspect aspect, CodeBuilder target, in EmissionContext context, Action<CodeBuilder> lower) =>
+            aspects.Write((int)aspect, target, Intercepts(aspect) ? row ??= describe() : [], context, lower, location);
+
+        /// <summary>Auxiliar <c>__ReqN</c>/<c>__ResN</c> (<paramref name="emit"/> sin saltos previos): la linea en blanco queda fuera del aspecto.</summary>
+        internal void WriteHelper(ClientAspect aspect, CodeBuilder helpers, Action<CodeBuilder> emit) =>
+            Write(aspect, helpers.PrependLine(2), HelperContext, emit);
+
+        /// <summary>
+        /// Expresion de la conexion de una variante (<c>WriteConnectionChoice</c>). Las capturas que pida el escritor se anaden a
+        /// <paramref name="captures"/> (estado de la lambda de middleware); el filtro por nombre las conserva porque la llamada las usa.
+        /// </summary>
+        internal string Connection(bool isAsync, bool inLambda, bool canAwait, string? token, List<(string, string)>? captures = null)
+        {
+            if (!Intercepts(ClientAspect.ConnectionChoice)) return connection;
+
+            CodeBuilder code = new(0, 64);
+
+            foreach (var name in Write(ClientAspect.ConnectionChoice, code, Context(isAsync, inLambda, canAwait, token), c => c.Append(connection)))
+                if (captures != null && !captures.Contains((name, name))) captures.Add((name, name));
+
+            return code.ToString();
+        }
+    }
+
+    /// <summary>
     /// Cliente unario raw:
     /// <c>GetRaw</c>/<c>GetRawAsync</c>; la respuesta se lee con lectores especificos. Streams y operaciones
     /// sin retorno se envian igual; el cuerpo de respuesta se ignora salvo out/ref. Streams y Task sin
     /// resultado siguen por la API tipada.
     /// </summary>
-    private static bool TryGenerateRawClientMethod(CodeBuilder code, CodeBuilder helpers, INamedTypeSymbol iFace, IMethodSymbol method, string conn, ref int rawIndex,
+    private static bool TryGenerateRawClientMethod(CodeBuilder code, CodeBuilder helpers, INamedTypeSymbol iFace, IMethodSymbol method, ClientOp op, ref int rawIndex,
         ServiceProviderInfo container, PartialContribution contribution)
     {
         var compilation = container.Compilation;
@@ -418,7 +460,7 @@ public partial class ServiceHandlersGenerator
         string reqName = $"__Req{n}", resName = $"__Res{n}", serviceId = GetServiceId(method.GlobalNamespaced).ToString();
         var retry = GetRetry(method, false);
 
-        if (readsResponse) EmitReader(helpers, resName, responseTypes);
+        if (readsResponse) op.WriteHelper(ClientAspect.ResponseReader, helpers, c => EmitReader(c, resName, responseTypes, 0));
 
         List<string> reqNames = [.. request.Select(p => p.Name)];
         string reqArgs = request.Count > 0 ? DirectRequest(reqName, reqNames) : NoRequest;
@@ -434,7 +476,7 @@ public partial class ServiceHandlersGenerator
             if (key.Bytes) (reqArgs, materialize) = ("__cacheKey, " + BytesWriter, true);
         }
 
-        if (request.Count > 0) EmitWriter(helpers, reqName, [.. request.Select(p => p.Type)], direct: !materialize);
+        if (request.Count > 0) op.WriteHelper(ClientAspect.RequestWriter, helpers, c => EmitWriter(c, reqName, [.. request.Select(p => p.Type)], direct: !materialize, breaks: 0));
         string reader = RawReaderArg(readsResponse ? resName : null), resType = TupleOf(responseTypes);
         var mws = GetMiddlewares(method, false, container, contribution);
         List<(string, string)> captures = [("__connection", "__connection"), .. reqNames.Select(r => (r, r)), .. materialize ? [("__cacheKey", "__cacheKey")] : Enumerable.Empty<(string, string)>()];
@@ -445,8 +487,14 @@ public partial class ServiceHandlersGenerator
 
         bool valueTask = !isTask || isValueTask;
         var asyncChain = MiddlewareChain(mws, true, "__provider.", method, contribution);
-        // Solo devuelve GetRawAsync: su ValueTask sale tal cual, sin async ni maquina de estados.
-        bool direct = valueTask && readsResponse && retry is null && cacheKey is null && asyncChain is not { Count: > 0 };
+        string token = tokenName ?? "@__token";
+        // La conexion se elige antes de la firma: si el escritor espera, el metodo deja de ser directo (pasa a async).
+        List<(string, string)> asyncCaptures = [.. captures];
+        string asyncConn = op.Connection(true, asyncChain.Count > 0, true, token, asyncCaptures);
+        // Solo devuelve GetRawAsync: su ValueTask sale tal cual, sin async ni maquina de estados. Un escritor de CallShape
+        // se conoce despues de la firma y puede esperar: con uno ligado el metodo es async.
+        bool direct = valueTask && readsResponse && retry is null && cacheKey is null && asyncChain is not { Count: > 0 } && !asyncConn.Contains("await ")
+            && !op.Intercepts(ClientAspect.CallShape);
         // Los miembros del cliente van un nivel dentro de su clase.
         code.Indent().PrependLine(2);
         if (valueTask && !direct) code.Append(PooledBuilder(readsResponse)).Append('\n');
@@ -456,17 +504,18 @@ public partial class ServiceHandlersGenerator
         if (tokenName is null)
             code.Append(asyncParams.Length > 0 ? ", " : null).Append(cancelTokenFullTypeName).Append(" @__token = default");
 
-        string token = tokenName ?? "@__token";
         code.Append(')').Open();
-        if (cacheKey != null) OpenClientCache(code, n, cacheKey, token, true);
-        string rawCall = $"{conn}.GetRawAsync({serviceId}, {reqArgs}, {reader}, {token})";
-        bool returned = EmitCall(code, retry, direct ? rawCall : $"await {rawCall}.ConfigureAwait(false)", readsResponse ? "__res" : null, token, true, resType,
-            asyncChain, captures, ret: cacheKey is null);
+        op.Write(ClientAspect.CallShape, code, op.Context(true, false, true, token), body =>
+        {
+            if (cacheKey != null) OpenClientCache(body, n, cacheKey, token, true);
+            string rawCall = $"{asyncConn}.GetRawAsync({serviceId}, {reqArgs}, {reader}, {token})";
+            bool returned = EmitCall(body, retry, direct ? rawCall : $"await {rawCall}.ConfigureAwait(false)", readsResponse ? "__res" : null, token, true, resType,
+                asyncChain, asyncCaptures, ret: cacheKey is null);
 
-        // Async: la respuesta (valor o tupla retorno + out/ref) ya tiene la forma del retorno.
-        if (cacheKey != null) CloseClientCache(code, "__res");
-        else if (readsResponse && !returned) code.Blank().Line("return __res;");
-
+            // Async: la respuesta (valor o tupla retorno + out/ref) ya tiene la forma del retorno.
+            if (cacheKey != null) CloseClientCache(body, "__res");
+            else if (readsResponse && !returned) body.Blank().Line("return __res;");
+        });
         code.Close();
 
         // Contrato async sin token: la sobrecarga publica anade uno opcional y no lo implementa.
@@ -477,20 +526,26 @@ public partial class ServiceHandlersGenerator
 
         if (!isTask)
         {
+            var syncChain = MiddlewareChain(mws, false, "__provider.", method, contribution);
+            List<(string, string)> syncCaptures = [.. captures];
+            string syncConn = op.Connection(false, syncChain.Count > 0, false, tokenName, syncCaptures);
+
             code.PrependLine(2, "public ").Append(method.GlobalMemberSignature).Open();
-            if (cacheKey != null) OpenClientCache(code, n, cacheKey, tokenName, false);
-            returned = EmitCall(code, retry, $"{conn}.GetRaw({serviceId}, {reqArgs}, {reader}" + (tokenName is null ? "" : $", {tokenName}") + ")", readsResponse ? "__res" : null, tokenName, false, resType,
-                MiddlewareChain(mws, false, "__provider.", method, contribution), captures, ret: cacheKey is null && response.Count == 0);
-
-            if (cacheKey != null) CloseClientCache(code, "__res");
-            else if (response.Count == 0) { if (hasRet && !returned) code.Blank().Line("return __res;"); }
-            else
+            op.Write(ClientAspect.CallShape, code, op.Context(false, false, false, tokenName), body =>
             {
-                // Sync: out/ref salen a los parametros del llamador.
-                Unpack(code.Blank(), [.. hasRet ? ["var __v"] : Enumerable.Empty<string>(), .. response.Select(p => p.Name)]);
-                if (hasRet) code.Blank().Line("return __v;");
-            }
+                if (cacheKey != null) OpenClientCache(body, n, cacheKey, tokenName, false);
+                bool returned = EmitCall(body, retry, $"{syncConn}.GetRaw({serviceId}, {reqArgs}, {reader}" + (tokenName is null ? "" : $", {tokenName}") + ")", readsResponse ? "__res" : null, tokenName, false, resType,
+                    syncChain, syncCaptures, ret: cacheKey is null && response.Count == 0);
 
+                if (cacheKey != null) CloseClientCache(body, "__res");
+                else if (response.Count == 0) { if (hasRet && !returned) body.Blank().Line("return __res;"); }
+                else
+                {
+                    // Sync: out/ref salen a los parametros del llamador.
+                    Unpack(body.Blank(), [.. hasRet ? ["var __v"] : Enumerable.Empty<string>(), .. response.Select(p => p.Name)]);
+                    if (hasRet) body.Blank().Line("return __v;");
+                }
+            });
             code.Close();
         }
 

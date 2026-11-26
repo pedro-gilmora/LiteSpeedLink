@@ -1,0 +1,31 @@
+// options: build_property.TargetFramework=net10.0-windows
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.DependencyInjection.MsConfiguration.Metadata;
+using SourceCrafter.LiteSpeedLink;
+
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    int Echo(int value);
+}
+
+public sealed class Contract : IContract
+{
+    public int Echo(int value) => value;
+}
+
+[ServiceHost(ServiceConnectionType.Tcp, AllowUntrustedPeers = true)]
+[ServiceProvider]
+[Singleton<IContract, Contract>]
+
+public sealed partial class Host;
+
+public static class Use
+{
+    public static void Run(Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
+    {
+        services.AddLiteSpeedLink(new Host.Endpoint { Port = 5000 });
+    }
+}

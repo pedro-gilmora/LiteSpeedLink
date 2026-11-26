@@ -97,4 +97,6 @@ public sealed class NonEmptySku : IPipeline<string>
 | **SCLSL026** | Two operations hash to the same id: rename one. |
 | **SCLSL027** | Network host without mutual TLS: set `Tls = TlsMode.Mutual`, or `AllowUntrustedPeers = true` only if every peer is trusted. See skill `litespeedlink-security`. |
 | **SCLSL024** warning | Tcp host without explicit TLS: see skill `litespeedlink-security`. |
+| **SCLSL028** | An LSL partial writer threw while generating: its layer is skipped, the text below it is used and the writer is dropped for the rest of that container. Fix or remove the partial. See the README section "Extending the generators". |
+| **SCLSL029** | An opted-in LSL partial writer can't be bound, or a partial listed in `LiteSpeedLinkPartials` isn't loaded. The message gives the reason: no public parameterless constructor, `ContractVersion` mismatch (built against another LiteSpeedLink version), type or assembly failed to load, type not public, its constructor throws, it hides an aspect with `new` instead of `override`, or "listed in LiteSpeedLinkPartials but not loaded" (reference the partial as an analyzer, or remove it from the property). Fix the partial and rebuild it against the same LiteSpeedLink. |
 | Validation inside the handler body | Use `[ServerProcessor<T>]` so it runs before the handler (and before any `[ServerCache]` lookup). |

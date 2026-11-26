@@ -1,0 +1,187 @@
+#nullable enable annotations
+
+namespace Probe;
+
+[global::System.Runtime.Versioning.SupportedOSPlatform("windows")]
+public partial class Host
+{
+    public static global::System.IDisposable Start(
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken = default) => __Start(new Host(), memoryRpcName, cancelToken);
+
+    private static global::System.IDisposable __Start(
+        Host provider,
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken)
+    {
+        return global::SourceCrafter.LiteSpeedLink.Server.StartMemoryServerAsync(
+            memoryRpcName,
+            provider.HandleRequestsAsync,
+            () => {},
+            cancelToken);
+    }
+
+    public global::System.IServiceProvider? HostServices { get; init; }
+
+    /// <summary>Endpoint de este host para <c>services.AddLiteSpeedLink(new Host.Endpoint { ... })</c> (paquete Hosting).</summary>
+    public readonly struct Endpoint : global::SourceCrafter.LiteSpeedLink.IHostedEndpoint<Host>
+    {
+        public required string Name { get; init; }
+
+        public Host Create(global::System.IServiceProvider services) => new() { HostServices = services };
+
+        public global::System.Threading.Tasks.ValueTask<global::System.IAsyncDisposable> StartAsync(Host host, global::System.Threading.CancellationToken token)
+            => new(new global::SourceCrafter.LiteSpeedLink.LocalHost(__Start(host, Name, token)));
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Hit_M1080183727(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var n = __ReqM1080183727(__context.Body.Span);
+
+        int ___result;
+
+        for (var __attempt = 1; ; __attempt++)
+        {
+            try { ___result = ___scope.Impl.Hit(n); break; }
+            catch (global::System.TimeoutException) when (__attempt < 3 && !__token.IsCancellationRequested) { }
+
+            await global::System.Threading.Tasks.Task.Delay(50, __token).ConfigureAwait(false);
+        }
+
+        return __context.Return(___result);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __EchoAsync_M37177657(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var s = __ReqM37177657(__context.Body.Span);
+
+        string ___result;
+
+        for (var __attempt = 1; ; __attempt++)
+        {
+            try { ___result = await ___scope.Impl.EchoAsync(s).ConfigureAwait(false); break; }
+            catch (global::System.TimeoutException) when (__attempt < 4 && !__token.IsCancellationRequested) { }
+        }
+
+        return __context.Return(___result);
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __TryGet_M251415257(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var key = __ReqM251415257(__context.Body.Span);
+
+        string value;
+        bool ___result;
+
+        for (var __attempt = 1; ; __attempt++)
+        {
+            try { ___result = ___scope.Impl.TryGet(key, out value); break; }
+            catch (global::System.TimeoutException) when (__attempt < 2 && !__token.IsCancellationRequested) { }
+        }
+
+        return __context.Return((___result, value));
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __Shout_1239183540(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var __w_s = __Req1239183540(__context.Body.Span);
+
+        if (___scope.Trim.Process(__w_s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string s))
+            return __context.Fail("Pipeline 'Trim' returned Failed.");
+
+        string ___result;
+
+        for (var __attempt = 1; ; __attempt++)
+        {
+            try { ___result = ___scope.Impl.Shout(s); break; }
+            catch (global::System.TimeoutException) when (__attempt < 5 && !__token.IsCancellationRequested) { }
+        }
+
+        return __context.Return(___result);
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __ClientOnly_1738452685(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var n = __Req1738452685(__context.Body.Span);
+
+        var ___result = ___scope.Impl.ClientOnly(n);
+
+        return __context.Return(___result);
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __Plain_M679993450(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var n = __ReqM679993450(__context.Body.Span);
+
+        var ___result = ___scope.Impl.Plain(n);
+
+        return __context.Return(___result);
+    }
+
+    private global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> HandleRequestsAsync(long id, global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token) => id switch
+    {
+        -1080183727 => __Hit_M1080183727(__context, __token), //Id for: [int global::Probe.IContract.Hit(int n)]
+        -37177657 => __EchoAsync_M37177657(__context, __token), //Id for: [global::System.Threading.Tasks.Task<string> global::Probe.IContract.EchoAsync(string s)]
+        -251415257 => new(__TryGet_M251415257(__context, __token)), //Id for: [bool global::Probe.IContract.TryGet(int key, out string value)]
+        1239183540 => new(__Shout_1239183540(__context, __token)), //Id for: [string global::Probe.IContract.Shout(string s)]
+        1738452685 => new(__ClientOnly_1738452685(__context, __token)), //Id for: [int global::Probe.IContract.ClientOnly(int n)]
+        -679993450 => new(__Plain_M679993450(__context, __token)), //Id for: [int global::Probe.IContract.Plain(int n)]
+        _ => new(__context.NotFound())
+    };
+
+    private static int __ReqM1080183727(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private static string __ReqM37177657(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+
+    private static int __ReqM251415257(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private static string __Req1239183540(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+
+    private static int __Req1738452685(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private static int __ReqM679993450(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+}
