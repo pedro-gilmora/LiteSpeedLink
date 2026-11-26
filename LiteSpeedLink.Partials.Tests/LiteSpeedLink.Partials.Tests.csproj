@@ -25,6 +25,7 @@
 	<!-- El contrato de parciales se enlaza como fuente: es la misma copia que compilan los generadores y los parciales. -->
 	<ItemGroup>
 		<Compile Include="..\SourceCrafter.LiteSpeedLink.Helpers\Interop\*.cs" Link="Interop\%(Filename)%(Extension)" />
+		<Compile Include="..\SourceCrafter.LiteSpeedLink.Helpers\LslPartialRegistry.cs" Link="Shared\LslPartialRegistry.cs" />
 		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
 	</ItemGroup>
 

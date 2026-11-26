@@ -68,17 +68,31 @@ internal static class LslPartialRegistry
 
         foreach (var assembly in loaded)
         {
-            foreach (var type in GetLoadableTypes(assembly))
+            var types = LoadableTypes(assembly, out var loadFailure);
+            var assemblyName = assembly.GetName().Name ?? "?";
+
+            // Un tipo que no carga puede ser un escritor (p. ej. compilado contra un Roslyn mas nuevo): nunca se omite en silencio.
+            if (loadFailure != null && seen.Add(assemblyName)) failed.Add((assemblyName, loadFailure));
+
+            foreach (var type in types)
             {
-                if (type is not { IsClass: true, IsAbstract: false, IsPublic: true } || WriterSide(type) is not { } side) continue;
+                var side = Classify(type, out var failure);
+
+                if (side is null && failure is null) continue;
 
                 var typeName = type.FullName ?? type.Name;
 
                 if (!seen.Add(typeName)) continue;
 
+                if (failure != null)
+                {
+                    failed.Add((typeName, failure));
+                    continue;
+                }
+
                 try
                 {
-                    bound.Add(WriterBinding.Bind(type, side));
+                    bound.Add(WriterBinding.Bind(type, side!.Value));
                 }
                 catch (Exception e)
                 {
@@ -89,6 +103,25 @@ internal static class LslPartialRegistry
 
         // El desempate por nombre evita que el orden de carga (que Roslyn no garantiza) se cuele en el codigo emitido.
         return ([.. bound.OrderBy(b => b.Priority).ThenBy(b => b.TypeName, StringComparer.Ordinal)], [.. failed]);
+    }
+
+    /// <summary>
+    /// El lado si <paramref name="type"/> es un escritor enlazable; <see langword="null"/> si no lo es, con
+    /// <paramref name="failure"/> puesto si deriva de un escritor base pero no se puede enlazar (SCLSL029).
+    /// </summary>
+    internal static PartialSide? Classify(Type type, out string? failure)
+    {
+        failure = null;
+
+        if (type is not { IsClass: true, IsAbstract: false } || WriterSide(type) is not { } side) return null;
+
+        if (type is { IsPublic: false, IsNestedPublic: false })
+        {
+            failure = "it isn't public";
+            return null;
+        }
+
+        return side;
     }
 
     private static PartialSide? WriterSide(Type type)
@@ -102,18 +135,23 @@ internal static class LslPartialRegistry
         return null;
     }
 
-    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    /// <summary>Los tipos que cargan; <paramref name="failure"/> con el motivo si alguno (o el ensamblado) no carga.</summary>
+    internal static Type[] LoadableTypes(Assembly assembly, out string? failure)
     {
+        failure = null;
+
         try
         {
             return assembly.GetTypes();
         }
         catch (ReflectionTypeLoadException e)
         {
-            return e.Types.OfType<Type>();
+            failure = "some of its types failed to load: " + (e.LoaderExceptions.FirstOrDefault(x => x != null)?.Message ?? e.Message);
+            return [.. e.Types.OfType<Type>()];
         }
-        catch
+        catch (Exception e)
         {
+            failure = "its types failed to load: " + e.Message;
             return [];
         }
     }
