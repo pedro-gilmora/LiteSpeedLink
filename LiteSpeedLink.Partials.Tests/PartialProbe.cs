@@ -12,6 +12,8 @@ namespace PartialProbe
 
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkAwait : global::System.Attribute { }
 
+    [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkCallAwait : global::System.Attribute { }
+
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkAll : global::System.Attribute { }
 
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkContainer : global::System.Attribute { }

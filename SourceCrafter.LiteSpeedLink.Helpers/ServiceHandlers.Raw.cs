@@ -491,8 +491,10 @@ public partial class ServiceHandlersGenerator
         // La conexion se elige antes de la firma: si el escritor espera, el metodo deja de ser directo (pasa a async).
         List<(string, string)> asyncCaptures = [.. captures];
         string asyncConn = op.Connection(true, asyncChain.Count > 0, true, token, asyncCaptures);
-        // Solo devuelve GetRawAsync: su ValueTask sale tal cual, sin async ni maquina de estados.
-        bool direct = valueTask && readsResponse && retry is null && cacheKey is null && asyncChain is not { Count: > 0 } && !asyncConn.Contains("await ");
+        // Solo devuelve GetRawAsync: su ValueTask sale tal cual, sin async ni maquina de estados. Un escritor de CallShape
+        // se conoce despues de la firma y puede esperar: con uno ligado el metodo es async.
+        bool direct = valueTask && readsResponse && retry is null && cacheKey is null && asyncChain is not { Count: > 0 } && !asyncConn.Contains("await ")
+            && !op.Intercepts(ClientAspect.CallShape);
         // Los miembros del cliente van un nivel dentro de su clase.
         code.Indent().PrependLine(2);
         if (valueTask && !direct) code.Append(PooledBuilder(readsResponse)).Append('\n');
@@ -503,7 +505,7 @@ public partial class ServiceHandlersGenerator
             code.Append(asyncParams.Length > 0 ? ", " : null).Append(cancelTokenFullTypeName).Append(" @__token = default");
 
         code.Append(')').Open();
-        op.Write(ClientAspect.CallShape, code, op.Context(true, false, !direct, token), body =>
+        op.Write(ClientAspect.CallShape, code, op.Context(true, false, true, token), body =>
         {
             if (cacheKey != null) OpenClientCache(body, n, cacheKey, token, true);
             string rawCall = $"{asyncConn}.GetRawAsync({serviceId}, {reqArgs}, {reader}, {token})";

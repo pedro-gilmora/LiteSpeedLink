@@ -97,8 +97,9 @@ public sealed class TestAWriter : LslHostWriter
 }
 
 /// <summary>
-/// Cliente, prioridad 0. Sobre <c>MarkA</c> la conexion pasa por <c>Counters.Route(...)</c>; sobre <c>MarkAll</c> (operacion,
-/// contrato o contenedor) cada aspecto restante envuelve su capa inferior en <c>/*Aspecto{*/ ... /*}Aspecto*/</c>.
+/// Cliente, prioridad 0. Sobre <c>MarkA</c> la conexion pasa por <c>Counters.Route(...)</c>; sobre <c>MarkCallAwait</c> la forma
+/// de la llamada espera antes; sobre <c>MarkAll</c> (operacion, contrato o contenedor) cada aspecto restante envuelve su capa
+/// inferior en <c>/*Aspecto{*/ ... /*}Aspecto*/</c>.
 /// </summary>
 public sealed class TestAClientWriter : LslClientWriter
 {
@@ -118,7 +119,14 @@ public sealed class TestAClientWriter : LslClientWriter
 
     public override void WriteUnitAccessor(in UnitDescriptor unit, CodeWriter w) => TestAWriter.Wrap(unit.Contract.Symbol!, "MarkAll", "UnitAccessor", w);
 
-    public override void WriteCallShape(in OperationDescriptor op, CodeWriter w) => TestAWriter.Wrap(op.Method, "MarkAll", "CallShape", w);
+    public override void WriteCallShape(in OperationDescriptor op, CodeWriter w)
+    {
+        // Espera antes de la llamada: basta para volver async un metodo que LSL emitiria directo.
+        if (TestAWriter.Has(op.Method, "MarkCallAwait"))
+            w.Line(w.Await("global::System.Threading.Tasks.Task.CompletedTask") + ";").Append(w.Lower);
+        else
+            TestAWriter.Wrap(op.Method, "MarkAll", "CallShape", w);
+    }
 
     public override void WriteRequestWriter(in OperationDescriptor op, CodeWriter w)
     {

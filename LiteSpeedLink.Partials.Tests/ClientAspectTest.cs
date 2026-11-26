@@ -125,7 +125,8 @@ public class ClientAspectTest
         var plainClient = Contract(plain);
         Assert.Contains("Connection __connection, Client __provider) : global::Probe.IContract", plainClient);
         Assert.Contains("new(__connection, this)", plainClient);
-        Assert.Contains("return __provider.__altConnection.GetRawAsync(", Method(plainClient, "AddAsync"));
+        // TestA liga CallShape: el metodo async ya no es directo, espera la llamada.
+        Assert.Contains("__provider.__altConnection.GetRawAsync(", Method(plainClient, "AddAsync"));
         Assert.Contains("return __provider.__altConnection.GetRaw(", Method(plainClient, "Add"));
     }
 
@@ -168,6 +169,22 @@ public class ClientAspectTest
         Assert.Contains("public async global::System.Threading.Tasks.ValueTask<int> AddAsync(", add);
         Assert.Contains("(await global::System.Threading.Tasks.Task.FromResult(__connection).ConfigureAwait(false)).GetRawAsync(", add);
         Assert.Contains("(global::System.Threading.Tasks.Task.FromResult(__connection).GetAwaiter().GetResult()).GetRaw(", Method(client, "Add"));
+    }
+
+    [Fact]
+    public void AwaitingCallShape_DirectMethodBecomesAsync()
+    {
+        var r = PartialHarness.Run(Client("[MarkCallAwait] int Add(int a, int b);"));
+
+        NoErrors(r);
+        var client = Contract(r);
+        var add = Method(client, "AddAsync");
+        Assert.Contains("public async global::System.Threading.Tasks.ValueTask<int> AddAsync(", add);
+        Assert.Contains("await global::System.Threading.Tasks.Task.CompletedTask.ConfigureAwait(false);", add);
+        Assert.DoesNotContain(".GetAwaiter().GetResult()", add);
+        var sync = Method(client, "Add");
+        Assert.Contains("global::System.Threading.Tasks.Task.CompletedTask.GetAwaiter().GetResult();", sync);
+        Assert.DoesNotContain("await ", sync);
     }
 
     [Fact]
