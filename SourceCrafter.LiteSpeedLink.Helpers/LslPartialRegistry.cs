@@ -223,7 +223,7 @@ internal sealed class WriterBinding
         var version = writerBase.GetField(nameof(LslWriterBase.ContractVersion), BindingFlags.Public | BindingFlags.Static)?.GetRawConstantValue();
 
         if (version is not int v || v != LslWriterBase.ContractVersion)
-            throw new InvalidOperationException("it was built against LSL partial contract version " + (version ?? "?") + ", expected " + LslWriterBase.ContractVersion);
+            throw new InvalidOperationException("it was built against LSL partial ContractVersion " + (version ?? "?") + ", expected " + LslWriterBase.ContractVersion);
 
         var ctor = type.GetConstructor(Type.EmptyTypes) ?? throw new InvalidOperationException("it has no public parameterless constructor");
 

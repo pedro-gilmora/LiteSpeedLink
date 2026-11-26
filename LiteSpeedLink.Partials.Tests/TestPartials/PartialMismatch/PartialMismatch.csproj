@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\TestPartials.props" />
+
+	<PropertyGroup>
+		<AssemblyName>SourceCrafter.LiteSpeedLink.Partial.TestMismatch</AssemblyName>
+		<RootNamespace>SourceCrafter.LiteSpeedLink.Partial.TestMismatch</RootNamespace>
+		<!-- Contrato de otra version: ContractVersion = 0. El registro lo rechaza con SCLSL029. Nunca es analizador de ningun proyecto. -->
+		<DefineConstants>$(DefineConstants);LSL_CONTRACT_MISMATCH</DefineConstants>
+	</PropertyGroup>
+
+</Project>
