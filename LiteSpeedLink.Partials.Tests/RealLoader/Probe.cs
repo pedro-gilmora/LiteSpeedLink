@@ -21,6 +21,8 @@ namespace PartialProbe
 
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkToken : global::System.Attribute { }
 
+    [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkSelf : global::System.Attribute { }
+
     public static class Counters
     {
         private static readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, int> counts = new();

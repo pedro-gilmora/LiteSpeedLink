@@ -72,10 +72,11 @@ public readonly record struct OperationDescriptor(
     OperationShape Shape,
     bool IsAwaitable);
 
-/// <param name="Self">Acceso al contenedor en ese punto: <c>""</c>, <c>"__host."</c> o <c>"__provider."</c>.</param>
+/// <param name="Self">Acceso al contenedor en ese punto: <c>""</c>, <c>"__host."</c> o <c>"__provider."</c>; nunca el ambito.</param>
 /// <param name="Token">Token de cancelacion en ambito, o <c>null</c> si no hay.</param>
 /// <param name="Connection">Solo cliente: expresion de la conexion por defecto.</param>
-public readonly record struct EmissionContext(string Self, bool InLambda, bool CanAwait, bool IsAsyncVariant, string? Token, string? Connection);
+/// <param name="Scope">Host: el ambito de la peticion (<c>"___scope."</c>), o <c>null</c> donde no existe.</param>
+public readonly record struct EmissionContext(string Self, bool InLambda, bool CanAwait, bool IsAsyncVariant, string? Token, string? Connection, string? Scope);
 
 /// <summary>
 /// Traduccion de los descriptores a filas <c>object?[]</c> que solo contienen tipos BCL y de Roslyn (identidad
@@ -149,8 +150,8 @@ public static class LslCodec
             DecodeTypeDescriptor((object?[])r[5]!), (OperationShape)(byte)r[6]!, (bool)r[7]!);
     }
 
-    public static object?[] Encode(in EmissionContext e) => [e.Self, e.InLambda, e.CanAwait, e.IsAsyncVariant, e.Token, e.Connection];
+    public static object?[] Encode(in EmissionContext e) => [e.Self, e.InLambda, e.CanAwait, e.IsAsyncVariant, e.Token, e.Connection, e.Scope];
 
     public static EmissionContext DecodeEmissionContext(object?[] r) =>
-        new((string)r[0]!, (bool)r[1]!, (bool)r[2]!, (bool)r[3]!, (string?)r[4], (string?)r[5]);
+        new((string)r[0]!, (bool)r[1]!, (bool)r[2]!, (bool)r[3]!, (string?)r[4], (string?)r[5], (string?)r[6]);
 }

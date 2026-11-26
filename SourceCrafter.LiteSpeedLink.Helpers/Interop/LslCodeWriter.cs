@@ -26,8 +26,11 @@ public sealed class CodeWriter
 
     public ContainerDescriptor Container { get; }
 
-    /// <summary>Acceso al contenedor en este punto: <c>""</c>, <c>"__host."</c> o <c>"__provider."</c>.</summary>
+    /// <summary>Acceso al contenedor en este punto: <c>""</c>, <c>"__host."</c> o <c>"__provider."</c>; nunca el ambito.</summary>
     public string Self => context.Self;
+
+    /// <summary>Host: el ambito de la peticion (<c>"___scope."</c>), o <c>null</c> donde no existe.</summary>
+    public string? Scope => context.Scope;
 
     public bool InLambda => context.InLambda;
 
@@ -81,11 +84,15 @@ public sealed class CodeWriter
         return name;
     }
 
-    /// <summary>Acceso al servicio como lo emite LSL: propiedad o metodo, y <c>(await ...)</c> o bloqueo si su resolucion es async.</summary>
+    /// <summary>
+    /// Acceso al servicio como lo emite LSL: propiedad o metodo, y <c>(await ...)</c> o bloqueo si su resolucion es async.
+    /// Un servicio scoped se lee del ambito (<see cref="Scope"/>) si existe; el resto, del contenedor (<see cref="Self"/>).
+    /// </summary>
     public string Resolve(in ServiceDescriptor service)
     {
-        var resolve = Member(service.MemberName ?? throw new InvalidOperationException(
-            "'" + service.Export.FullName + "' is not exposed by the container and can't be resolved"))
+        var name = service.MemberName ?? throw new InvalidOperationException(
+            "'" + service.Export.FullName + "' is not exposed by the container and can't be resolved");
+        var resolve = (service.Lifetime is LslLifetime.Scoped && Scope is { } scope ? Local(scope.TrimEnd('.')) + "." + name : Member(name))
             + (service.MemberIsMethodShaped ? "()" : null);
 
         return service.AsyncKind is LslAsyncKind.None ? resolve

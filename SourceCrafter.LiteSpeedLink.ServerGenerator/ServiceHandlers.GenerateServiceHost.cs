@@ -46,7 +46,7 @@ public partial class ServiceHandlersGenerator
 
         var containerLocation = serviceHost.Locations.FirstOrDefault();
         // Aspectos de contenedor: fuera de cualquier metodo (sin token ni await).
-        EmissionContext containerContext = new("", false, false, false, null, null);
+        EmissionContext containerContext = new("", false, false, false, null, null, null);
 
         string nsStr = serviceHost.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : "";
 
@@ -309,8 +309,8 @@ public partial class ServiceHandlersGenerator
                 IReadOnlyList<string> WriteOp(HostAspect aspect, CodeBuilder target, in EmissionContext ctx, Action<CodeBuilder> lower) =>
                     aspects.Write((int)aspect, target, aspects.Intercepts((int)aspect) ? OpRow() : [], ctx, lower, methodLocation);
 
-                // Aspectos en el cuerpo del manejador: siempre se puede esperar (EndOperation lo vuelve async).
-                EmissionContext handlerBody = new("", false, true, false, "__token", null);
+                // Aspectos en el cuerpo del manejador: siempre se puede esperar (EndOperation lo vuelve async). Sin ambito hasta crearlo.
+                EmissionContext handlerBody = new("", false, true, false, "__token", null, null);
 
 
 
@@ -338,6 +338,9 @@ public partial class ServiceHandlersGenerator
                 bool scoped = dependency.Lifetime is PartialLifetime.Scoped;
 
                 if (scoped && dependency.IsCached) provider = "___scope.";
+
+                // Tras crear el ambito: Resolve lee de el los servicios scoped (Self sigue siendo el contenedor).
+                var inScope = handlerBody with { Scope = provider.Length > 0 ? provider : null };
 
                 // WriteScope: la creacion del ambito (en todas las operaciones; vacio si el servicio no es scoped).
                 WriteOp(HostAspect.Scope, hostCode, handlerBody, code =>
@@ -577,7 +580,7 @@ public partial class ServiceHandlersGenerator
 
                 // WriteRequestRead: la sentencia que deserializa la peticion y su lector __ReqX (en todas las operaciones;
                 // vacio sin parametros en la peticion). Reemplazarla sin base quita los dos.
-                WriteOp(HostAspect.RequestRead, hostCode, handlerBody, code =>
+                WriteOp(HostAspect.RequestRead, hostCode, inScope, code =>
                 {
                     if (requestParamsCount <= 0 || requestTypes == null || requestDeconstruct is not { } deconstruct) return;
 
@@ -599,7 +602,7 @@ public partial class ServiceHandlersGenerator
                 {
                     int beforeCall = hostCode.Line().Length;
 
-                    WriteOp(HostAspect.BeforeCall, hostCode, handlerBody, static _ => { });
+                    WriteOp(HostAspect.BeforeCall, hostCode, inScope, static _ => { });
 
                     if (hostCode.Length > beforeCall) hostCode.Blank();
                 }
@@ -614,20 +617,20 @@ public partial class ServiceHandlersGenerator
                 if (chain is { Count: > 0 }) self = "__host.";
                 int callStart = hostCode.Length;
                 bool callInLambda = chain is { Count: > 0 }, callCanAwait = mwAsync || chain is null;
+                // La capa de LSL lee la unidad scoped del ambito; los escritores reciben Self (contenedor) y Scope por separado.
                 var resolutionSelf = provider.Length > 0 ? provider : self;
+                EmissionContext callContext = new(self, callInLambda, callCanAwait, false, "__token", null, inScope.Scope);
                 IReadOnlyList<string> resolutionCaptures = [];
 
                 // WriteInvocation: la llamada entera (await, resolucion, metodo y argumentos) donde se construye su texto, dentro
                 // de la lambda del middleware si hay cadena (sus capturas se anaden a las de la lambda).
-                IReadOnlyList<string> invocationCaptures = WriteOp(HostAspect.Invocation, hostCode,
-                    new EmissionContext(self, callInLambda, callCanAwait, false, "__token", null),
+                IReadOnlyList<string> invocationCaptures = WriteOp(HostAspect.Invocation, hostCode, callContext,
                     invocation =>
                     {
                         if (isAwaitable) invocation.Append("await ");
 
                         // WriteResolution: la expresion entera, con el (await ...) si la unidad se resuelve async.
-                        resolutionCaptures = WriteOp(HostAspect.Resolution, invocation,
-                            new EmissionContext(resolutionSelf, callInLambda, callCanAwait, false, "__token", null),
+                        resolutionCaptures = WriteOp(HostAspect.Resolution, invocation, callContext,
                             code =>
                             {
                                 if (dependencyIsAsync) code.Append("(await ");
@@ -690,7 +693,7 @@ public partial class ServiceHandlersGenerator
                     awaitReply = connectionType > 0 || isStream && ((INamedTypeSymbol)method.ReturnType).Name == "IAsyncEnumerable";
 
                 // WriteResponse: la sentencia que responde (con [ServerCache], los bytes guardados) y el tipo de politica de su stream.
-                WriteOp(HostAspect.Response, hostCode, handlerBody, code =>
+                WriteOp(HostAspect.Response, hostCode, inScope, code =>
                 {
                     if (serverCache != null)
                     {

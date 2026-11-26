@@ -155,6 +155,24 @@ public class HostAspectTest
     }
 
     [Fact]
+    public void Self_IsTheContainer_ScopedResolveUsesTheScope()
+    {
+        var plain = PartialHarness.Run(Plain("[MarkSelf]"));
+
+        NoErrors(plain);
+        var add = Handler(plain.Host, "Add");
+        Assert.Contains("/*self:__x*/", add);
+        Assert.Contains("_ = ___scope.Impl;", add);
+
+        var middleware = PartialHarness.Run(Middleware("[MarkSelf]"));
+
+        NoErrors(middleware);
+        var hit = Handler(middleware.Host, "Hit");
+        Assert.Contains("/*self:__host.__x*/", hit);
+        Assert.Contains("_ = ___scope.Impl;", hit);
+    }
+
+    [Fact]
     public void Resolution_AsyncResolvedUnit()
     {
         // Marca tambien ICalc.Add (no es una unidad de servicio): inocuo.

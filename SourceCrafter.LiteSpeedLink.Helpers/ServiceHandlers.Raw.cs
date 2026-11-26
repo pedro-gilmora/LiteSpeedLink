@@ -392,7 +392,7 @@ public partial class ServiceHandlersGenerator
     private sealed class ClientOp(AspectChain aspects, Func<object?[]> describe, Location? location, string connection)
     {
         /// <summary>Auxiliares <c>static</c> (<c>__ReqN</c>/<c>__ResN</c>): sin contenedor, token ni await.</summary>
-        private static readonly EmissionContext HelperContext = new("", false, false, false, null, null);
+        private static readonly EmissionContext HelperContext = new("", false, false, false, null, null, null);
 
         private object?[]? row;
 
@@ -400,7 +400,7 @@ public partial class ServiceHandlersGenerator
 
         /// <summary>Contexto de una variante: el contenedor es <c>__provider.</c> y solo la variante async tiene token.</summary>
         internal EmissionContext Context(bool isAsync, bool inLambda, bool canAwait, string? token) =>
-            new("__provider.", inLambda, canAwait, isAsync, isAsync ? token : null, connection);
+            new("__provider.", inLambda, canAwait, isAsync, isAsync ? token : null, connection, null);
 
         internal IReadOnlyList<string> Write(ClientAspect aspect, CodeBuilder target, in EmissionContext context, Action<CodeBuilder> lower) =>
             aspects.Write((int)aspect, target, Intercepts(aspect) ? row ??= describe() : [], context, lower, location);

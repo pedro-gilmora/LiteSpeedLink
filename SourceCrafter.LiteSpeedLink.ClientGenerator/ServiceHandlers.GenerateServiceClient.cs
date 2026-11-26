@@ -102,7 +102,7 @@ public partial class ").Append(typeShortName).Append(@"
 
         // Aspectos de contenedor: dentro de la clase cliente, fuera de cualquier metodo (sin token ni await).
         var containerLocation = serviceClient.Locations.FirstOrDefault();
-        EmissionContext containerContext = new("", false, false, false, null, "__connection");
+        EmissionContext containerContext = new("", false, false, false, null, "__connection", null);
 
         aspects.Write((int)ClientAspect.Connection, clientCode, [], containerContext, code => code
             .Append("private readonly global::SourceCrafter.LiteSpeedLink.Client.").Append(connTypeName).Append(@"Connection __connection;

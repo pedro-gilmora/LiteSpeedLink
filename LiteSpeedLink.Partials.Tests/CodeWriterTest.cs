@@ -14,11 +14,11 @@ public class CodeWriterTest
             side is PartialSide.Client ? "global::App.Conn" : null, services.IsDefault ? [] : services);
 
     static CodeWriter Writer(string self = "", bool inLambda = false, bool canAwait = true, string? token = "__token",
-        string? connection = null, PartialSide side = PartialSide.Host, Func<string>? lower = null) =>
-        new(Container(side), new EmissionContext(self, inLambda, canAwait, canAwait, token, connection), lower ?? (() => ""));
+        string? connection = null, PartialSide side = PartialSide.Host, Func<string>? lower = null, string? scope = null) =>
+        new(Container(side), new EmissionContext(self, inLambda, canAwait, canAwait, token, connection, scope), lower ?? (() => ""));
 
-    static ServiceDescriptor Service(string member, bool methodShaped, LslAsyncKind async = LslAsyncKind.None) =>
-        new(CalcType, CalcType with { FullName = "global::App.Calc", Kind = TypeKind.Class }, "", LslLifetime.Scoped, async, member, methodShaped);
+    static ServiceDescriptor Service(string member, bool methodShaped, LslAsyncKind async = LslAsyncKind.None, LslLifetime lifetime = LslLifetime.Scoped) =>
+        new(CalcType, CalcType with { FullName = "global::App.Calc", Kind = TypeKind.Class }, "", lifetime, async, member, methodShaped);
 
     [Fact]
     public void Await_CanAwait() => Assert.Equal("await x().ConfigureAwait(false)", Writer().Await("x()"));
@@ -104,6 +104,21 @@ public class CodeWriterTest
     }
 
     [Fact]
+    public void Resolve_Scoped_UsesScope_InLambda()
+    {
+        var w = Writer("__host.", inLambda: true, scope: "___scope.");
+
+        Assert.Equal("___scope.Calc", w.Resolve(Service("Calc", false)));
+        Assert.Equal(["___scope"], w.Captures);
+        Assert.Equal("__host.Log", w.Resolve(Service("Log", false, lifetime: LslLifetime.Singleton)));
+        Assert.Equal(["___scope", "__host"], w.Captures);
+    }
+
+    [Fact]
+    public void Resolve_Scoped_OutsideLambda() =>
+        Assert.Equal("___scope.Calc", Writer(scope: "___scope.").Resolve(Service("Calc", false)));
+
+    [Fact]
     public void Token_Available() => Assert.Equal("@__token", Writer(token: "@__token", side: PartialSide.Client, connection: "__connection").Token);
 
     [Fact]
@@ -144,7 +159,7 @@ public class CodeWriterTest
         UnitDescriptor bare = new(CalcType, "Calc", null, null, null);
         ParameterDescriptor parameter = new("value", type, RefKind.Ref, true);
         OperationDescriptor operation = new(unit, -42L, "Add", null!, [parameter, parameter with { OnWire = false }], type, OperationShape.Stream, true);
-        EmissionContext context = new("__provider.", true, false, true, null, "__connection");
+        EmissionContext context = new("__provider.", true, false, true, null, "__connection", "___scope.");
 
         Assert.Equal(type, LslCodec.DecodeTypeDescriptor(LslCodec.Encode(type)));
         Assert.Equal(service, LslCodec.DecodeServiceDescriptor(LslCodec.Encode(service)));
@@ -189,13 +204,13 @@ public class CodeWriterTest
         List<string> captures = [];
 
         var text = LslWriterBase.__Write(new TestHostWriter(), (int)HostAspect.BeforeCall, descriptor,
-            LslCodec.Encode(new EmissionContext("__host.", true, true, true, "__token", null)), () => "lower();", captures);
+            LslCodec.Encode(new EmissionContext("__host.", true, true, true, "__token", null, null)), () => "lower();", captures);
 
         Assert.Equal("lower();\n__turn.Add();", text);
         Assert.Equal(["__turn"], captures);
         // Un aspecto no sobrescrito devuelve la capa inferior tal cual.
         Assert.Equal("res", LslWriterBase.__Write(new TestHostWriter(), (int)HostAspect.Response, descriptor,
-            LslCodec.Encode(new EmissionContext("", false, true, true, "__token", null)), () => "res", captures));
+            LslCodec.Encode(new EmissionContext("", false, true, true, "__token", null, null)), () => "res", captures));
     }
 
     [Fact]

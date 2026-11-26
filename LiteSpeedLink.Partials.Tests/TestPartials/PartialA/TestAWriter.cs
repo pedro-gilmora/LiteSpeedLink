@@ -34,10 +34,17 @@ public sealed class TestAWriter : LslHostWriter
         // Task.Yield() no tiene ConfigureAwait: se espera una tarea ya completada (igual de valida para volver async el handler).
         if (Has(op.Method, "MarkAwait"))
             w.Line(w.Await("global::System.Threading.Tasks.Task.CompletedTask") + ";");
+
+        // La unidad es scoped: Resolve la alcanza por el ambito de la peticion.
+        if (Has(op.Method, "MarkSelf"))
+            w.Line("_ = " + w.Resolve(op.Unit.Service!.Value) + ";");
     }
 
     public override void WriteResolution(in OperationDescriptor op, CodeWriter w)
     {
+        // Self es el contenedor ("" o "__host."), nunca el ambito.
+        if (Has(op.Method, "MarkSelf")) w.Append("/*self:" + w.Member("__x") + "*/");
+
         if (!Has(op.Method, "MarkA"))
         {
             base.WriteResolution(op, w);
