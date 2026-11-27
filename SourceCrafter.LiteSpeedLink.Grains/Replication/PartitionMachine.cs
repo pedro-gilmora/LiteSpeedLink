@@ -1,0 +1,501 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+
+namespace SourceCrafter.LiteSpeedLink.Replication;
+
+/// <summary>
+/// Maquina de una particion replicada sobre un <see cref="RaftNode"/>: admision con dedup y orden por (cliente, clave), un entry
+/// por clave y Flush, publicacion protegida por el lease y fencing de invocaciones. Determinista y no thread-safe, como RaftNode.
+/// <para>Contrato del llamador, con el mismo <c>now</c> monotono del nodo:</para>
+/// <list type="number">
+/// <item>Tras cada Tick/Step del nodo: persistir HardState, <see cref="RaftNode.TakeMessages"/> y enviar; luego <see cref="Advance"/>
+/// (instala el snapshot, aplica lo comprometido y compacta) y en seguida <see cref="TakePublications"/>, que filtra por el lease en el
+/// <c>now</c> de la ultima llamada.</item>
+/// <item>Peticion: <see cref="Admit"/>. Execute: ejecutar el handler y llamar a <see cref="Record"/>; tras cada Record, drenar
+/// <see cref="TakeReleased"/> y hacer lo mismo con cada admision liberada. Duplicate/Rejected son ya la respuesta; Parked espera.</item>
+/// <item>Al cerrar el lote: <see cref="Flush"/> (propone) y drenar el nodo como tras un Step.</item>
+/// <item>Si <see cref="ActivationEpoch"/> cambia, descartar las activaciones vivas: el estado se reconstruye desde <see cref="State"/>.</item>
+/// </list>
+/// <para>Record guarda sin copiar las memorias de estado y resultado hasta el Flush: el llamador no debe reutilizarlas antes.</para>
+/// </summary>
+public sealed class PartitionMachine<TKey, TCodec>
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    readonly PartitionOptions _options;
+    readonly Dictionary<long, Ticket> _tickets = new();
+
+    // Solo lider, solo del termino actual: frontera tentativa (preparada o propuesta) por par y sus tickets abiertos.
+    readonly Dictionary<(ulong ClientId, TKey Key), Pair> _pairs = new();
+
+    // [Durable] grabados que esperan su entry aplicado.
+    readonly Dictionary<(ulong ClientId, TKey Key, long Seq), long> _awaiting = new();
+
+    // ponytail: busqueda lineal de aparcados; los huecos son raros (spec 6.5), indice por par si pesa.
+    readonly List<long> _parked = new();
+    readonly Dictionary<TKey, Batch> _staged = new();
+    readonly List<TKey> _stagedOrder = new();
+    readonly Stack<Batch> _batchPool = new();
+    readonly List<Admission> _released = new();
+
+    // _out sale sin puerta (NotLeader, Retry); _held son Ok/Failed, que esperan al lease.
+    readonly List<Publication> _out = new();
+    readonly List<(Publication Publication, long StartTerm)> _held = new();
+    readonly List<RaftEntry> _committed = new();
+    readonly ArrayBufferWriter<byte> _writer = new();
+
+    long _nextTicket;
+    bool _leading;
+    long _term;
+    long _readyTerm;
+    long _stampBase;
+    long _lastStamp;
+    long _lastNow;
+    long _compactedIndex;
+
+    public PartitionMachine(RaftNode node, PartitionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(options);
+        Node = node;
+        _options = options;
+        State = node.Log.Snapshot is { } snapshot
+            ? PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, options)
+            : new PartitionState<TKey, TCodec>(options);
+        _compactedIndex = node.Log.Snapshot?.LastIndex ?? 0;
+        _term = node.Term;
+    }
+
+    public RaftNode Node { get; }
+
+    public PartitionState<TKey, TCodec> State { get; private set; }
+
+    // Sube al perder el liderazgo o cambiar de termino: el host descarta todas las activaciones vivas.
+    public long ActivationEpoch { get; private set; }
+
+    public Admission Admit(in CallRequest<TKey> request, long now)
+    {
+        _lastNow = now;
+        SyncLeadership();
+        RaftOptions raft = Node.Options;
+        if (!_leading)
+        {
+            return Node.Leader != 0
+                ? Reject(CallStatus.NotLeader, 0, Node.Leader, 0)
+                : Reject(CallStatus.Electing, 0, 0, raft.ElectionTimeoutMinMs);
+        }
+
+        if (!EnsureReady(now))
+        {
+            return Reject(CallStatus.Electing, 0, 0, raft.HeartbeatIntervalMs);
+        }
+
+        if (request.Seq < 1 || request.ClientAck < 0 || request.ClientAck >= request.Seq)
+        {
+            return Reject(CallStatus.Retry, State.Watermark(request.ClientId, request.Key), 0, 0);
+        }
+
+        bool known = State.TryGetWatermark(request.ClientId, request.Key, out long committed);
+        if (known && request.Seq <= committed)
+        {
+            bool stored = State.TryGetOutcome(request.ClientId, request.Key, request.Seq, out bool failed, out ReadOnlyMemory<byte> result);
+            return new Admission(
+                AdmissionKind.Duplicate, 0, 0, 0, stored && failed ? CallStatus.Failed : CallStatus.Ok, stored ? result : default, committed, 0, 0);
+        }
+
+        // Par desconocido (nuevo o expirado): sus fronteras son el ClientAck de la peticion; nunca max(watermark, ack) para uno conocido.
+        ref Pair pair = ref CollectionsMarshal.GetValueRefOrAddDefault(_pairs, (request.ClientId, request.Key), out bool exists);
+        if (!exists)
+        {
+            pair.Tentative = known ? committed : request.ClientAck;
+        }
+
+        // Un par recien creado nunca cae aqui (Seq > frontera, sin tickets): no deja entradas huerfanas.
+        long next = pair.Tentative + 1;
+        if (request.Seq < next || (request.Seq == next && pair.Executing != 0)
+            || (pair.Parked > 0 && IsParked(request.ClientId, request.Key, request.Seq)))
+        {
+            return Reject(CallStatus.Pending, committed, 0, raft.HeartbeatIntervalMs);
+        }
+
+        long ticket = ++_nextTicket;
+        long term = Node.Term;
+        long stamp = Stamp(now);
+        if (request.Seq == next)
+        {
+            pair.Executing = ticket;
+            _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Executing, 0));
+            return new Admission(AdmissionKind.Execute, ticket, term, stamp, CallStatus.Ok, default, committed, 0, 0);
+        }
+
+        pair.Parked++;
+        _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Parked, now));
+        _parked.Add(ticket);
+        return new Admission(AdmissionKind.Parked, ticket, term, stamp, CallStatus.Ok, default, committed, 0, 0);
+    }
+
+    /// <summary>
+    /// Graba el resultado de una admision Execute. Devuelve false si el ticket ya se cerro: su termino de inicio dejo de ser el actual
+    /// (ya publico NotLeader) o expiro.
+    /// </summary>
+    public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now)
+    {
+        _lastNow = now;
+        SyncLeadership();
+        if (!_tickets.TryGetValue(ticket, out Ticket t))
+        {
+            return false;
+        }
+
+        if (t.Phase != TicketPhase.Executing)
+        {
+            throw new InvalidOperationException($"Ticket {ticket} is not executing.");
+        }
+
+        // SyncLeadership cierra todos los tickets al cambiar el termino o el rol: los que quedan son de este liderazgo.
+        Debug.Assert(_leading && t.StartTerm == Node.Term);
+
+        ref Batch? batch = ref CollectionsMarshal.GetValueRefOrAddDefault(_staged, t.Key, out bool staged);
+        if (!staged)
+        {
+            batch = _batchPool.TryPop(out Batch? pooled) ? pooled : new Batch();
+            _stagedOrder.Add(t.Key);
+        }
+
+        if (hasState)
+        {
+            batch!.HasState = true;
+            batch.State = newState;
+        }
+
+        batch!.Calls.Add(new CallRecord(t.ClientId, t.Seq, t.ClientAck, t.Durable, failed, t.Durable || failed ? result : default));
+
+        ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, (t.ClientId, t.Key));
+        pair.Tentative = t.Seq;
+        pair.Executing = 0;
+        pair.Uncommitted++;
+
+        if (t.Durable)
+        {
+            _tickets[ticket] = t with { Phase = TicketPhase.Applying };
+            _awaiting.Add((t.ClientId, t.Key, t.Seq), ticket);
+        }
+        else
+        {
+            _tickets.Remove(ticket);
+            _held.Add((new Publication(
+                ticket, failed ? CallStatus.Failed : CallStatus.Ok, failed ? result : default, State.Watermark(t.ClientId, t.Key), 0, 0), t.StartTerm));
+        }
+
+        if (pair.Parked > 0)
+        {
+            Release(t.ClientId, t.Key, t.Seq + 1, ref pair, now);
+        }
+
+        return true;
+    }
+
+    // Propone un entry por clave preparada; si Propose se niega (MaxUncommittedEntries) el resto sigue preparado para otro Flush.
+    public void Flush(long now)
+    {
+        _lastNow = now;
+        SyncLeadership();
+        if (_stagedOrder.Count == 0 || !_leading || _readyTerm != Node.Term)
+        {
+            return;
+        }
+
+        int proposed = 0;
+        for (; proposed < _stagedOrder.Count; proposed++)
+        {
+            TKey key = _stagedOrder[proposed];
+            Batch batch = _staged[key];
+            var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
+            _writer.ResetWrittenCount();
+            KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
+            if (!Node.Propose(_writer.WrittenSpan.ToArray(), now))
+            {
+                break;
+            }
+
+            _staged.Remove(key);
+            batch.Reset();
+            _batchPool.Push(batch);
+        }
+
+        _stagedOrder.RemoveRange(0, proposed);
+    }
+
+    // Pasos 3-5 del drenaje de RaftNode; el llamador ya hizo los pasos 1-2 (estado duro y mensajes).
+    public void Advance(long now)
+    {
+        _lastNow = now;
+        SyncLeadership();
+        if (Node.TakeSnapshotToInstall() is { } snapshot)
+        {
+            State = PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, _options);
+            _compactedIndex = snapshot.LastIndex;
+        }
+
+        Node.TakeCommitted(_committed);
+        foreach (RaftEntry entry in _committed)
+        {
+            if (entry.Kind == RaftEntryKind.Normal)
+            {
+                Apply(entry.Data);
+            }
+        }
+
+        _committed.Clear();
+
+        if (Node.AppliedIndex - _compactedIndex >= _options.SnapshotEveryEntries)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            State.WriteSnapshot(writer);
+            Node.Compact(Node.AppliedIndex, writer.WrittenMemory);
+            _compactedIndex = Node.AppliedIndex;
+        }
+
+        if (_parked.Count > 0)
+        {
+            ExpireParked(now);
+        }
+    }
+
+    public void TakeReleased(List<Admission> into)
+    {
+        SyncLeadership();
+        into.AddRange(_released);
+        _released.Clear();
+    }
+
+    // Ok/Failed solo salen siendo lider, con lease en el now de la ultima llamada y en el termino en que empezo el ticket.
+    public void TakePublications(List<Publication> into)
+    {
+        SyncLeadership();
+        into.AddRange(_out);
+        _out.Clear();
+        if (_held.Count == 0 || !_leading || !Node.HasLease(_lastNow))
+        {
+            return;
+        }
+
+        int keep = 0;
+        for (int i = 0; i < _held.Count; i++)
+        {
+            var held = _held[i];
+            if (held.StartTerm == Node.Term)
+            {
+                into.Add(held.Publication);
+            }
+            else
+            {
+                _held[keep++] = held;
+            }
+        }
+
+        _held.RemoveRange(keep, _held.Count - keep);
+    }
+
+    void Apply(ReadOnlyMemory<byte> data)
+    {
+        KeyEntry<TKey> entry = KeyEntryCodec<TKey, TCodec>.Read(data);
+        State.Apply(in entry);
+
+        // Solo el lider listo tiene pares: todo lo de terminos anteriores ya estaba aplicado al pasar la lectura por lease.
+        if (_pairs.Count == 0)
+        {
+            return;
+        }
+
+        foreach (CallRecord call in entry.Calls)
+        {
+            var id = (call.ClientId, entry.Key);
+            ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, id);
+            if (Unsafe.IsNullRef(ref pair))
+            {
+                continue;
+            }
+
+            pair.Uncommitted--;
+            if (_awaiting.Remove((call.ClientId, entry.Key, call.Seq), out long ticket) && _tickets.Remove(ticket, out Ticket t))
+            {
+                _held.Add((new Publication(
+                    ticket, call.Failed ? CallStatus.Failed : CallStatus.Ok, call.Result, State.Watermark(call.ClientId, entry.Key), 0, 0), t.StartTerm));
+            }
+
+            if (pair.Executing == 0 && pair.Parked == 0 && pair.Uncommitted == 0)
+            {
+                _pairs.Remove(id);
+            }
+        }
+    }
+
+    void ExpireParked(long now)
+    {
+        int keep = 0;
+        for (int i = 0; i < _parked.Count; i++)
+        {
+            long id = _parked[i];
+            Ticket t = _tickets[id];
+            if (now - t.ParkedAt < _options.GapWaitMs)
+            {
+                _parked[keep++] = id;
+                continue;
+            }
+
+            _tickets.Remove(id);
+            var pairId = (t.ClientId, t.Key);
+            ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, pairId);
+            pair.Parked--;
+            if (pair.Executing == 0 && pair.Parked == 0 && pair.Uncommitted == 0)
+            {
+                _pairs.Remove(pairId);
+            }
+
+            _out.Add(new Publication(id, CallStatus.Retry, default, State.Watermark(t.ClientId, t.Key), 0, 0));
+        }
+
+        _parked.RemoveRange(keep, _parked.Count - keep);
+    }
+
+    void Release(ulong clientId, TKey key, long seq, ref Pair pair, long now)
+    {
+        for (int i = 0; i < _parked.Count; i++)
+        {
+            long id = _parked[i];
+            Ticket t = _tickets[id];
+            if (t.Seq != seq || t.ClientId != clientId || !t.Key.Equals(key))
+            {
+                continue;
+            }
+
+            _parked.RemoveAt(i);
+            pair.Parked--;
+            pair.Executing = id;
+            _tickets[id] = t with { Phase = TicketPhase.Executing };
+            _released.Add(new Admission(
+                AdmissionKind.Execute, id, t.StartTerm, Stamp(now), CallStatus.Ok, default, State.Watermark(clientId, key), 0, 0));
+            return;
+        }
+    }
+
+    bool IsParked(ulong clientId, TKey key, long seq)
+    {
+        foreach (long id in _parked)
+        {
+            Ticket t = _tickets[id];
+            if (t.Seq == seq && t.ClientId == clientId && t.Key.Equals(key))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Lectura por lease del termino: la primera vez lo comprometido es todo el log, asi que las fronteras tentativas parten de las
+    // comprometidas y el tiempo de entrada continua el del log (LastTimestamp), no el origen del reloj de este nodo.
+    bool EnsureReady(long now)
+    {
+        if (!Node.CanServeLeaseRead(now))
+        {
+            return false;
+        }
+
+        if (_readyTerm != Node.Term)
+        {
+            _readyTerm = Node.Term;
+            _stampBase = State.LastTimestamp - now;
+            _lastStamp = State.LastTimestamp;
+        }
+
+        return true;
+    }
+
+    long Stamp(long now) => _lastStamp = Math.Max(_lastStamp, now + _stampBase);
+
+    void SyncLeadership()
+    {
+        bool leading = Node.Role == RaftRole.Leader;
+        if (leading == _leading && Node.Term == _term)
+        {
+            return;
+        }
+
+        if (_leading)
+        {
+            Fence();
+        }
+
+        _leading = leading;
+        _term = Node.Term;
+    }
+
+    // Perdida de liderazgo o cambio de termino: toda invocacion abierta, aparcada o retenida publica NotLeader y nada de lo
+    // tentativo sobrevive; un liderazgo nuevo parte de lo comprometido.
+    void Fence()
+    {
+        ActivationEpoch++;
+        int hint = Node.Leader;
+        foreach (long ticket in _tickets.Keys)
+        {
+            _out.Add(new Publication(ticket, CallStatus.NotLeader, default, 0, hint, 0));
+        }
+
+        foreach (var held in _held)
+        {
+            _out.Add(new Publication(held.Publication.Ticket, CallStatus.NotLeader, default, 0, hint, 0));
+        }
+
+        foreach (TKey key in _stagedOrder)
+        {
+            Batch batch = _staged[key];
+            batch.Reset();
+            _batchPool.Push(batch);
+        }
+
+        _tickets.Clear();
+        _held.Clear();
+        _pairs.Clear();
+        _awaiting.Clear();
+        _parked.Clear();
+        _staged.Clear();
+        _stagedOrder.Clear();
+        _released.Clear();
+        _readyTerm = 0;
+    }
+
+    static Admission Reject(CallStatus status, long watermark, int leaderHint, int retryAfterMs) =>
+        new(AdmissionKind.Rejected, 0, 0, 0, status, default, watermark, leaderHint, retryAfterMs);
+
+    enum TicketPhase : byte { Executing, Parked, Applying }
+
+    readonly record struct Ticket(ulong ClientId, TKey Key, long Seq, long ClientAck, bool Durable, long StartTerm, TicketPhase Phase, long ParkedAt);
+
+    struct Pair
+    {
+        public long Tentative;
+        public long Executing;
+        public int Parked;
+        public int Uncommitted;
+    }
+
+    sealed class Batch
+    {
+        public bool HasState;
+        public ReadOnlyMemory<byte> State;
+        public readonly List<CallRecord> Calls = new();
+
+        public void Reset()
+        {
+            HasState = false;
+            State = default;
+            Calls.Clear();
+        }
+    }
+}

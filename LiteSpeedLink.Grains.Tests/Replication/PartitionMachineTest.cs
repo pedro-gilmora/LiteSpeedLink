@@ -1,0 +1,388 @@
+using FluentAssertions;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+public class PartitionMachineTest
+{
+    [Fact]
+    public void InputRepliesBeforeCommitDurableAfter()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+
+        var input = c.Admit(l, client: 1, key: 1, seq: 1);
+        input.Kind.Should().Be(AdmissionKind.Execute);
+        c.Record(l, input.Ticket, state: [1]).Should().BeTrue();
+        c.Drain(l);
+        var inputReply = c.PublicationsOf(l, input.Ticket).Should().ContainSingle().Subject;
+        inputReply.Status.Should().Be(CallStatus.Ok);
+        inputReply.Watermark.Should().Be(0);
+        c[l].State.Watermark(1, 1).Should().Be(0);
+
+        var durable = c.Admit(l, client: 2, key: 1, seq: 1, durable: true);
+        c.Record(l, durable.Ticket, state: [2], result: [42]).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        c[l].Node.CommitIndex.Should().BeLessThan(c[l].Node.Log.LastIndex);
+        c.PublicationsOf(l, durable.Ticket).Should().BeEmpty();
+
+        c.Drain(l);
+        var durableReply = c.PublicationsOf(l, durable.Ticket).Should().ContainSingle().Subject;
+        durableReply.Status.Should().Be(CallStatus.Ok);
+        durableReply.Result.ToArray().Should().Equal(42);
+        durableReply.Watermark.Should().Be(1);
+        c[l].State.Watermark(1, 1).Should().Be(1);
+    }
+
+    [Fact]
+    public void CoalescesStateOncePerKeyPerFlush()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        for (int seq = 1; seq <= 5; seq++)
+        {
+            c.Record(l, c.Admit(l, 1, 1, seq, ack: seq - 1).Ticket, state: [(byte)seq]).Should().BeTrue();
+        }
+
+        for (int seq = 1; seq <= 2; seq++)
+        {
+            c.Record(l, c.Admit(l, 2, 2, seq).Ticket, state: [(byte)(10 + seq)]).Should().BeTrue();
+        }
+
+        long before = c[l].Node.Log.LastIndex;
+        c[l].Flush(c.Now(l));
+        (c[l].Node.Log.LastIndex - before).Should().Be(2);
+
+        c.Drain(l);
+        c.Run(500);
+        foreach (var machine in c.Machines)
+        {
+            machine.State.TryGetState(1, out var state1).Should().BeTrue();
+            state1.ToArray().Should().Equal(5);
+            machine.State.TryGetState(2, out var state2).Should().BeTrue();
+            state2.ToArray().Should().Equal(12);
+            machine.State.Watermark(1, 1).Should().Be(5);
+            machine.State.Watermark(2, 2).Should().Be(2);
+        }
+    }
+
+    [Fact]
+    public void DuplicateReturnsStoredOutcome()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var first = c.Admit(l, 1, 1, 1, durable: true);
+        c.Record(l, first.Ticket, state: [1], result: [7]).Should().BeTrue();
+        c.Flush(l);
+        c.PublicationsOf(l, first.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.Ok);
+
+        var replay = c.Admit(l, 1, 1, 1, durable: true);
+        replay.Kind.Should().Be(AdmissionKind.Duplicate);
+        replay.Status.Should().Be(CallStatus.Ok);
+        replay.Result.ToArray().Should().Equal(7);
+        replay.Watermark.Should().Be(1);
+    }
+
+    [Fact]
+    public void InFlightDuplicateIsPending()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        int heartbeat = c.Raft.Options.HeartbeatIntervalMs;
+
+        var first = c.Admit(l, 1, 1, 1);
+        first.Kind.Should().Be(AdmissionKind.Execute);
+        AssertPending(c.Admit(l, 1, 1, 1), heartbeat);
+
+        c.Record(l, first.Ticket, state: [1]).Should().BeTrue();
+        AssertPending(c.Admit(l, 1, 1, 1), heartbeat);
+
+        c[l].Flush(c.Now(l));
+        AssertPending(c.Admit(l, 1, 1, 1), heartbeat);
+
+        c.Drain(l);
+        c.Admit(l, 1, 1, 1).Kind.Should().Be(AdmissionKind.Duplicate);
+        c[l].State.Watermark(1, 1).Should().Be(1);
+
+        static void AssertPending(Admission admission, int heartbeat)
+        {
+            admission.Kind.Should().Be(AdmissionKind.Rejected);
+            admission.Status.Should().Be(CallStatus.Pending);
+            admission.RetryAfterMs.Should().Be(heartbeat);
+        }
+    }
+
+    [Fact]
+    public void GapParksThenReleases()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+
+        var second = c.Admit(l, 1, 1, 2);
+        second.Kind.Should().Be(AdmissionKind.Parked);
+        second.Ticket.Should().BePositive();
+
+        var first = c.Admit(l, 1, 1, 1);
+        first.Kind.Should().Be(AdmissionKind.Execute);
+        var released = new List<Admission>();
+        c[l].TakeReleased(released);
+        released.Should().BeEmpty();
+
+        c.Record(l, first.Ticket, state: [1]).Should().BeTrue();
+        c[l].TakeReleased(released);
+        released.Should().ContainSingle();
+        released[0].Kind.Should().Be(AdmissionKind.Execute);
+        released[0].Ticket.Should().Be(second.Ticket);
+
+        c.Record(l, second.Ticket, state: [2]).Should().BeTrue();
+        c.Flush(l);
+        c[l].State.Watermark(1, 1).Should().Be(2);
+        c[l].State.TryGetState(1, out var state).Should().BeTrue();
+        state.ToArray().Should().Equal(2);
+    }
+
+    [Fact]
+    public void GapTimesOutWithRetry()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var parked = c.Admit(l, 1, 1, 3);
+        parked.Kind.Should().Be(AdmissionKind.Parked);
+
+        c.Run(c.Options.GapWaitMs - RaftTestCluster.TickMs);
+        c.PublicationsOf(l, parked.Ticket).Should().BeEmpty();
+
+        c.Run(RaftTestCluster.TickMs);
+        var retry = c.PublicationsOf(l, parked.Ticket).Should().ContainSingle().Subject;
+        retry.Status.Should().Be(CallStatus.Retry);
+        retry.Watermark.Should().Be(0);
+        c.Record(l, parked.Ticket, state: [3]).Should().BeFalse();
+    }
+
+    [Fact]
+    public void HandlerFailureConsumesSeq()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        byte[] boom = "boom"u8.ToArray();
+
+        var first = c.Admit(l, 1, 1, 1, durable: true);
+        c.Record(l, first.Ticket, result: boom, failed: true).Should().BeTrue();
+        c.Flush(l);
+        var reply = c.PublicationsOf(l, first.Ticket).Should().ContainSingle().Subject;
+        reply.Status.Should().Be(CallStatus.Failed);
+        reply.Result.ToArray().Should().Equal(boom);
+        reply.Watermark.Should().Be(1);
+        c[l].State.TryGetState(1, out _).Should().BeFalse();
+
+        var replay = c.Admit(l, 1, 1, 1, durable: true);
+        replay.Kind.Should().Be(AdmissionKind.Duplicate);
+        replay.Status.Should().Be(CallStatus.Failed);
+        replay.Result.ToArray().Should().Equal(boom);
+
+        c.Admit(l, 1, 1, 2, durable: true).Kind.Should().Be(AdmissionKind.Execute);
+    }
+
+    [Fact]
+    public void LostLeadershipNeverPublishesOk()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var machine = c[l];
+        long epoch = machine.ActivationEpoch;
+
+        var input = c.Admit(l, 1, 1, 1);
+        c.Record(l, input.Ticket, state: [1]).Should().BeTrue();
+
+        // Aislado antes de drenar la publicacion; el primer drenaje ya cae fuera del lease.
+        c.Raft.Isolated.Add(l);
+        int jump = (int)(machine.Node.LeaseEnd - c.Now(l));
+        jump.Should().BePositive();
+        c.Run(jump, tickMs: jump);
+        machine.Node.Role.Should().Be(RaftRole.Leader);
+        machine.Node.HasLease(c.Now(l)).Should().BeFalse();
+        c.PublicationsOf(l, input.Ticket).Should().BeEmpty();
+
+        c.Run(3000);
+        machine.Node.Role.Should().NotBe(RaftRole.Leader);
+        c.PublicationsOf(l, input.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.NotLeader);
+        machine.ActivationEpoch.Should().Be(epoch + 1);
+    }
+
+    [Fact]
+    public void StaleTicketCannotRecord()
+    {
+        var c = new PartitionTestCluster();
+        int a = c.WaitForReadyLeader();
+        long term = c[a].Node.Term;
+        var ticket = c.Admit(a, 1, 1, 1);
+        ticket.Kind.Should().Be(AdmissionKind.Execute);
+        ticket.StartTerm.Should().Be(term);
+
+        c.Raft.Isolated.Add(a);
+        int b = c.WaitForReadyLeader(except: a);
+        c.Raft.Isolated.Remove(a);
+        c.Run(500);
+
+        // Solo `a` puede hacer campana: b aislado, el tercero congelado (sigue votando).
+        int other = 6 - a - b;
+        c.Raft.Isolated.Add(b);
+        c.Raft.Frozen.Add(other);
+        c.WaitForReadyLeader(except: b).Should().Be(a);
+        c[a].Node.Term.Should().BeGreaterThanOrEqualTo(term + 2);
+
+        c.Record(a, ticket.Ticket, state: [1]).Should().BeFalse();
+        c.Drain(a);
+        c.PublicationsOf(a, ticket.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.NotLeader);
+        c[a].ActivationEpoch.Should().BePositive();
+    }
+
+    [Fact]
+    public void NewLeaderAnswersElectingUntilReady()
+    {
+        var c = new PartitionTestCluster();
+        int a = c.WaitForReadyLeader();
+        var first = c.Admit(a, 1, 1, 1, durable: true);
+        c.Record(a, first.Ticket, state: [1], result: [5]).Should().BeTrue();
+        c.Flush(a);
+        c[a].State.Watermark(1, 1).Should().Be(1);
+
+        // Sin AppendResponse el no-op del lider nuevo no se compromete.
+        c.Raft.Isolated.Add(a);
+        c.Raft.Drop = m => m.Type == RaftMessageType.AppendResponse;
+        int b = 0;
+        for (int waited = 0; b == 0 && waited < 10_000; waited += RaftTestCluster.TickMs)
+        {
+            c.Run(RaftTestCluster.TickMs);
+            b = c.Raft.Nodes.FirstOrDefault(n => n.Id != a && n.Role == RaftRole.Leader)?.Id ?? 0;
+        }
+
+        b.Should().NotBe(0);
+        c[b].Node.CommitIndex.Should().BeLessThan(c[b].Node.Log.LastIndex);
+        var early = c.Admit(b, 1, 1, 2);
+        early.Kind.Should().Be(AdmissionKind.Rejected);
+        early.Status.Should().Be(CallStatus.Electing);
+        early.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+
+        c.Raft.Drop = null;
+        int ready = c.WaitForReadyLeader(except: a);
+        c.Admit(ready, 1, 1, 2).Kind.Should().Be(AdmissionKind.Execute);
+        var duplicate = c.Admit(ready, 1, 1, 1, durable: true);
+        duplicate.Kind.Should().Be(AdmissionKind.Duplicate);
+        duplicate.Result.ToArray().Should().Equal(5);
+
+        int follower = 6 - a - ready;
+        var redirect = c.Admit(follower, 1, 1, 2);
+        redirect.Kind.Should().Be(AdmissionKind.Rejected);
+        redirect.Status.Should().Be(CallStatus.NotLeader);
+        redirect.LeaderHint.Should().Be(ready);
+    }
+
+    [Fact]
+    public void ReplayOfCarriedOverEntryIsDeduplicated()
+    {
+        var c = new PartitionTestCluster();
+        int a = c.WaitForReadyLeader();
+        int b = a % 3 + 1;
+        int lagging = 6 - a - b;
+        int runs = 0;
+
+        var original = c.Admit(a, 1, 1, 1, durable: true);
+        if (original.Kind == AdmissionKind.Execute) runs++;
+        c.Record(a, original.Ticket, state: [1], result: [9]).Should().BeTrue();
+
+        // El entry llega a b pero no a lagging, y a no se entera del ack de b: queda sin comprometer en a.
+        c.Raft.Drop = m => (m.From == a && m.To == lagging) || (m.From == b && m.To == a && m.Type == RaftMessageType.AppendResponse);
+        c.Flush(a);
+        c[a].Node.CommitIndex.Should().BeLessThan(c[a].Node.Log.LastIndex);
+        c[b].Node.Log.LastIndex.Should().Be(c[a].Node.Log.LastIndex);
+        c[lagging].Node.Log.LastIndex.Should().BeLessThan(c[a].Node.Log.LastIndex);
+
+        c.Raft.Isolated.Add(a);
+        c.Raft.Drop = null;
+        c.WaitForReadyLeader(except: a).Should().Be(b);
+
+        var replay = c.Admit(b, 1, 1, 1, durable: true);
+        if (replay.Kind == AdmissionKind.Execute) runs++;
+        replay.Kind.Should().Be(AdmissionKind.Duplicate);
+        replay.Status.Should().Be(CallStatus.Ok);
+        replay.Result.ToArray().Should().Equal(9);
+        replay.Watermark.Should().Be(1);
+        runs.Should().Be(1);
+
+        c[a].Node.Role.Should().NotBe(RaftRole.Leader);
+        c.PublicationsOf(a, original.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.NotLeader);
+    }
+
+    [Fact]
+    public void CompactsEverySnapshotInterval()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { SnapshotEveryEntries = 10 });
+        int a = c.WaitForReadyLeader();
+        int lagging = a % 3 + 1;
+        c.Raft.Isolated.Add(lagging);
+
+        // Solo antes de la compactacion: el rezagado solo puede conocerlo por el snapshot.
+        var early = c.Admit(a, 2, 2, 1, durable: true);
+        c.Record(a, early.Ticket, state: [77], result: [1]).Should().BeTrue();
+        c.Flush(a);
+
+        for (int seq = 1; seq <= 24; seq++)
+        {
+            var admission = c.Admit(a, 1, 1, seq, ack: seq - 1);
+            admission.Kind.Should().Be(AdmissionKind.Execute);
+            c.Record(a, admission.Ticket, state: [(byte)seq]).Should().BeTrue();
+            c.Flush(a);
+        }
+
+        c[a].Node.Log.FirstIndex.Should().BeGreaterThan(c[lagging].Node.Log.LastIndex + 1);
+
+        c.Raft.Isolated.Remove(lagging);
+        c.Run(3000);
+        var leader = c[a].State;
+        var caughtUp = c[lagging].State;
+        c[lagging].Node.AppliedIndex.Should().Be(c[a].Node.AppliedIndex);
+        caughtUp.Watermark(1, 1).Should().Be(24);
+        caughtUp.TryGetState(1, out var state).Should().BeTrue();
+        state.ToArray().Should().Equal(24);
+        caughtUp.Watermark(2, 2).Should().Be(1);
+        caughtUp.TryGetOutcome(2, 2, 1, out _, out var result).Should().BeTrue();
+        result.ToArray().Should().Equal(1);
+        caughtUp.TryGetState(2, out var early2).Should().BeTrue();
+        early2.ToArray().Should().Equal(77);
+        caughtUp.LastTimestamp.Should().Be(leader.LastTimestamp);
+        caughtUp.DedupCount.Should().Be(leader.DedupCount);
+        caughtUp.KeyCount.Should().Be(leader.KeyCount);
+    }
+
+    [Fact]
+    public void LeaderChangeDoesNotJumpEntryTime()
+    {
+        var c = new PartitionTestCluster(clockOffset: id => (id - 1) * 5_000_000L);
+        int a = c.WaitForReadyLeader();
+        for (int seq = 1; seq <= 3; seq++)
+        {
+            c.Record(a, c.Admit(a, 1, 1, seq, ack: seq - 1).Ticket, state: [(byte)seq]).Should().BeTrue();
+            c.Flush(a);
+            c.Run(400);
+        }
+
+        long last = c[a].State.LastTimestamp;
+        last.Should().BeInRange(800, 5_000);
+
+        c.Raft.Isolated.Add(a);
+        int b = c.WaitForReadyLeader(except: a);
+        c[b].State.LastTimestamp.Should().Be(last);
+
+        long bound = last + c.Raft.Options.ElectionTimeoutMaxMs * 4L;
+        var admission = c.Admit(b, 2, 1, 1);
+        admission.Kind.Should().Be(AdmissionKind.Execute);
+        admission.Timestamp.Should().BeGreaterThanOrEqualTo(last).And.BeLessThan(bound);
+
+        c.Record(b, admission.Ticket, state: [9]).Should().BeTrue();
+        c.Flush(b);
+        c[b].State.LastTimestamp.Should().BeGreaterThanOrEqualTo(admission.Timestamp).And.BeLessThan(bound);
+    }
+}

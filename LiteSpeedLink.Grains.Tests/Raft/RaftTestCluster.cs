@@ -10,9 +10,11 @@ public sealed class RaftTestCluster
     readonly Queue<RaftMessage> _queue = new();
     readonly List<RaftMessage> _drain = new();
 
-    public RaftTestCluster(int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null)
+    public RaftTestCluster(
+        int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null, Func<int, long>? clockOffset = null)
     {
         Options = options ?? new();
+        ClockOffsets = new long[size];
         Voters = new int[size];
         for (int i = 0; i < size; i++)
         {
@@ -26,10 +28,11 @@ public sealed class RaftTestCluster
         for (int i = 0; i < size; i++)
         {
             int id = i + 1;
+            ClockOffsets[i] = clockOffset?.Invoke(id) ?? 0;
             Persisted[i] = hardState?.Invoke(id) ?? default;
             Committed[i] = new List<RaftEntry>();
             Installed[i] = new List<RaftSnapshot>();
-            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now, incarnation: ++_restarts);
+            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), LocalNow(id), incarnation: ++_restarts);
         }
     }
 
@@ -53,6 +56,14 @@ public sealed class RaftTestCluster
 
     // Regla de descarte propia de cada test: true descarta el mensaje.
     public Func<RaftMessage, bool>? Drop { get; set; }
+
+    // Origen del reloj monotono de cada nodo: su hora local es Now + ClockOffsets[id - 1].
+    public long[] ClockOffsets { get; }
+
+    public long LocalNow(int id) => Now + ClockOffsets[id - 1];
+
+    // Si se asigna, sustituye a los pasos 3-4 del drenaje (snapshot y comprometidos): Committed e Installed dejan de llenarse.
+    public Action<RaftNode>? Apply { get; set; }
 
     public RaftNode this[int id] => Nodes[id - 1];
 
@@ -85,7 +96,7 @@ public sealed class RaftTestCluster
                     continue;
                 }
 
-                node.Tick(Now);
+                node.Tick(LocalNow(node.Id));
                 Flush(node);
                 Pump();
             }
@@ -101,7 +112,7 @@ public sealed class RaftTestCluster
         Committed[id - 1] = new List<RaftEntry>();
         Installed[id - 1] = new List<RaftSnapshot>();
         return Nodes[id - 1] = new RaftNode(
-            id, Voters, Options, new Random(Seed * 31 + id), Persisted[id - 1], new RaftLog(), Now, incarnation: ++_restarts);
+            id, Voters, Options, new Random(Seed * 31 + id), Persisted[id - 1], new RaftLog(), LocalNow(id), incarnation: ++_restarts);
     }
 
     long _restarts;
@@ -109,6 +120,13 @@ public sealed class RaftTestCluster
     public void Deliver(RaftMessage message)
     {
         _queue.Enqueue(message);
+        Pump();
+    }
+
+    // Drena un nodo tras llamarlo desde fuera (p. ej. Propose) y entrega lo que resulte.
+    public void Drain(int id)
+    {
+        Flush(this[id]);
         Pump();
     }
 
@@ -122,7 +140,7 @@ public sealed class RaftTestCluster
             }
 
             var target = this[message.To];
-            target.Step(message, Now);
+            target.Step(message, LocalNow(target.Id));
             Flush(target);
         }
     }
@@ -142,6 +160,12 @@ public sealed class RaftTestCluster
         }
 
         _drain.Clear();
+
+        if (Apply is { } apply)
+        {
+            apply(node);
+            return;
+        }
 
         // El snapshot se instala antes de aplicar los entries que le siguen.
         if (node.TakeSnapshotToInstall() is { } snapshot)

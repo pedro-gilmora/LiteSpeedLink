@@ -205,6 +205,7 @@ public sealed class RaftNode
 
     public int Id { get; }
     public long Incarnation { get; }
+    public RaftOptions Options => _options;
     public RaftRole Role { get; private set; }
     public long Term { get; private set; }
 
