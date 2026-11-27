@@ -120,6 +120,31 @@ public class PartitionStateTest
     }
 
     [Fact]
+    public void UnknownPairRequiresAckPlusOne()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+
+        var act = () => state.Apply(Entry(1, 5, Call(1, 3, ack: 1)));
+
+        act.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void ExpiredClientResumesFromAckBaseline()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        for (long seq = 1; seq <= 5; seq++) state.Apply(Entry(0, 5, Call(1, seq)));
+
+        // Otro cliente toca el log mas de DedupRetentionMs despues: el barrido expira el registro del cliente 1.
+        state.Apply(Entry(600_001, 5, Call(2, 1)));
+        state.Watermark(1, 5).Should().Be(0);
+
+        state.Apply(Entry(600_002, 5, Call(1, 6, ack: 5)));
+
+        state.Watermark(1, 5).Should().Be(6);
+    }
+
+    [Fact]
     public void DurableResultKeptUntilClientAck()
     {
         var state = new PartitionState<long, LongCodec>(Options);
@@ -179,7 +204,7 @@ public class PartitionStateTest
             var calls = new CallRecord[random.Next(1, 4)];
             for (int c = 0; c < calls.Length; c++)
             {
-                // Un par inactivo mas de DedupRetentionMs vuelve con id nuevo: tras expirar, su secuencia no se reanuda.
+                // Un par inactivo mas de DedupRetentionMs vuelve con id nuevo: el generador no modela el barrido, asi que el ack aleatorio solo es valido en pares conocidos.
                 int slot = random.Next(1, 5);
                 if (!idOf.TryGetValue((slot, key), out ulong client)) idOf[(slot, key)] = client = nextId++;
                 if (lastTouch.TryGetValue((client, key), out long last) && now - last > 600_000) idOf[(slot, key)] = client = nextId++;

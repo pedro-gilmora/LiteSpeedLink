@@ -36,9 +36,10 @@ public sealed class PartitionState<TKey, TCodec>
         {
             var id = (call.ClientId, entry.Key);
             _dedup.TryGetValue(id, out DedupRecord? rec);
-            long applied = rec?.Applied ?? 0;
-            if (call.Seq != applied + 1)
-                throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; el ultimo aplicado es {applied}.");
+            // Par desconocido (cliente nuevo o expirado): la base es el ack del cliente, que prueba que <= ack ya se aplico.
+            long baseline = rec?.Applied ?? call.ClientAck;
+            if (call.Seq != baseline + 1)
+                throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; la base es {baseline}.");
 
             if (rec is null)
             {

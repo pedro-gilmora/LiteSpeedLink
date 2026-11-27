@@ -84,6 +84,11 @@ model.
 - **Dedup expiry is by entry timestamps,** never local clocks, so every replica and every snapshot agree.
   - A `(client, key)` record whose last touch is older than `DedupRetentionMs` before the applying entry's timestamp is removed.
   - A replay older than that re-executes. This is a stated limit, recorded in the spec §8 edit of Task 5.
+- **Baseline for an unknown `(client, key)`** (new client, or record expired):
+  - The baseline is the request's `ClientAck`: the first accepted seq is `ClientAck + 1`, and a new client starts at 1.
+  - Every seq above `ClientAck` is unreceived and will be replayed in order, so nothing in flight is skipped.
+  - This applies in `PartitionState.Apply` (no record: require `Seq == ClientAck + 1`) and in Task 3 admission (the committed and
+    tentative frontiers of an unknown pair are the request's `ClientAck`).
 - **A handler failure consumes the seq.** It is recorded with `Failed` and its error bytes. A replay returns the same failure, and
   later seqs never park on it.
 - **Duplicate of an in-flight call** on the same leader: `Pending(RetryAfterMs = HeartbeatIntervalMs)`, never a second execution.
