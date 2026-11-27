@@ -150,6 +150,20 @@ public class PartitionStateTest
         accepting.Watermark(1, 5).Should().Be(3);
     }
 
+    // Registro recreado por una repeticion vieja tras expirar (Applied 2) y cliente que ya vio aplicado hasta 7.
+    [Fact]
+    public void KnownPairBelowAckResumesFromAck()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        state.Apply(Entry(1, 5, Call(1, 2, ack: 1)));
+
+        state.Apply(Entry(2, 5, Call(1, 8, ack: 7)));
+        state.Watermark(1, 5).Should().Be(8);
+
+        var skip = () => state.Apply(Entry(3, 5, Call(1, 10, ack: 7)));
+        skip.Should().Throw<InvalidOperationException>();
+    }
+
     [Fact]
     public void ExpiredClientResumesFromAckBaseline()
     {

@@ -49,8 +49,9 @@ public sealed class PartitionState<TKey, TCodec>
                 rec = new DedupRecord();
                 _dedup.Add(id, rec);
             }
-            else if (call.Seq != rec.Applied + 1)
+            else if (call.Seq != Math.Max(rec.Applied, call.ClientAck) + 1)
             {
+                // Tras una expiracion el registro puede renacer por debajo del ack del cliente, que prueba que <= ack ya se aplico.
                 throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; el ultimo aplicado es {rec.Applied}.");
             }
             rec.Applied = call.Seq;

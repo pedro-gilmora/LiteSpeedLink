@@ -219,6 +219,28 @@ public class PartitionMachineTest
         c[l].State.Watermark(1, 1).Should().Be(5);
     }
 
+    // Simulacion de grains, voters=3 seeds 95 y 2474 (liveness): el registro expira, la repeticion vieja del seq 2 (ack 1) lo recrea
+    // en 2 y el seq 8 llega con ack 7. Si la frontera no sube al ack, el seq 8 espera un seq 3 que el cliente no repetira; una
+    // llamada aparcada mantiene vivo el par del lider con su frontera vieja y el ciclo Parked/Retry/Pending no acaba.
+    [Fact]
+    public void KnownPairBelowAckExecutesFromAck()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var replay = c.Admit(l, 1, 1, 2, ack: 1);
+        c.Record(l, replay.Ticket, state: [2]).Should().BeTrue();
+        c.Flush(l);
+        c[l].State.Watermark(1, 1).Should().Be(2);
+        c.Admit(l, 1, 1, 5, ack: 1).Kind.Should().Be(AdmissionKind.Parked);
+
+        var next = c.Admit(l, 1, 1, 8, ack: 7);
+        next.Kind.Should().Be(AdmissionKind.Execute);
+        c.Record(l, next.Ticket, state: [8]).Should().BeTrue();
+        c.Flush(l);
+        c.Run(500);
+        c.Machines.Should().OnlyContain(m => m.State.Watermark(1, 1) == 8);
+    }
+
     [Fact]
     public void HeldOkIsPublishedWhenLeaseIsRegainedInSameTerm()
     {

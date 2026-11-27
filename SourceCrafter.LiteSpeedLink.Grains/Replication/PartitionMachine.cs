@@ -109,7 +109,9 @@ public sealed class PartitionMachine<TKey, TCodec>
                 AdmissionKind.Duplicate, 0, 0, 0, stored && failed ? CallStatus.Failed : CallStatus.Ok, stored ? result : default, committed, 0, 0);
         }
 
-        // Par desconocido (nuevo o expirado): sus fronteras son el ClientAck de la peticion; nunca max(watermark, ack) para uno conocido.
+        // Par desconocido (nuevo o expirado): sus fronteras son el ClientAck de la peticion. El ack prueba que <= ack ya se aplico, asi
+        // que la frontera nunca queda por debajo de el: si el registro expiro y una repeticion vieja lo recreo (o el par vivo partio de
+        // el) por debajo del ack, esperar seqs que el cliente ya no repetira bloquearia el par.
         ref Pair pair = ref CollectionsMarshal.GetValueRefOrAddDefault(_pairs, (request.ClientId, request.Key), out bool exists);
         if (!exists)
         {
@@ -117,7 +119,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         // Un par recien creado nunca cae aqui (Seq > frontera, sin tickets): no deja entradas huerfanas.
-        long next = pair.Tentative + 1;
+        long next = Math.Max(pair.Tentative, request.ClientAck) + 1;
         if (request.Seq < next || (request.Seq == next && pair.Executing != 0)
             || (pair.Parked > 0 && IsParked(request.ClientId, request.Key, request.Seq)))
         {
