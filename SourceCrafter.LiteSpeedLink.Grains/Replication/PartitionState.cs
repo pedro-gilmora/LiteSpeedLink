@@ -1,0 +1,162 @@
+using System.Buffers;
+
+namespace SourceCrafter.LiteSpeedLink.Replication;
+
+// Estado comprometido de una particion: estado por clave y dedup por (cliente, clave). Lo aplican lider y seguidores en orden de log.
+// No es thread-safe.
+public sealed class PartitionState<TKey, TCodec>
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    const byte FormatTag = 1;
+
+    readonly long _retentionMs;
+    readonly long _sweepIntervalMs;
+    readonly Dictionary<TKey, ReadOnlyMemory<byte>> _states = new();
+    readonly Dictionary<(ulong ClientId, TKey Key), DedupRecord> _dedup = new();
+
+    // Tiempo de entrada del ultimo barrido de expiracion; el siguiente toca cuando el log avanza otro intervalo.
+    long _lastSweep;
+
+    public PartitionState(PartitionOptions options)
+    {
+        _retentionMs = options.DedupRetentionMs;
+        _sweepIntervalMs = options.DedupRetentionMs / 4;
+    }
+
+    public int KeyCount => _states.Count;
+
+    public int DedupCount => _dedup.Count;
+
+    public void Apply(in KeyEntry<TKey> entry)
+    {
+        if (entry.HasState) _states[entry.Key] = entry.State;
+
+        foreach (CallRecord call in entry.Calls)
+        {
+            var id = (call.ClientId, entry.Key);
+            _dedup.TryGetValue(id, out DedupRecord? rec);
+            long applied = rec?.Applied ?? 0;
+            if (call.Seq != applied + 1)
+                throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; el ultimo aplicado es {applied}.");
+
+            if (rec is null)
+            {
+                rec = new DedupRecord();
+                _dedup.Add(id, rec);
+            }
+            rec.Applied = call.Seq;
+            rec.LastTouched = entry.Timestamp;
+            if (call.Durable || call.Failed) rec.Outcomes.Add((call.Seq, call.Failed, call.Result));
+
+            // Los resultados se guardan en orden de seq: el ack retira un prefijo.
+            int drop = 0;
+            while (drop < rec.Outcomes.Count && rec.Outcomes[drop].Seq <= call.ClientAck) drop++;
+            if (drop > 0) rec.Outcomes.RemoveRange(0, drop);
+        }
+
+        // ponytail: O(n) por barrido, cada DedupRetentionMs/4; cola por tiempo si pesa
+        if (entry.Timestamp - _lastSweep >= _sweepIntervalMs)
+        {
+            long cutoff = entry.Timestamp - _retentionMs;
+            // Quitar durante la enumeracion es valido en Dictionary desde .NET Core 3.0.
+            foreach (var kv in _dedup)
+                if (kv.Value.LastTouched < cutoff) _dedup.Remove(kv.Key);
+            _lastSweep = entry.Timestamp;
+        }
+    }
+
+    public long Watermark(ulong clientId, TKey key) => _dedup.TryGetValue((clientId, key), out DedupRecord? rec) ? rec.Applied : 0;
+
+    public bool TryGetOutcome(ulong clientId, TKey key, long seq, out bool failed, out ReadOnlyMemory<byte> result)
+    {
+        failed = false;
+        result = default;
+        if (!_dedup.TryGetValue((clientId, key), out DedupRecord? rec)) return false;
+
+        foreach (var outcome in rec.Outcomes)
+        {
+            if (outcome.Seq != seq) continue;
+            failed = outcome.Failed;
+            result = outcome.Result;
+            return true;
+        }
+        return false;
+    }
+
+    public bool TryGetState(TKey key, out ReadOnlyMemory<byte> state) => _states.TryGetValue(key, out state);
+
+    public void WriteSnapshot(IBufferWriter<byte> writer)
+    {
+        Varint.WriteByte(writer, FormatTag);
+        Varint.Write(writer, (ulong)_lastSweep);
+
+        Varint.Write(writer, (ulong)_states.Count);
+        foreach (var (key, state) in _states)
+        {
+            TCodec.Write(writer, key);
+            Varint.WriteBytes(writer, state.Span);
+        }
+
+        Varint.Write(writer, (ulong)_dedup.Count);
+        foreach (var (id, rec) in _dedup)
+        {
+            Varint.WriteFixed64(writer, id.ClientId);
+            TCodec.Write(writer, id.Key);
+            Varint.Write(writer, (ulong)rec.Applied);
+            Varint.Write(writer, (ulong)rec.LastTouched);
+            Varint.Write(writer, (ulong)rec.Outcomes.Count);
+            foreach (var outcome in rec.Outcomes)
+            {
+                Varint.Write(writer, (ulong)outcome.Seq);
+                Varint.WriteByte(writer, outcome.Failed ? (byte)1 : (byte)0);
+                Varint.WriteBytes(writer, outcome.Result.Span);
+            }
+        }
+    }
+
+    public static PartitionState<TKey, TCodec> ReadSnapshot(ReadOnlyMemory<byte> data, PartitionOptions options)
+    {
+        var state = new PartitionState<TKey, TCodec>(options);
+        ReadOnlySpan<byte> source = data.Span;
+        if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de snapshot desconocido.");
+        state._lastSweep = (long)Varint.Read(ref source);
+
+        int stateCount = Varint.ReadCount(ref source);
+        for (int i = 0; i < stateCount; i++)
+        {
+            TKey key = TCodec.Read(ref source);
+            state._states[key] = Varint.ReadBytes(ref source).ToArray();
+        }
+
+        int dedupCount = Varint.ReadCount(ref source);
+        for (int i = 0; i < dedupCount; i++)
+        {
+            ulong clientId = Varint.ReadFixed64(ref source);
+            TKey key = TCodec.Read(ref source);
+            var rec = new DedupRecord
+            {
+                Applied = (long)Varint.Read(ref source),
+                LastTouched = (long)Varint.Read(ref source),
+            };
+            int outcomeCount = Varint.ReadCount(ref source);
+            for (int j = 0; j < outcomeCount; j++)
+            {
+                long seq = (long)Varint.Read(ref source);
+                bool failed = Varint.ReadByte(ref source) != 0;
+                rec.Outcomes.Add((seq, failed, Varint.ReadBytes(ref source).ToArray()));
+            }
+            state._dedup[(clientId, key)] = rec;
+        }
+
+        if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras el snapshot.");
+        return state;
+    }
+
+    sealed class DedupRecord
+    {
+        public long Applied { get; set; }
+        public long LastTouched { get; set; }
+        public List<(long Seq, bool Failed, ReadOnlyMemory<byte> Result)> Outcomes { get; } = new();
+    }
+}

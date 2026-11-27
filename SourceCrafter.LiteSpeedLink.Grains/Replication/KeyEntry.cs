@@ -1,0 +1,62 @@
+using System.Buffers;
+
+namespace SourceCrafter.LiteSpeedLink.Replication;
+
+// Flags en el byte de formato: bit 0 durable, bit 1 fallido. Result solo viaja si Durable || Failed.
+public readonly record struct CallRecord(ulong ClientId, long Seq, long ClientAck, bool Durable, bool Failed, ReadOnlyMemory<byte> Result);
+
+public readonly record struct KeyEntry<TKey>(long Timestamp, TKey Key, bool HasState, ReadOnlyMemory<byte> State, CallRecord[] Calls);
+
+public static class KeyEntryCodec<TKey, TCodec>
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    const byte FormatTag = 1;
+
+    public static void Write(IBufferWriter<byte> writer, in KeyEntry<TKey> entry)
+    {
+        Varint.WriteByte(writer, FormatTag);
+        Varint.Write(writer, (ulong)entry.Timestamp);
+        TCodec.Write(writer, entry.Key);
+        Varint.WriteByte(writer, entry.HasState ? (byte)1 : (byte)0);
+        if (entry.HasState) Varint.WriteBytes(writer, entry.State.Span);
+
+        Varint.Write(writer, (ulong)entry.Calls.Length);
+        foreach (CallRecord call in entry.Calls)
+        {
+            Varint.WriteFixed64(writer, call.ClientId);
+            Varint.Write(writer, (ulong)call.Seq);
+            Varint.Write(writer, (ulong)call.ClientAck);
+            Varint.WriteByte(writer, (byte)((call.Durable ? 1 : 0) | (call.Failed ? 2 : 0)));
+            if (call.Durable || call.Failed) Varint.WriteBytes(writer, call.Result.Span);
+        }
+    }
+
+    public static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data)
+    {
+        ReadOnlySpan<byte> source = data.Span;
+        if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de entrada desconocido.");
+
+        long timestamp = (long)Varint.Read(ref source);
+        TKey key = TCodec.Read(ref source);
+        bool hasState = Varint.ReadByte(ref source) != 0;
+        ReadOnlyMemory<byte> state = hasState ? Varint.ReadBytes(ref source).ToArray() : default;
+
+        int count = Varint.ReadCount(ref source);
+        var calls = new CallRecord[count];
+        for (int i = 0; i < count; i++)
+        {
+            ulong clientId = Varint.ReadFixed64(ref source);
+            long seq = (long)Varint.Read(ref source);
+            long clientAck = (long)Varint.Read(ref source);
+            byte flags = Varint.ReadByte(ref source);
+            bool durable = (flags & 1) != 0;
+            bool failed = (flags & 2) != 0;
+            ReadOnlyMemory<byte> result = durable || failed ? Varint.ReadBytes(ref source).ToArray() : default;
+            calls[i] = new CallRecord(clientId, seq, clientAck, durable, failed, result);
+        }
+
+        if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras la entrada.");
+        return new KeyEntry<TKey>(timestamp, key, hasState, state, calls);
+    }
+}
