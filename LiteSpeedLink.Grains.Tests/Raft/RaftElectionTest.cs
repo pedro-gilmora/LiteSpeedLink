@@ -105,6 +105,22 @@ public class RaftElectionTest
         node.HardState.Should().Be(new HardState(5, 2));
     }
 
+    [Theory]
+    [InlineData(1, 9, false)]
+    [InlineData(2, 2, false)]
+    [InlineData(2, 3, true)]
+    [InlineData(3, 1, true)]
+    public void VoteRequiresUpToDateLog(long logTerm, long index, bool granted)
+    {
+        var node = Single(new HardState(2, 0), LogOf(1, 1, 2));
+        long now = new RaftOptions().ElectionTimeoutMinMs;
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 3, LogTerm = logTerm, Index = index }, now);
+
+        Take(node).Should().ContainSingle().Which.Reject.Should().Be(!granted);
+        node.HardState.Should().Be(new HardState(3, granted ? 2 : 0));
+    }
+
     [Fact]
     public void StaleLogCandidateLosesElection()
     {
@@ -142,7 +158,11 @@ public class RaftElectionTest
         long term = leader.Term;
 
         cluster.Isolated.Add(leader.Id);
-        cluster.Run(cluster.Options.ElectionTimeoutMinMs + RaftTestCluster.TickMs);
+        cluster.Run(cluster.Options.ElectionTimeoutMinMs - cluster.Options.HeartbeatIntervalMs);
+
+        leader.Role.Should().Be(RaftRole.Leader, because: "the last acknowledgement is still within ElectionTimeoutMinMs");
+
+        cluster.Run(cluster.Options.HeartbeatIntervalMs + RaftTestCluster.TickMs);
 
         leader.Role.Should().Be(RaftRole.Follower);
         leader.Term.Should().Be(term);
@@ -177,16 +197,18 @@ public class RaftElectionTest
         var node = Single(new HardState(3, 1));
         node.Recovering.Should().BeTrue();
 
-        node.Step(new RaftMessage { Type = RaftMessageType.PreVote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, 0);
+        // Tras la stickiness de reinicio, el rechazo se debe solo a Recovering.
+        long now = new RaftOptions().ElectionTimeoutMinMs;
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, now);
         Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
             m => m.Type == RaftMessageType.PreVoteResponse && m.Reject);
 
-        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, 0);
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, now);
         Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
             m => m.Type == RaftMessageType.VoteResponse && m.Reject);
         node.HardState.VotedFor.Should().NotBe(2);
 
-        for (long now = RaftTestCluster.TickMs; now <= 10_000; now += RaftTestCluster.TickMs)
+        for (long end = now + 10_000; now <= end; now += RaftTestCluster.TickMs)
         {
             node.Tick(now);
             Take(node).Should().BeEmpty();

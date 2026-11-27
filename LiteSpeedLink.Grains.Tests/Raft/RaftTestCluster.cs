@@ -26,12 +26,13 @@ public sealed class RaftTestCluster
             int id = i + 1;
             Persisted[i] = hardState?.Invoke(id) ?? default;
             Committed[i] = new List<RaftEntry>();
-            Nodes[i] = new RaftNode(id, Voters, Options, Random, Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now);
+            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now);
         }
     }
 
     public RaftOptions Options { get; } = new();
-    public Random Random { get; } = new(42);
+    // Cada nodo recibe su propio Random con semilla derivada de esta y de su id.
+    public const int Seed = 42;
     public int[] Voters { get; }
     public long Now { get; private set; }
     public RaftNode[] Nodes { get; }

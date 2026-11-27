@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 namespace SourceCrafter.LiteSpeedLink.Raft;
 
 public enum RaftRole : byte { Follower, PreCandidate, Candidate, Leader }
@@ -36,6 +34,10 @@ public sealed class RaftNode
 
     RaftSnapshot? _snapshotToInstall;
 
+    /// <param name="random">
+    /// Uno propio por nodo, con semilla distinta (p. ej. la semilla de la simulacion combinada con el id): semillas iguales
+    /// producen timeouts identicos y votos divididos sin fin.
+    /// </param>
     public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now)
     {
         ArgumentNullException.ThrowIfNull(voters);
@@ -77,6 +79,13 @@ public sealed class RaftNode
 
         // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar.
         Recovering = log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
+
+        // Stickiness de reinicio: un nodo con termino persistido pudo seguir a un lider vivo justo antes de caer.
+        if (persisted.CurrentTerm > 0)
+        {
+            _leaderContactUntil = now + options.ElectionTimeoutMinMs;
+        }
+
         ResetElectionDeadline(now);
     }
 
@@ -201,11 +210,8 @@ public sealed class RaftNode
 
                 break;
             case RaftMessageType.Append:
-                if (ContactLeader(message.From, now))
-                {
-                    HandleAppend(message);
-                }
-
+                ContactLeader(message.From, now);
+                HandleAppend(message);
                 break;
             case RaftMessageType.Snapshot:
                 ContactLeader(message.From, now);
@@ -315,19 +321,17 @@ public sealed class RaftNode
                 BecomeLeader(now);
             }
         }
-        else if (rejected >= _quorum)
+        else if (rejected > _voters.Length - _quorum)
         {
             BecomeFollower(Term, 0, now);
         }
     }
 
-    // Devuelve false si el mensaje no viene de un lider valido para este nodo.
-    bool ContactLeader(int leader, long now)
+    void ContactLeader(int leader, long now)
     {
         if (Role == RaftRole.Leader)
         {
-            Debug.Fail("Two leaders in the same term.");
-            return false;
+            throw new InvalidOperationException($"Two leaders in term {Term}: node {Id} and node {leader}.");
         }
 
         if (Role != RaftRole.Follower)
@@ -338,7 +342,6 @@ public sealed class RaftNode
         Leader = leader;
         _leaderContactUntil = now + _options.ElectionTimeoutMinMs;
         ResetElectionDeadline(now);
-        return true;
     }
 
     void HandleAppend(RaftMessage message)
