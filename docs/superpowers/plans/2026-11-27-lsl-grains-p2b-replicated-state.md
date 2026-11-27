@@ -254,7 +254,7 @@ model.
     - `void Flush(long now)`
     - `void Advance(long now)`: the caller invokes it after its `RaftNode` drain steps 1-2. It performs steps 3-5 itself: it
       takes the snapshot and committed entries and applies them.
-    - `void TakePublications(List<Publication> into)`
+    - `void TakePublications(List<Publication> into, long now)`: gates `Ok`/`Failed` on `HasLease(now)`; call it right after `Advance` with the same `now`
 - Admission rules, in order:
   1. Not Leader: `Rejected`, with `NotLeader(LeaderHint = node.Leader)` when the leader is known, else
      `Electing(RetryAfterMs = ElectionTimeoutMinMs)`.

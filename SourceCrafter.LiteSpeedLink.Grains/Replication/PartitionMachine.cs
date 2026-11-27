@@ -13,14 +13,15 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// <para>Contrato del llamador, con el mismo <c>now</c> monotono del nodo:</para>
 /// <list type="number">
 /// <item>Tras cada Tick/Step del nodo: persistir HardState, <see cref="RaftNode.TakeMessages"/> y enviar; luego <see cref="Advance"/>
-/// (instala el snapshot, aplica lo comprometido y compacta) y en seguida <see cref="TakePublications"/>, que filtra por el lease en el
-/// <c>now</c> de la ultima llamada.</item>
+/// (instala el snapshot, aplica lo comprometido y compacta) y en seguida <see cref="TakePublications"/> con el mismo <c>now</c>, que
+/// filtra por el lease en ese instante.</item>
 /// <item>Peticion: <see cref="Admit"/>. Execute: ejecutar el handler y llamar a <see cref="Record"/>; tras cada Record, drenar
 /// <see cref="TakeReleased"/> y hacer lo mismo con cada admision liberada. Duplicate/Rejected son ya la respuesta; Parked espera.</item>
 /// <item>Al cerrar el lote: <see cref="Flush"/> (propone) y drenar el nodo como tras un Step.</item>
 /// <item>Si <see cref="ActivationEpoch"/> cambia, descartar las activaciones vivas: el estado se reconstruye desde <see cref="State"/>.</item>
 /// </list>
-/// <para>Record guarda sin copiar las memorias de estado y resultado hasta el Flush: el llamador no debe reutilizarlas antes.</para>
+/// <para>Record guarda sin copiar las memorias de estado y resultado hasta que se proponen y se publican: el llamador no debe
+/// reutilizarlas antes.</para>
 /// </summary>
 public sealed class PartitionMachine<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
@@ -54,8 +55,10 @@ public sealed class PartitionMachine<TKey, TCodec>
     long _readyTerm;
     long _stampBase;
     long _lastStamp;
-    long _lastNow;
     long _compactedIndex;
+
+    // Ultimo indice aplicado por esta maquina (snapshot instalado o entry aplicado); la lectura por lease exige alcanzar el commit.
+    long _applied;
 
     public PartitionMachine(RaftNode node, PartitionOptions options)
     {
@@ -66,7 +69,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         State = node.Log.Snapshot is { } snapshot
             ? PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, options)
             : new PartitionState<TKey, TCodec>(options);
-        _compactedIndex = node.Log.Snapshot?.LastIndex ?? 0;
+        _compactedIndex = _applied = node.Log.Snapshot?.LastIndex ?? 0;
         _term = node.Term;
     }
 
@@ -79,7 +82,6 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     public Admission Admit(in CallRequest<TKey> request, long now)
     {
-        _lastNow = now;
         SyncLeadership();
         RaftOptions raft = Node.Options;
         if (!_leading)
@@ -140,11 +142,10 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     /// <summary>
     /// Graba el resultado de una admision Execute. Devuelve false si el ticket ya se cerro: su termino de inicio dejo de ser el actual
-    /// (ya publico NotLeader) o expiro.
+    /// (ya publico NotLeader/Electing) o expiro.
     /// </summary>
     public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now)
     {
-        _lastNow = now;
         SyncLeadership();
         if (!_tickets.TryGetValue(ticket, out Ticket t))
         {
@@ -202,7 +203,6 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Propone un entry por clave preparada; si Propose se niega (MaxUncommittedEntries) el resto sigue preparado para otro Flush.
     public void Flush(long now)
     {
-        _lastNow = now;
         SyncLeadership();
         if (_stagedOrder.Count == 0 || !_leading || _readyTerm != Node.Term)
         {
@@ -233,12 +233,11 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Pasos 3-5 del drenaje de RaftNode; el llamador ya hizo los pasos 1-2 (estado duro y mensajes).
     public void Advance(long now)
     {
-        _lastNow = now;
         SyncLeadership();
         if (Node.TakeSnapshotToInstall() is { } snapshot)
         {
             State = PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, _options);
-            _compactedIndex = snapshot.LastIndex;
+            _compactedIndex = _applied = snapshot.LastIndex;
         }
 
         Node.TakeCommitted(_committed);
@@ -248,16 +247,18 @@ public sealed class PartitionMachine<TKey, TCodec>
             {
                 Apply(entry.Data);
             }
+
+            _applied = entry.Index;
         }
 
         _committed.Clear();
 
-        if (Node.AppliedIndex - _compactedIndex >= _options.SnapshotEveryEntries)
+        if (_applied - _compactedIndex >= _options.SnapshotEveryEntries)
         {
             var writer = new ArrayBufferWriter<byte>();
             State.WriteSnapshot(writer);
-            Node.Compact(Node.AppliedIndex, writer.WrittenMemory);
-            _compactedIndex = Node.AppliedIndex;
+            Node.Compact(_applied, writer.WrittenMemory);
+            _compactedIndex = _applied;
         }
 
         if (_parked.Count > 0)
@@ -273,13 +274,13 @@ public sealed class PartitionMachine<TKey, TCodec>
         _released.Clear();
     }
 
-    // Ok/Failed solo salen siendo lider, con lease en el now de la ultima llamada y en el termino en que empezo el ticket.
-    public void TakePublications(List<Publication> into)
+    // Ok/Failed solo salen siendo lider, con lease en now y en el termino en que empezo el ticket.
+    public void TakePublications(List<Publication> into, long now)
     {
         SyncLeadership();
         into.AddRange(_out);
         _out.Clear();
-        if (_held.Count == 0 || !_leading || !Node.HasLease(_lastNow))
+        if (_held.Count == 0 || !_leading || !Node.HasLease(now))
         {
             return;
         }
@@ -342,15 +343,17 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             long id = _parked[i];
             Ticket t = _tickets[id];
-            if (now - t.ParkedAt < _options.GapWaitMs)
+            var pairId = (t.ClientId, t.Key);
+            ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, pairId);
+
+            // Con el predecesor ejecutandose el hueco se esta llenando: no se expira.
+            if (now - t.ParkedAt < _options.GapWaitMs || pair.Executing != 0)
             {
                 _parked[keep++] = id;
                 continue;
             }
 
             _tickets.Remove(id);
-            var pairId = (t.ClientId, t.Key);
-            ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, pairId);
             pair.Parked--;
             if (pair.Executing == 0 && pair.Parked == 0 && pair.Uncommitted == 0)
             {
@@ -400,9 +403,11 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     // Lectura por lease del termino: la primera vez lo comprometido es todo el log, asi que las fronteras tentativas parten de las
     // comprometidas y el tiempo de entrada continua el del log (LastTimestamp), no el origen del reloj de este nodo.
+    // La preparacion y _stampBase se fijan en el primer Admit del termino: el tiempo de log no avanza en los huecos sin
+    // entradas (entre lideres o antes del primer Admit), lo que solo alarga la retencion del dedup.
     bool EnsureReady(long now)
     {
-        if (!Node.CanServeLeaseRead(now))
+        if (!Node.CanServeLeaseRead(now) || _applied < Node.CommitIndex)
         {
             return false;
         }
@@ -436,20 +441,24 @@ public sealed class PartitionMachine<TKey, TCodec>
         _term = Node.Term;
     }
 
-    // Perdida de liderazgo o cambio de termino: toda invocacion abierta, aparcada o retenida publica NotLeader y nada de lo
+    // Perdida de liderazgo o cambio de termino: toda invocacion abierta, aparcada o retenida publica NotLeader/Electing y nada de lo
     // tentativo sobrevive; un liderazgo nuevo parte de lo comprometido.
     void Fence()
     {
         ActivationEpoch++;
+
+        // Como en Admit: lider conocido, NotLeader(hint); si no, Electing.
         int hint = Node.Leader;
+        CallStatus status = hint != 0 ? CallStatus.NotLeader : CallStatus.Electing;
+        int retryAfterMs = hint != 0 ? 0 : Node.Options.ElectionTimeoutMinMs;
         foreach (long ticket in _tickets.Keys)
         {
-            _out.Add(new Publication(ticket, CallStatus.NotLeader, default, 0, hint, 0));
+            _out.Add(new Publication(ticket, status, default, 0, hint, retryAfterMs));
         }
 
         foreach (var held in _held)
         {
-            _out.Add(new Publication(held.Publication.Ticket, CallStatus.NotLeader, default, 0, hint, 0));
+            _out.Add(new Publication(held.Publication.Ticket, status, default, 0, hint, retryAfterMs));
         }
 
         foreach (TKey key in _stagedOrder)

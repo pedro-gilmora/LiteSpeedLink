@@ -6,10 +6,10 @@ namespace LiteSpeedLink.Grains.Tests;
 // RaftTestCluster con una PartitionMachine por nodo: tras cada drenaje llama a Advance y TakePublications con la hora local del nodo.
 public sealed class PartitionTestCluster
 {
-    public PartitionTestCluster(PartitionOptions? options = null, Func<int, long>? clockOffset = null)
+    public PartitionTestCluster(PartitionOptions? options = null, Func<int, long>? clockOffset = null, RaftOptions? raftOptions = null)
     {
         Options = options ?? new();
-        Raft = new RaftTestCluster(clockOffset: clockOffset);
+        Raft = new RaftTestCluster(options: raftOptions, clockOffset: clockOffset);
         Machines = new PartitionMachine<long, LongCodec>[Raft.Nodes.Length];
         Publications = new List<Publication>[Raft.Nodes.Length];
         for (int i = 0; i < Machines.Length; i++)
@@ -21,8 +21,9 @@ public sealed class PartitionTestCluster
         Raft.Apply = node =>
         {
             var machine = this[node.Id];
-            machine.Advance(Now(node.Id));
-            machine.TakePublications(Publications[node.Id - 1]);
+            long now = Now(node.Id);
+            machine.Advance(now);
+            machine.TakePublications(Publications[node.Id - 1], now);
         };
     }
 
@@ -40,6 +41,13 @@ public sealed class PartitionTestCluster
     public void Run(long ms, int tickMs = RaftTestCluster.TickMs) => Raft.Run(ms, tickMs: tickMs);
 
     public void Drain(int id) => Raft.Drain(id);
+
+    // Reinicio con perdida de memoria: nodo nuevo y maquina nueva ligada a el; sus publicaciones empiezan de cero (los tickets se reinician).
+    public PartitionMachine<long, LongCodec> Restart(int id)
+    {
+        Publications[id - 1] = new List<Publication>();
+        return Machines[id - 1] = new PartitionMachine<long, LongCodec>(Raft.Restart(id), Options);
+    }
 
     // Avanza hasta que un lider (distinto de except) pasa CanServeLeaseRead.
     public int WaitForReadyLeader(int except = 0)
