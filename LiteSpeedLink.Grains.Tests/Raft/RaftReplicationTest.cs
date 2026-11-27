@@ -419,6 +419,120 @@ public class RaftReplicationTest
         after.Should().Equal(Enumerable.Range(41, (int)(leader.CommitIndex - 40)).Select(i => (long)i));
     }
 
+    // C queda aislado mientras el lider compromete 50 entries y compacta hasta 40: al volver necesita un snapshot. Sin Run tras
+    // compactar, el primer snapshot hacia C sale en el siguiente latido, ya con C conectado.
+    static (RaftNode Leader, RaftNode Lagging) LagBehindCompaction(RaftTestCluster cluster)
+    {
+        var leader = ElectLeader(cluster);
+        var lagging = Follower(cluster, leader);
+        cluster.Isolated.Add(lagging.Id);
+        for (byte i = 0; i < 50; i++)
+        {
+            leader.Propose(new[] { i }, cluster.Now).Should().BeTrue();
+        }
+
+        cluster.Run(1000);
+        leader.Compact(40, new byte[] { 40 });
+        leader.Log.FirstIndex.Should().Be(41);
+        return (leader, lagging);
+    }
+
+    [Fact]
+    public void SnapshotIsNotResentEveryHeartbeat()
+    {
+        var cluster = new RaftTestCluster();
+        var (leader, lagging) = LagBehindCompaction(cluster);
+        int snapshots = 0;
+        cluster.Drop = m =>
+        {
+            if (m.Type != RaftMessageType.Snapshot || m.To != lagging.Id)
+            {
+                return false;
+            }
+
+            snapshots++;
+            return true;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(900);
+
+        leader.Role.Should().Be(RaftRole.Leader);
+        snapshots.Should().Be(1);
+    }
+
+    [Fact]
+    public void LostSnapshotIsResentAfterElectionTimeout()
+    {
+        var cluster = new RaftTestCluster();
+        var (leader, lagging) = LagBehindCompaction(cluster);
+        var sentAt = new List<long>();
+        cluster.Drop = m =>
+        {
+            if (m.Type != RaftMessageType.Snapshot || m.To != lagging.Id)
+            {
+                return false;
+            }
+
+            sentAt.Add(cluster.Now);
+            return sentAt.Count == 1;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(2000);
+
+        sentAt.Should().HaveCount(2);
+        (sentAt[1] - sentAt[0]).Should().BeGreaterThanOrEqualTo(cluster.Options.ElectionTimeoutMinMs);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.LastIndex.Should().Be(40);
+        lagging.CommitIndex.Should().Be(leader.CommitIndex);
+        cluster.Committed[lagging.Id - 1][^1].Index.Should().Be(leader.CommitIndex);
+    }
+
+    [Fact]
+    public void LeaderKeepsQuorumWhileSnapshotInFlight()
+    {
+        var cluster = new RaftTestCluster();
+        var (leader, lagging) = LagBehindCompaction(cluster);
+        var other = cluster.Nodes.First(n => n.Id != leader.Id && n.Id != lagging.Id);
+
+        // Solo C puede confirmar rondas, y sus snapshots se pierden: sus acks llegan por los latidos vacios.
+        cluster.Drop = m => m.Type == RaftMessageType.Snapshot && m.To == lagging.Id;
+        cluster.Isolated.Clear();
+        cluster.Isolated.Add(other.Id);
+        long firstRound = cluster.Now + cluster.Options.HeartbeatIntervalMs;
+        int ticks = 0, leased = 0;
+        cluster.Run(3000, () =>
+        {
+            leader.Role.Should().Be(RaftRole.Leader);
+            if (cluster.Now > firstRound)
+            {
+                ticks++;
+                leased += leader.HasLease(cluster.Now) ? 1 : 0;
+            }
+        });
+
+        leased.Should().BeGreaterThanOrEqualTo(ticks * 8 / 10);
+    }
+
+    [Fact]
+    public void ProposeRefusesBeyondUncommittedLimit()
+    {
+        var cluster = new RaftTestCluster(options: new RaftOptions { MaxUncommittedEntries = 8 });
+        var leader = ElectLeader(cluster);
+        cluster.Isolated.UnionWith(cluster.Nodes.Where(n => n.Id != leader.Id).Select(n => n.Id));
+
+        for (byte i = 1; i <= 8; i++)
+        {
+            leader.Propose(new[] { i }, cluster.Now).Should().BeTrue();
+        }
+
+        leader.Propose(new byte[] { 9 }, cluster.Now).Should().BeFalse();
+
+        cluster.Isolated.Clear();
+        cluster.Run(1000);
+        leader.Role.Should().Be(RaftRole.Leader);
+        leader.CommitIndex.Should().Be(leader.Log.LastIndex);
+        leader.Propose(new byte[] { 9 }, cluster.Now).Should().BeTrue();
+    }
+
     [Fact]
     public void RecoveringNodeCatchesUpAndVotesAgain()
     {

@@ -10,4 +10,7 @@ public sealed class RaftOptions
     public double MaxDrift { get; init; } = 0.01;
     public int LeaseMarginMs { get; init; } = 50;
     public int MaxEntriesPerAppend { get; init; } = 256;
+
+    // Propose se niega mientras Log.LastIndex - CommitIndex alcance este limite (contrapresion ante un lider sin mayoria).
+    public int MaxUncommittedEntries { get; init; } = 4096;
 }

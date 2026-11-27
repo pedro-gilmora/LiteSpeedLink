@@ -87,18 +87,22 @@ public class RaftElectionTest
     }
 
     [Theory]
-    [InlineData(new[] { 1 }, 200, 256, 50)]
-    [InlineData(new[] { 1, 2 }, 200, 256, 50)]
-    [InlineData(new[] { 1, 2, 3, 4 }, 200, 256, 50)]
-    [InlineData(new[] { 1, 2, 2 }, 200, 256, 50)]
-    [InlineData(new[] { 1, 0, 3 }, 200, 256, 50)]
-    [InlineData(new[] { 1, 2, 3 }, 0, 256, 50)]
-    [InlineData(new[] { 1, 2, 3 }, 1000, 256, 50)]
-    [InlineData(new[] { 1, 2, 3 }, 200, 0, 50)]
-    [InlineData(new[] { 1, 2, 3 }, 200, 256, 1000)]
-    public void InvalidGroupOrOptionsAreRejected(int[] voters, int heartbeatMs, int maxEntries, int leaseMarginMs)
+    [InlineData(new[] { 1 }, 200, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2 }, 200, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2, 3, 4 }, 200, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2, 2 }, 200, 256, 50, 4096)]
+    [InlineData(new[] { 1, 0, 3 }, 200, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2, 3 }, 0, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2, 3 }, 1000, 256, 50, 4096)]
+    [InlineData(new[] { 1, 2, 3 }, 200, 0, 50, 4096)]
+    [InlineData(new[] { 1, 2, 3 }, 200, 256, 1000, 4096)]
+    [InlineData(new[] { 1, 2, 3 }, 200, 256, 50, 0)]
+    public void InvalidGroupOrOptionsAreRejected(int[] voters, int heartbeatMs, int maxEntries, int leaseMarginMs, int maxUncommitted)
     {
-        var options = new RaftOptions { HeartbeatIntervalMs = heartbeatMs, MaxEntriesPerAppend = maxEntries, LeaseMarginMs = leaseMarginMs };
+        var options = new RaftOptions
+        {
+            HeartbeatIntervalMs = heartbeatMs, MaxEntriesPerAppend = maxEntries, LeaseMarginMs = leaseMarginMs, MaxUncommittedEntries = maxUncommitted,
+        };
 
         var act = () => new RaftNode(1, voters, options, new Random(42), default, new RaftLog(), 0, incarnation: 1);
 

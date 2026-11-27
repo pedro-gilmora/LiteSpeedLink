@@ -10,8 +10,9 @@ public sealed class RaftTestCluster
     readonly Queue<RaftMessage> _queue = new();
     readonly List<RaftMessage> _drain = new();
 
-    public RaftTestCluster(int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null)
+    public RaftTestCluster(int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null)
     {
+        Options = options ?? new();
         Voters = new int[size];
         for (int i = 0; i < size; i++)
         {
@@ -32,7 +33,7 @@ public sealed class RaftTestCluster
         }
     }
 
-    public RaftOptions Options { get; } = new();
+    public RaftOptions Options { get; }
     // Cada nodo recibe su propio Random con semilla derivada de esta y de su id.
     public const int Seed = 42;
     public int[] Voters { get; }
