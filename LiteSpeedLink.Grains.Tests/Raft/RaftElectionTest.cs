@@ -169,6 +169,31 @@ public class RaftElectionTest
     }
 
     [Fact]
+    public void NewLeaderWithoutAcksStepsDownByRoundK()
+    {
+        var options = new RaftOptions();
+        long k = options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs;
+        var node = Single();
+        long now = options.ElectionTimeoutMaxMs;
+
+        node.Tick(now);
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVoteResponse, From = 2, To = 1, Term = 1 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 2, To = 1, Term = 1 }, now);
+        node.Role.Should().Be(RaftRole.Leader);
+        long electedAt = now;
+
+        // Ninguna ronda se confirma: la ronda K (contando la de la eleccion) lo retira.
+        while (node.Role == RaftRole.Leader && now < electedAt + 10_000)
+        {
+            now += RaftTestCluster.TickMs;
+            node.Tick(now);
+        }
+
+        now.Should().Be(electedAt + (k - 1) * options.HeartbeatIntervalMs);
+        node.Term.Should().Be(1);
+    }
+
+    [Fact]
     public void CheckQuorumHoldsWithCoarseTicks()
     {
         var cluster = new RaftTestCluster();

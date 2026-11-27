@@ -45,5 +45,9 @@ public sealed record RaftMessage
     // Id de la ronda de heartbeat; se devuelve en las respuestas.
     public long Round { get; set; }
 
+    // Respuestas: encarnacion del seguidor mientras esta en Recovering (0 si no lo esta).
+    // Append/Snapshot: la encarnacion que el lider ya aislo para ese par; el aprendiz solo sale de Recovering si es la suya.
+    public long Incarnation { get; set; }
+
     public RaftSnapshot? Snapshot { get; set; }
 }

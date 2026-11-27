@@ -249,6 +249,86 @@ public class RaftReplicationTest
     }
 
     [Fact]
+    public void RestartedPeerFirstContactBySnapshotIsFenced() => FirstSuccessfulContactIsFenced(bySnapshot: true);
+
+    [Fact]
+    public void RestartedPeerFirstContactByReorderedAppendIsFenced() => FirstSuccessfulContactIsFenced(bySnapshot: false);
+
+    // La nueva encarnacion del par 4 no rechaza nada (snapshot, o un append con prev 0 reordenado) y su ack fantasma de antes
+    // del reinicio llega despues: no debe contar para comprometer.
+    static void FirstSuccessfulContactIsFenced(bool bySnapshot)
+    {
+        int[] voters = { 1, 2, 3, 4, 5 };
+        var leader = new RaftNode(1, voters, new RaftOptions(), new Random(42), default, new RaftLog(), 0);
+        long now = 2000;
+
+        void Respond(int from, long index, long round) =>
+            leader.Step(new RaftMessage { Type = RaftMessageType.AppendResponse, From = from, To = 1, Term = 1, Index = index, Round = round }, now);
+        RaftMessage ToPeer4() =>
+            Take(leader).Single(m => m.To == 4 && m.Type is RaftMessageType.Append or RaftMessageType.Snapshot);
+
+        leader.Tick(now);
+        leader.Step(new RaftMessage { Type = RaftMessageType.PreVoteResponse, From = 2, To = 1, Term = 1 }, now);
+        leader.Step(new RaftMessage { Type = RaftMessageType.PreVoteResponse, From = 3, To = 1, Term = 1 }, now);
+        leader.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 2, To = 1, Term = 1 }, now);
+        leader.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 3, To = 1, Term = 1 }, now);
+        leader.Role.Should().Be(RaftRole.Leader);
+        var electionAppend = ToPeer4();
+        for (byte i = 2; i <= 10; i++)
+        {
+            leader.Propose(new[] { i }, now);
+        }
+
+        // Ronda r1: lleva 1..10 al par 4; el ack del 10 de la encarnacion vieja queda en vuelo.
+        now += 200;
+        leader.Tick(now);
+        var r1 = ToPeer4();
+        r1.Entries.Should().HaveCount(10);
+        var ghost = new RaftMessage { Type = RaftMessageType.AppendResponse, From = 4, To = 1, Term = 1, Index = 10, Round = r1.Round };
+        Respond(2, 5, r1.Round);
+        Respond(3, 5, r1.Round);
+        leader.CommitIndex.Should().Be(5);
+        leader.TakeCommitted(new List<RaftEntry>());
+
+        var peer4 = new RaftNode(4, voters, new RaftOptions(), new Random(7), new HardState(1, 0), new RaftLog(), now, incarnation: 77);
+        RaftMessage first = electionAppend;
+        if (bySnapshot)
+        {
+            leader.Compact(5, new byte[] { 5 });
+            now += 200;
+            leader.Tick(now);
+            first = ToPeer4();
+            first.Type.Should().Be(RaftMessageType.Snapshot);
+        }
+
+        peer4.Step(first, now);
+        peer4.Recovering.Should().BeTrue(because: "the leader has not fenced this incarnation yet");
+        var reply = Take(peer4).Single();
+        reply.Incarnation.Should().Be(77);
+        leader.Step(reply, now);
+        ToPeer4().Incarnation.Should().Be(77, because: "the follow-up echoes the fenced incarnation, and it is lost");
+
+        leader.Step(ghost, now);
+        Respond(2, 10, r1.Round);
+        leader.MatchIndexOf(4).Should().Be(0);
+        leader.CommitIndex.Should().Be(5, because: "only the leader and peer 2 hold entry 10");
+
+        // La ronda siguiente llega a la nueva encarnacion, que se pone al dia y sale de Recovering.
+        now += 200;
+        leader.Tick(now);
+        var toPeer4 = ToPeer4();
+        for (int hop = 0; hop < 3 && leader.CommitIndex < 10; hop++)
+        {
+            peer4.Step(toPeer4, now);
+            leader.Step(Take(peer4).Single(), now);
+            toPeer4 = leader.CommitIndex < 10 ? ToPeer4() : toPeer4;
+        }
+
+        peer4.Recovering.Should().BeFalse();
+        leader.CommitIndex.Should().Be(10);
+    }
+
+    [Fact]
     public void RecoveringPeerIsNotCountedUntilCaughtUp()
     {
         var cluster = new RaftTestCluster(size: 5);

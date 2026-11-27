@@ -28,6 +28,9 @@ public sealed class RaftNode
     // Lider: tras detectar que un par perdio su log, solo las respuestas de rondas >= este valor pueden subir su match.
     readonly long[] _matchFloor;
 
+    // Lider: ultima encarnacion en Recovering aislada por par (0 = ninguna); se devuelve en cada Append/Snapshot a ese par.
+    readonly long[] _fencedIncarnation;
+
     // Rondas sin confirmacion tras las que el lider se retira: ElectionTimeoutMinMs expresado en latidos. Minimo 2: con 1, la
     // ronda recien creada nunca esta confirmada y el lider se retiraria en su primer latido.
     readonly long _quorumRounds;
@@ -53,7 +56,11 @@ public sealed class RaftNode
     /// Uno propio por nodo, con semilla distinta (p. ej. la semilla de la simulacion combinada con el id): semillas iguales
     /// producen timeouts identicos y votos divididos sin fin.
     /// </param>
-    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now)
+    /// <param name="incarnation">
+    /// Identifica este arranque del nodo; 0 lo sortea de <paramref name="random"/>. Cada reinicio debe usar un valor distinto
+    /// (el llamador o la simulacion lo garantizan): asi el lider distingue respuestas de la encarnacion anterior.
+    /// </param>
+    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation = 0)
     {
         ArgumentNullException.ThrowIfNull(voters);
         ArgumentNullException.ThrowIfNull(options);
@@ -82,6 +89,12 @@ public sealed class RaftNode
         }
 
         Id = id;
+        while (incarnation == 0)
+        {
+            incarnation = random.NextInt64();
+        }
+
+        Incarnation = incarnation;
         _quorum = _voters.Length / 2 + 1;
         _options = options;
         _random = random;
@@ -90,6 +103,7 @@ public sealed class RaftNode
         _next = new long[_voters.Length];
         _match = new long[_voters.Length];
         _matchFloor = new long[_voters.Length];
+        _fencedIncarnation = new long[_voters.Length];
         _matchSorted = new long[_voters.Length];
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / Math.Max(1, options.HeartbeatIntervalMs));
         Log = log;
@@ -110,6 +124,7 @@ public sealed class RaftNode
     }
 
     public int Id { get; }
+    public long Incarnation { get; }
     public RaftRole Role { get; private set; }
     public long Term { get; private set; }
 
@@ -399,12 +414,14 @@ public sealed class RaftNode
 
     void HandleAppend(RaftMessage message)
     {
+        // La marca se decide antes de salir de Recovering: la respuesta que cierra la recuperacion sigue marcada.
+        long incarnation = Recovering ? Incarnation : 0;
         long match = Log.Append(message.Index, message.LogTerm, message.Entries);
         if (match >= 0)
         {
             // Solo se compromete lo verificado contra el lider (match), nunca un sufijo no verificado.
             CommitIndex = Math.Max(CommitIndex, Math.Min(message.Commit, match));
-            EndRecovery(message.Commit);
+            EndRecovery(message);
         }
 
         Send(new RaftMessage
@@ -417,6 +434,7 @@ public sealed class RaftNode
             // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
             Index = match < 0 ? message.Index : match,
             Round = message.Round,
+            Incarnation = incarnation,
         });
     }
 
@@ -427,6 +445,8 @@ public sealed class RaftNode
             return;
         }
 
+        long incarnation = Recovering ? Incarnation : 0;
+
         // Lo ya comprometido coincide con el lider; solo un snapshot posterior sustituye estado.
         if (snapshot.LastIndex > CommitIndex)
         {
@@ -435,7 +455,7 @@ public sealed class RaftNode
             CommitIndex = AppliedIndex = snapshot.LastIndex;
         }
 
-        EndRecovery(message.Commit);
+        EndRecovery(message);
         Send(new RaftMessage
         {
             Type = RaftMessageType.SnapshotResponse,
@@ -443,14 +463,17 @@ public sealed class RaftNode
             Term = Term,
             Index = snapshot.LastIndex,
             Round = message.Round,
+            Incarnation = incarnation,
         });
     }
 
-    // El aprendiz termina al alcanzar el commit del lider actual, siempre que ese commit sea de su termino: asi incluye todo lo
-    // comprometido antes de la eleccion.
-    void EndRecovery(long leaderCommit)
+    // El aprendiz termina al alcanzar el commit del lider actual, siempre que ese commit sea de su termino (asi incluye todo lo
+    // comprometido antes de la eleccion) y que el lider ya haya aislado esta encarnacion (eco): desde entonces sus acks
+    // anteriores al reinicio no cuentan.
+    void EndRecovery(RaftMessage message)
     {
-        if (Recovering && CommitIndex >= leaderCommit && Log.TryTerm(leaderCommit, out long term) && term == Term)
+        if (Recovering && message.Incarnation == Incarnation && CommitIndex >= message.Commit
+            && Log.TryTerm(message.Commit, out long term) && term == Term)
         {
             Recovering = false;
         }
@@ -458,6 +481,14 @@ public sealed class RaftNode
 
     void HandleAppendResponse(int peer, RaftMessage message)
     {
+        // Respuesta de un aprendiz: la primera de cada encarnacion anula su match, porque los acks de antes del reinicio pueden
+        // seguir en vuelo. Solo una ronda posterior vuelve a subirlo.
+        if (message.Incarnation != 0 && message.Incarnation != _fencedIncarnation[peer])
+        {
+            _fencedIncarnation[peer] = message.Incarnation;
+            FenceMatch(peer);
+        }
+
         if (message.Reject)
         {
             // Solo cuenta el rechazo del prev que se enviaria ahora; uno obsoleto o duplicado se ignora.
@@ -468,12 +499,10 @@ public sealed class RaftNode
 
             _next[peer] = Math.Max(1, Math.Min(_next[peer] - 1, message.RejectHint + 1));
 
-            // El par tiene menos de lo que confirmo: perdio su log al reiniciar. Su match deja de contar y solo lo vuelve a subir
-            // una respuesta a una ronda posterior, enviada ya a la nueva encarnacion.
+            // Respaldo: el par tiene menos de lo que confirmo, asi que perdio su log.
             if (message.RejectHint < _match[peer])
             {
-                _match[peer] = 0;
-                _matchFloor[peer] = _round + 1;
+                FenceMatch(peer);
             }
 
             SendAppend(peer);
@@ -495,6 +524,13 @@ public sealed class RaftNode
                 SendAppend(peer);
             }
         }
+    }
+
+    // Solo una respuesta a una ronda posterior, enviada ya a la nueva encarnacion, vuelve a subir el match del par.
+    void FenceMatch(int peer)
+    {
+        _match[peer] = 0;
+        _matchFloor[peer] = _round + 1;
     }
 
     // Avanza al mayor N que una mayoria (el lider incluido) tiene y cuyo termino es el actual.
@@ -571,6 +607,7 @@ public sealed class RaftNode
         Array.Fill(_next, Log.LastIndex + 1);
         Array.Clear(_match);
         Array.Clear(_matchFloor);
+        Array.Clear(_fencedIncarnation);
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Noop, default));
         MaybeCommit();
         BroadcastHeartbeat(now);
@@ -630,6 +667,7 @@ public sealed class RaftNode
                 Snapshot = Log.Snapshot,
                 Commit = CommitIndex,
                 Round = _round,
+                Incarnation = _fencedIncarnation[peer],
             });
             return;
         }
@@ -647,6 +685,7 @@ public sealed class RaftNode
             Entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray(),
             Commit = CommitIndex,
             Round = _round,
+            Incarnation = _fencedIncarnation[peer],
         });
     }
 
