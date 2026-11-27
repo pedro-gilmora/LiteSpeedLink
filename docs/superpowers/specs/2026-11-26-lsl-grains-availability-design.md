@@ -1,4 +1,4 @@
-# LSL Grains: availability design (draft for review, rev. 4)
+# LSL Grains: availability design (draft for review, rev. 5)
 
 Status: **approved by delegation** (2026-11-26; the user delegated the technical decisions, see 11). Builds on the grains plan in
 `PLAN.md` ("Alternativa a Orleans", G1-G3) and on the generator partials (`2026-11-25-lsl-generator-partials-design.md`).
@@ -468,3 +468,42 @@ P2a implementation rulings (rev. 4), from building and reviewing the Raft core:
 | A stale-term reply echoed a round that a new leader of the same term could count | Stale-term replies carry no round or index; only post-election rounds count for the lease (6.3) |
 | "Applied reaches commit" did not exclude a new leader before its no-op commits | `CanServeLeaseRead`: lease + current-term commit + applied >= commit (6.12) |
 | Lease safety relied on unstated deployment assumptions | Caller contract: monotonic clock, identical `ElectionTimeoutMin`/`MaxDrift` per partition (6.3, 6.4) |
+
+## 13. P2c mechanism (rev. 5, decided by the implementer; user delegated)
+
+P2c is split: **P2c1** builds the multi-partition runtime and a client router in the grains runtime, proven in one process
+over an in-memory transport; **P2c2** adds the developer surface, the generator partial, the generated `IRaft` transport over
+TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks against Orleans follow P2c.
+
+- **No change to LSL framing or core.** For a replicated keyed operation the transport status is always `Success`; the grain
+  status travels in the payload:
+  - request body = `[clientId:8 LE][seq varint][ack delta varint (Seq - ClientAck >= 1)][operation arguments]`;
+  - response body = `[grain status:1][watermark varint]` followed by, per status: `Ok` the result bytes, `Failed` the UTF-8
+    error, `NotLeader` the leader's host index + 1 as a varint (0 = unknown), `Electing`/`Pending` `RetryAfterMs` as a varint,
+    `Retry`/`Expired` nothing.
+  - `[Durable]` is known per operation at compile time, so it is not on the wire.
+- **New status `Expired`:** a replayed `[Durable]` call whose stored result has expired (8). The client surfaces it as an error;
+  it is never confused with an empty result.
+- **Handler failure keeps its mutations,** as in Orleans: the live state object is the truth, the call is recorded `Failed` and
+  the entry carries the resulting state. Replays return the same failure.
+- **State is serialized once per key per flush:** handlers mutate a live activation; the replica serializes dirty activations
+  when it flushes, through a source the machine calls (not per call).
+- **One serial executor per partition replica** (a lock-free queue drained by one thread-pool work item at a time). Everything
+  touching a partition's `RaftNode`/`PartitionMachine` runs there. Handlers run outside it; their completion is posted back.
+  The per-key turn is a per-key FIFO inside the replica: one handler per key at a time, in admission order.
+- **Partitions are created lazily,** on the first client request or the first inbound Raft message, and only on their replicas.
+  One host timer (`TickIntervalMs`, default 10) flushes and ticks every live replica.
+- **Placement:** a stable 64-bit hash of the key's codec bytes (never `GetHashCode`); `partition = hash mod P`; replicas are the
+  top `R` hosts by a mixed hash of `(unit, partition, host address)`, taking distinct zones first. Raft node id = host index + 1.
+- **Hard state** `(term, votedFor)` per partition and the per-host incarnation counter go to one append-only file per host,
+  group-committed (one fsync per host cycle) before that cycle's messages are sent. Tests use an in-memory store.
+- **Coalescing:** messages to the same peer from every partition and unit are batched into one transport frame per host cycle:
+  `[count varint]([unit varint][partition varint][message])*`.
+- **Isolation:** an exception inside a replica's executor discards that replica and rebuilds it as a learner (new incarnation,
+  empty log); other partitions are unaffected.
+- **Snapshots** trigger on log bytes since the last snapshot >= max(`SnapshotMinBytes`, last snapshot size), so their cost is
+  amortized O(1) per logged byte. They stay synchronous until P3.
+- **Client router:** the same placement function; a cached leader per partition; on `NotLeader(hint)` it switches to the hint,
+  on `Electing` it waits `RetryAfterMs`, on a timeout or connection loss it marks that host's partitions for full replay and
+  tries the next replica. It raises `Failover` when a partition's leader changes. A timer confirms keys whose unconfirmed
+  entries have been idle for `DedupRetentionMs / 8`.
