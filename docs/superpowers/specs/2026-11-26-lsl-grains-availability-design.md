@@ -1,4 +1,4 @@
-# LSL Grains: availability design (draft for review, rev. 3)
+# LSL Grains: availability design (draft for review, rev. 4)
 
 Status: **approved by delegation** (2026-11-26; the user delegated the technical decisions, see 11). Builds on the grains plan in
 `PLAN.md` ("Alternativa a Orleans", G1-G3) and on the generator partials (`2026-11-25-lsl-generator-partials-design.md`).
@@ -11,6 +11,9 @@ Revision history:
   (regions).
 - **Rev. 3**: fixes for the second review: invocation fencing, persisted Raft hard state, lease relinquish before transfer, drift
   formula, grain-call ids, separate read ids, event ordinals.
+- **Rev. 4 (P2a implementation rulings)**: what building and reviewing the Raft core settled: round-based CheckQuorum, lease
+  details and the caller contract (6.3), per-host incarnation counter (6.4), lease-read condition (6.12), learner fence and its
+  limits (8), scope of the P2a simulation (9). Listed in 12.
 
 It keeps the parts the review found sound: quorum intersection, FIFO durability barrier, client replay, coalesced state, planned
 handoff, witness arbitration. Section 12 maps every review finding to its fix.
@@ -115,7 +118,9 @@ them. `TState` is encoded with its MemoryPack-generated formatter. Activation ta
   serializer.
 - **Multi-Raft amortization**: a host belongs to many partitions, so heartbeats for every partition shared with a peer are
   coalesced into one message per host pair (as CockroachDB does). Appends to the same peer share the batching from C1. The cost
-  scales with host pairs, not with partitions or keys.
+  scales with host pairs, not with partitions or keys. Coalescing is only transport: each partition still carries its own
+  heartbeat fields (`Term`, `Index`, `LogTerm`, `Commit`, `Round`, `Incarnation`). Idle partitions are not quiesced yet, so every
+  active partition heartbeats every interval.
 - **Partition count**: `P` is an upper bound, and partition structs are allocated lazily the first time one of their keys is used.
 - **Raft core**: a small, purpose-written state machine, required for deterministic simulation (9). The standard spec is
   followed: election restriction, commit only entries of the current term, PreVote and CheckQuorum, leadership transfer, learners,
@@ -159,6 +164,17 @@ These are standard Raft leader leases with CheckQuorum:
 - A follower that heard from a current leader refuses votes and pre-votes for `ElectionTimeoutMin` after that contact.
 - Measuring from the leader's own send time makes message delay harmless: the review's delayed-grant schedule cannot happen.
 - Leases protect reads and replies. Writes are protected regardless by Raft commit, because a deposed leader cannot commit.
+- **CheckQuorum is round-based**: the leader steps down when, on starting a new round, fewer than a majority (itself included)
+  acknowledged any of its last `K = max(2, ElectionTimeoutMin / HeartbeatInterval)` rounds. A paused leader sends no rounds, so the
+  pause itself does not depose it, but its lease still expires by time and it serves nothing until a majority acknowledges a new
+  round.
+- Only rounds sent **after** the election count toward the lease; the election itself is not an acknowledgement.
+- A reply to a stale term carries no round (and no match index): a delayed message from a previous incarnation or term can never
+  count as an acknowledgement for a new leader of the responder's term.
+- **Restart stickiness**: a restarted node with a persisted term refuses votes and pre-votes for `ElectionTimeoutMin` after
+  starting, because it may have followed a live leader just before crashing.
+- Caller contract: each node's clock is monotonic, and every voter of a partition uses identical `ElectionTimeoutMin` and
+  `MaxDrift` (the lease of one relies on the stickiness of the others).
 
 ### 6.4 Elections and terms
 
@@ -170,7 +186,10 @@ These are standard Raft leader leases with CheckQuorum:
 - **Raft hard state is always persisted**, even with memory-only data: `currentTerm` and `votedFor` per partition go in a small
   local file, fsynced when they change. That happens only during elections, so it costs nothing in steady state. A restarted host
   can therefore never vote twice in a term.
-- Election timeout: compile-time default 1000 ms on `[Grain]`, overridable in JSON as deployment tuning.
+- Election timeout: compile-time default 1000 ms on `[Grain]`, overridable in JSON as deployment tuning. The override must be
+  identical on every host of a partition (6.3).
+- **Incarnation**: each host keeps a counter, incremented, persisted and fsynced at start before any Raft node is created. Every
+  node of that start carries it, so a leader can tell a restarted replica's replies from those of its previous life (8).
 
 ### 6.5 Request identity, order and deduplication
 
@@ -273,7 +292,8 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 - `[ReadOnly(MaxStalenessMs)]` reads may be served by any replica whose applied state is at most that old, measured against the
   leader's timestamps carried in heartbeats. They stay available during elections.
 - Without the attribute, a read goes to the leaseholder, which serves only after its applied index reaches the commit index of its
-  term (linearizable).
+  term (linearizable). In the Raft core this is `CanServeLeaseRead`: a valid lease, a commit index whose entry is of the current
+  term (the new leader's no-op is committed), and applied index >= commit index.
 
 ## 7. Costs
 
@@ -284,7 +304,7 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 | Serialization | Once per key per batch (coalesced). `Log` mode: none |
 | `[Durable]` call | + one commit round trip to the nearest majority (in-datacenter, ~50-200 µs) |
 | Wire, keyed requests of replicated units | + 8 B client id + varint sequence; responses + varint watermark |
-| Host-to-host | Batched appends + one coalesced heartbeat per host pair per heartbeat interval |
+| Host-to-host | Batched appends + one coalesced heartbeat per host pair per heartbeat interval (per-partition fields inside; no quiescing of idle partitions yet, 5) |
 | Memory | `R` serialized copies of each key's state (followers hold bytes only); dedup results of unacknowledged durable calls; event window per subscribed key; client buffer of unconfirmed requests |
 | Failover time | Election timeout (~1 s) + one round trip; deserialization is lazy, per key |
 
@@ -296,6 +316,12 @@ moved in batches. Most real downtime is planned, which is why this matters most.
   crash before the first restarted one has caught up. A restarted replica keeps its persisted Raft hard state and rejoins as a
   **learner**: it neither votes nor counts toward commit until it has caught up with a leader. An empty voter could otherwise elect a
   leader that lacks committed entries. Unrepaired replicas count as unavailable.
+  - Until `Durability = LocalLog` (P3), a restart loses the snapshot as well as the log.
+  - A learner's acknowledgements count toward commit only after the restart: its replies carry its incarnation, and the leader
+    discards its earlier match on the first reply of a new incarnation (incarnation fence). The learner leaves `Recovering` once
+    the leader has echoed that incarnation and its log reaches that leader's commit index of the current term.
+  - A partition with a majority of replicas in `Recovering` is unavailable even if one follower with full data survived: no
+    leader can be elected. Recovery needs an operator reset (P4/G3).
 - **Whole-cluster restart** loses memory-only state. Compile-time option `Durability = LocalLog` adds an append-only log per host
   with group commit, so state survives restarts. It costs an fsync per batch on durable commits. G3 (an external snapshot store)
   is the alternative.
@@ -327,6 +353,9 @@ duplicated messages. Invariants checked at every step:
 3. Each request id is applied at most once.
 4. A watermark never covers an uncommitted request.
 5. With the client alive, every input it sent is eventually applied exactly once.
+
+The P2a simulation covers the Raft invariants (1 and 2: one leader per term, log matching, no lost commit, state machine safety,
+lease). Invariants 3-5 (dedup and watermark) and the kill-the-leader test under load belong to P2b/P2c.
 
 The networked implementation wraps the same state machine.
 
@@ -393,3 +422,13 @@ Second review (rev. 2) and fixes:
 | Follower-served reads left gaps in the contiguous sequence | Sequences only for mutations; reads and subscriptions use separate ids (6.5) |
 | `(term, index)` could not identify individual events | Position `(term, index, ordinal)` (6.9) |
 | A replacement `R = 2` leader cannot serve linearizable reads | Documented (6.10) |
+
+P2a implementation rulings (rev. 4), from building and reviewing the Raft core:
+
+| Finding | Ruling |
+|---|---|
+| Time-based CheckQuorum mistook coarse ticks and pauses for isolation | Round-based CheckQuorum, `K = max(2, ElectionTimeoutMin / HeartbeatInterval)` (6.3) |
+| A learner's acks from before its restart could count toward commit | Incarnation fence: per-host persisted counter, echoed by the leader; learner exit at the leader's current-term commit (6.4, 8) |
+| A stale-term reply echoed a round that a new leader of the same term could count | Stale-term replies carry no round or index; only post-election rounds count for the lease (6.3) |
+| "Applied reaches commit" did not exclude a new leader before its no-op commits | `CanServeLeaseRead`: lease + current-term commit + applied >= commit (6.12) |
+| Lease safety relied on unstated deployment assumptions | Caller contract: monotonic clock, identical `ElectionTimeoutMin`/`MaxDrift` per partition (6.3, 6.4) |
