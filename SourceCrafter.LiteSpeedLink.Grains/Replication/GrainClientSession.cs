@@ -8,7 +8,8 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// </para>
 /// <para>
 /// Contrato del llamador: no es thread-safe. La memoria de <c>payload</c> se usa sin copiar: no reutilizarla hasta que el
-/// request salga del buffer. Tomar la replica antes del siguiente <see cref="Next"/> de la clave, o junto con el.
+/// request salga del buffer. Tomar la replica antes del siguiente <see cref="Next"/> de la clave, o junto con el. Tras
+/// Pending o Electing, esperar RetryAfterMs antes de atender <see cref="NeedsReplay"/>, que puede dar un true espurio.
 /// </para>
 /// </summary>
 public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TKey>
@@ -61,10 +62,11 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         {
             case CallStatus.NotLeader:
             case CallStatus.Retry:
+            case CallStatus.Electing:
+                // Electing: el lider cambio o aun no esta listo; inputs ya respondidos pero sin commit pueden haberse perdido.
                 channel.FullReplay = true;
                 break;
             case CallStatus.Pending:
-            case CallStatus.Electing:
                 if (IsBuffered(channel, seq))
                 {
                     int index = Index(channel, seq);
@@ -122,7 +124,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     }
 
     // Añade a `into` los entries que hay que repetir, en orden de seq, con el ack actual: todos si hay repeticion completa,
-    // si no solo los marcados por Pending/Electing. Un entry se repite si no esta recibido o su seq supera el watermark.
+    // si no solo los marcados por Pending. Un entry se repite si no esta recibido o su seq supera el watermark.
     public void TakeReplay(TKey key, List<(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload)> into)
     {
         if (!_channels.TryGetValue(key, out KeyChannel? channel)) return;

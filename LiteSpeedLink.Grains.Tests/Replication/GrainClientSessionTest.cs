@@ -194,7 +194,7 @@ public class GrainClientSessionTest
     }
 
     [Fact]
-    public void PendingAndElectingRetryOnlyTheirSeq()
+    public void PendingRetriesOnlyItsSeqElectingReplaysAll()
     {
         var session = new GrainClientSession<long>(Client);
         for (byte i = 1; i <= 3; i++) session.Next(1, false, Payload(i));
@@ -207,10 +207,25 @@ public class GrainClientSessionTest
         replay.Select(r => r.Request.Seq).Should().Equal(2);
         session.NeedsReplay(1).Should().BeFalse();
 
+        // Electing: el input 1 respondido pero sin cubrir pudo perderse con el lider anterior.
         session.OnReply(1, 3, CallStatus.Electing, 0);
         replay.Clear();
         session.TakeReplay(1, replay);
-        replay.Select(r => r.Request.Seq).Should().Equal(3);
+        replay.Select(r => r.Request.Seq).Should().Equal(1, 2, 3);
+    }
+
+    [Fact]
+    public void OkClearsPendingRetryMark()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, false, Payload(1));
+        session.Next(1, false, Payload(2));
+        session.OnReply(1, 2, CallStatus.Pending, 0);
+        session.OnReply(1, 2, CallStatus.Ok, 0);
+
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+        replay.Should().BeEmpty();
     }
 
     [Fact]
