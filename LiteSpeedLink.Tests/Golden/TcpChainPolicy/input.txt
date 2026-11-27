@@ -1,0 +1,25 @@
+// options: build_property.TargetFramework=net10.0-windows
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    int Echo(int value);
+}
+
+public sealed class Contract : IContract
+{
+    public int Echo(int value) => value;
+}
+
+[ServiceHost(ServiceConnectionType.Tcp , Tls = TlsMode.Mutual, Check = CertificateCheck.Chain )]
+[ServiceProvider]
+[Singleton<IContract, Contract>]
+public sealed partial class Host;
+
+[ServiceClient(ServiceConnectionType.Tcp , Tls = TlsMode.Mutual, Check = CertificateCheck.Chain)]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+public sealed partial class Client;

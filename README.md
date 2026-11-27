@@ -127,7 +127,7 @@ TLS is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`. The generator
 | `Chain` | it has a valid chain (trusted CA) and, on the client, matches the host name |
 | `ChainOrPinned` | it has a valid chain, or it is exactly the configured certificate (SHA-256) |
 
-On the client, `cert` is the pin and, with `Mutual`, also the client certificate. With `Server` + `Chain`, the client takes no certificate.
+On the client, `cert` is the pin and, with `Mutual`, also the client certificate. With `Server` + `Chain`, the client takes no certificate. Tcp clients with `Chain` or `ChainOrPinned` also take an optional `X509ChainPolicy? chainPolicy`: with `TrustMode = CustomRootTrust` and your CA in `CustomTrustStore`, the chain is checked against that CA instead of the machine store.
 
 `Pinned` is the default because, on a `Mutual` host, `Chain` accepts a client certificate issued by any CA the machine trusts, public CAs included, so it only authenticates peers if the machine trusts nothing but your own CA.
 

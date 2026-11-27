@@ -82,6 +82,14 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
             ? (certNullability is null ? null : "certificate, ") + "tls: global::SourceCrafter.LiteSpeedLink.TlsMode." + TlsModeNames[tls] + ", check: global::SourceCrafter.LiteSpeedLink.CertificateCheck." + CheckNames[check]
             : "";
 
+        // Tcp con validacion por cadena: politica de cadena opcional (CA propia, p. ej. la de un cluster) en vez del almacen de la maquina.
+        string? chainDecl = null;
+        if (connectionType == 2 && tls != TlsNone && check != CheckPinned)
+        {
+            chainDecl = ", global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null";
+            connArgs += ", chainPolicy: chainPolicy";
+        }
+
         // [MaxMessageSize]: el cliente rechaza la peticion antes de enviarla (el host cortaria la conexion). Sin ninguno, sin consulta por llamada.
         System.Collections.Generic.List<(long Id, int Size)> messageSizes = [];
         if (connectionType is 2 or 3 or UdsConnection)
@@ -117,7 +125,7 @@ public partial class ").Append(typeShortName).Append(@"
 
 public ").Append(typeShortName).Append(connectionType > 0 && !isLocal
             // QUIC, TCP, UDP; con certificado: pin del host y, en TLS mutuo, el del cliente.
-            ? @"(" + Param("string", "hostname") + ", " + Param("int", "port") + certDecl + @")
+            ? @"(" + Param("string", "hostname") + ", " + Param("int", "port") + certDecl + chainDecl + @")
 {
     __connection = new global::System.Net.DnsEndPoint(" + Or("hostname", "Host") + ", " + Or("port", "Port") + ").As" + connTypeName + "Connection(" + connArgs + ");"
             : "(" + Param("string", isLocal ? "name" : "rpcName") + @")

@@ -61,6 +61,42 @@ public class SecurityHardeningTest
         HostOf(Generate("Tcp", ", Tls = TlsMode.Mutual")).Should().Contain("check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned");
     }
 
+    /// <summary>
+    /// Check = Chain con una politica de cadena propia: el cliente TCP acepta un host firmado por la CA indicada (con el nombre del SAN), y
+    /// sin la politica (almacen de la maquina) o con otra CA lo rechaza. El generador solo ofrece el parametro con validacion por cadena.
+    /// </summary>
+    [Fact]
+    public async Task TcpChainPolicyTrustsOnlyTheGivenAuthority()
+    {
+        using var authority = TestCertificates.CreateAuthority();
+        using var stranger = TestCertificates.CreateAuthority("CN=Other CA");
+        using var hostCert = TestCertificates.CreateLeaf(authority, "host", "127.0.0.1");
+        using var tcp = Server.StartTcpServer(0, (op, ctx, _) => ctx.ReturnAsync(ctx.Get<int>() + 1), () => { }, hostCert, tls: TlsMode.Server);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)tcp.LocalEndpoint).Port);
+
+        await using (var trusted = endpoint.AsTcpConnection(tls: TlsMode.Server, check: CertificateCheck.Chain, chainPolicy: TestCertificates.TrustOnly(authority)))
+            (await trusted.GetAsync<int, int>(0, 41, Within())).Should().Be(42);
+
+        foreach (X509ChainPolicy? policy in new[] { null, TestCertificates.TrustOnly(stranger) })
+        {
+            await using var rejected = endpoint.AsTcpConnection(tls: TlsMode.Server, check: CertificateCheck.Chain, chainPolicy: policy);
+            var call = async () => await rejected.GetAsync<int, int>(0, 1, Within());
+            await call.Should().ThrowAsync<Exception>();
+        }
+
+        // Otro nombre que el del SAN: la cadena es buena pero el host no es el esperado.
+        await using (var misnamed = new DnsEndPoint("localhost", endpoint.Port).AsTcpConnection(tls: TlsMode.Server, check: CertificateCheck.Chain, chainPolicy: TestCertificates.TrustOnly(authority)))
+        {
+            var call = async () => await misnamed.GetAsync<int, int>(0, 1, Within());
+            await call.Should().ThrowAsync<Exception>();
+        }
+
+        ClientOf(Generate("Tcp", ", Tls = TlsMode.Mutual, Check = CertificateCheck.Chain"))
+            .Should().Contain(Cert + " certificate, global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null)")
+            .And.Contain("chainPolicy: chainPolicy");
+        ClientOf(Generate("Tcp", ", Tls = TlsMode.Mutual")).Should().NotContain("chainPolicy");
+    }
+
     /// <summary>Hallazgo 1: el cliente QUIC aceptaba cualquier certificado; ahora valida el host y el host exige el del cliente.</summary>
     [Fact]
     [System.Runtime.Versioning.RequiresPreviewFeatures]
@@ -402,7 +438,7 @@ public class SecurityHardeningTest
         var r = Generate("Tcp", ", Tls = TlsMode.Server, Check = CertificateCheck.Chain", host: ", AllowUntrustedPeers = true");
 
         r.Errors.Should().BeEmpty();
-        ClientOf(r).Should().Contain("(string hostname, int port)")
+        ClientOf(r).Should().Contain("(string hostname, int port, global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null)")
             .And.Contain(".AsTcpConnection(tls: global::SourceCrafter.LiteSpeedLink.TlsMode.Server");
     }
 

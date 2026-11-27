@@ -289,7 +289,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         true);
 
     // Espejo de SourceCrafter.LiteSpeedLink.TlsMode/CertificateCheck (Abstractions): el generador no la referencia.
-    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckChain = 1;
+    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckPinned = 0, CheckChain = 1;
     private static readonly string[] TlsModeNames = ["Default", "None", "Server", "Mutual"];
     private static readonly string[] CheckNames = ["Pinned", "Chain", "ChainOrPinned"];
     // Espejo de SourceCrafter.LiteSpeedLink.ClientContinuations (Abstractions).

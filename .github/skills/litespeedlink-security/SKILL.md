@@ -39,7 +39,7 @@ Everything below is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`: 
 | `Chain` | it chains to a CA the machine trusts (on the host side, any public CA counts: rarely what you want for client authentication). |
 | `ChainOrPinned` | either. |
 
-- Client: the `certificate` argument is the pin and, with `Mutual`, also the client certificate (it must have its private key). `Server` + `Chain` clients take no certificate.
+- Client: the `certificate` argument is the pin and, with `Mutual`, also the client certificate (it must have its private key). `Server` + `Chain` clients take no certificate. Tcp clients with `Chain`/`ChainOrPinned` take an optional `X509ChainPolicy? chainPolicy` (e.g. `CustomRootTrust` with your own CA in `CustomTrustStore`) instead of the machine store.
 - Host: the certificate must have its private key; a missing one fails at startup.
 - **Windows**: SChannel can't use an in-memory key. Round-trip a generated certificate through PKCS#12 before using it:
 

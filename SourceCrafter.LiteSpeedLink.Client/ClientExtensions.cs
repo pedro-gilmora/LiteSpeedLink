@@ -37,8 +37,8 @@ public static partial class ClientExtensions
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert = null, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async)
-        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations);
+        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy);
 
     // Miembros sincronos del contrato sobre transportes de red (Tcp/Udp/Quic): comparten socket con un read loop
     // async y correlacion por corrId, asi que no hay ruta sincrona nativa. Solo Memory (RpcBuffer) es sincrono de

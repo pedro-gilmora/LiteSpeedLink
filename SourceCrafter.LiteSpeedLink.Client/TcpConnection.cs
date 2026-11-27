@@ -8,12 +8,13 @@ namespace SourceCrafter.LiteSpeedLink.Client;
 
 /// <summary>
 /// <paramref name="cert"/>: pin del servidor y, en TLS mutuo, el certificado del cliente. <paramref name="tls"/>/<paramref name="check"/>
-/// los fija el cliente generado en compilacion; las opciones TLS se construyen una vez, no en cada reconexion.
+/// los fija el cliente generado en compilacion; las opciones TLS se construyen una vez, no en cada reconexion. <paramref name="chainPolicy"/>: ver
+/// <see cref="TlsPolicy.ForClient"/>.
 /// </summary>
 public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = default, bool coalesceStreams = true, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-    Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
+    Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
 {
-    private readonly SslClientAuthenticationOptions? _tls = TlsPolicy.ForClient(endpoint, cert, tls, check, SslProtocols.Tls12);
+    private readonly SslClientAuthenticationOptions? _tls = TlsPolicy.ForClient(endpoint, cert, tls, check, SslProtocols.Tls12, chainPolicy: chainPolicy);
     private TcpClient? _client;
 
     private protected override async Task<(Stream, string)> OpenAsync()

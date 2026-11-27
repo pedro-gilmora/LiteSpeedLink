@@ -37,8 +37,14 @@ public static class TlsPolicy
         };
     }
 
-    /// <summary><c>null</c> = sin TLS. <paramref name="certificate"/> es el pin y, en <see cref="TlsMode.Mutual"/>, el certificado del cliente.</summary>
-    public static SslClientAuthenticationOptions? ForClient(EndPoint endpoint, X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols, List<SslApplicationProtocol>? applicationProtocols = null)
+    /// <summary>
+    /// <c>null</c> = sin TLS. <paramref name="certificate"/> es el pin y, en <see cref="TlsMode.Mutual"/>, el certificado del cliente.
+    /// <paramref name="chainPolicy"/>: politica de cadena propia (p. ej. <see cref="X509ChainTrustMode.CustomRootTrust"/> con la CA de un
+    /// cluster) con la que se calcula el resultado de cadena que validan <see cref="CertificateCheck.Chain"/> y
+    /// <see cref="CertificateCheck.ChainOrPinned"/>; sin ella, el almacen de la maquina.
+    /// </summary>
+    public static SslClientAuthenticationOptions? ForClient(EndPoint endpoint, X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols, List<SslApplicationProtocol>? applicationProtocols = null,
+        X509ChainPolicy? chainPolicy = null)
     {
         if (tls is TlsMode.None || (tls is TlsMode.Default && certificate is null)) return null;
 
@@ -63,6 +69,7 @@ public static class TlsPolicy
             EnabledSslProtocols = protocols,
             ApplicationProtocols = applicationProtocols,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            CertificateChainPolicy = chainPolicy,
             RemoteCertificateValidationCallback = Validator(certificate, check)
         };
     }

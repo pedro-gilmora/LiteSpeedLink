@@ -16,6 +16,7 @@ public class GoldenOutputTest
         ("MemoryHost", "MemoryRequestContext"),
         ("MemoryStreams", "EnumerateAsync"),
         ("TcpMutualPinned", "CertificateCheck.Pinned"),
+        ("TcpChainPolicy", "chainPolicy: chainPolicy"),
         ("QuicDedicated", "__connection.Dedicated"),
         ("UdpAmplification", "maxAmplification: 10"),
         ("LocalLinux", "LocalSocket.GetPath"),
