@@ -69,6 +69,8 @@ top of the P2a `RaftNode` and the P2b `PartitionMachine`/`GrainClientSession`.
 - **Node ids:** Raft node id = host index + 1; `GrainReply.LeaderHint` and the wire hint use node ids (0 = unknown).
 - **Incarnation:** `IRaftStateStore.NextIncarnation()` is called once per replica construction, including rebuilds after a
   fault. The value is persisted and fsynced before it is returned.
+  - Superseded by Task 5's ruling: the host takes one incarnation per run, at `Start`, shared by the replicas first created in
+    that run; only a re-creation (rebuild after a fault) calls `NextIncarnation` again (spec §13, hard state).
 - **A request that reaches a non-replica host** is answered `NotLeader(0)`. The router then tries the partition's replicas in
   rank order.
 - **Router order per key:**

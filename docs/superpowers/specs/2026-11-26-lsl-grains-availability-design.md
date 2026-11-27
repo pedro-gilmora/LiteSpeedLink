@@ -492,19 +492,41 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
 - **One serial executor per partition replica** (a lock-free queue drained by one thread-pool work item at a time). Everything
   touching a partition's `RaftNode`/`PartitionMachine` runs there. Handlers run outside it; their completion is posted back.
   The per-key turn is a per-key FIFO inside the replica: one handler per key at a time, in admission order.
-- **Partitions are created lazily,** on the first client request or the first inbound Raft message, and only on their replicas.
-  One host timer (`TickIntervalMs`, default 10) flushes and ticks every live replica.
+- **Partitions are created lazily,** on the first client request or the first inbound Raft message from one of the partition's
+  voters (messages from any other host are dropped and counted), and only on their replicas. One host timer (`TickIntervalMs`,
+  default 10) flushes and ticks every live replica.
+- **Host-side args ownership:** `PartitionReplica.InvokeAsync`/`GrainUnit.InvokeAsync` borrow `args` only until the returned
+  task completes. The task can complete while the handler still runs (caller cancel, fence on a term change, replica fault or
+  dispose), so the replica copies `args` once at admission when the call will run (`Execute` or `Parked`); admissions that
+  only answer (`NotLeader`, `Electing`, `Pending`, `Retry`, a stored result) never copy. A caller cancel before admission copies
+  before the returned task completes. Copying only on the early-completion paths would not help: the running handler already
+  holds the borrowed memory.
 - **Placement:** a stable 64-bit hash of the key's codec bytes (never `GetHashCode`); `partition = hash mod P`; replicas are the
   top `R` hosts by a mixed hash of `(unit, partition, host address)`, taking distinct zones first. Raft node id = host index + 1.
 - **Hard state** `(term, votedFor)` per partition and the per-host incarnation counter go to one append-only file per host,
-  group-committed (one fsync per host cycle) before that cycle's messages are sent. Tests use an in-memory store.
+  group-committed (one fsync per host cycle) before that cycle's messages are sent. Tests use an in-memory store. A host takes
+  one incarnation per run, at `Start`, shared by every replica first created in that run; any re-creation of a partition's
+  replica (rebuild after a fault) takes a new one, so a fresh empty log never reuses the echo of the replica it replaces.
 - **Coalescing:** messages to the same peer from every partition and unit are batched into one transport frame per host cycle:
   `[count varint]([unit varint][partition varint][message])*`.
 - **Isolation:** an exception inside a replica's executor discards that replica and rebuilds it as a learner (new incarnation,
-  empty log); other partitions are unaffected.
-- **Snapshots** trigger on log bytes since the last snapshot >= max(`SnapshotMinBytes`, last snapshot size), so their cost is
-  amortized O(1) per logged byte. They stay synchronous until P3.
-- **Client router:** the same placement function; a cached leader per partition; on `NotLeader(hint)` it switches to the hint,
-  on `Electing` it waits `RetryAfterMs`, on a timeout or connection loss it marks that host's partitions for full replay and
-  tries the next replica. It raises `Failover` when a partition's leader changes. A timer confirms keys whose unconfirmed
-  entries have been idle for `DedupRetentionMs / 8`.
+  empty log); other partitions are unaffected. Rebuild budget: at most 3 per partition per 10 s; past that the partition is
+  dead on that host until the host restarts (calls answer `Electing(ElectionTimeoutMinMs)`, its messages are dropped and
+  counted; the other replicas keep serving it).
+- **Host fail-stop:** if the store's `CommitAsync`, `Load` or `NextIncarnation` fails, the host faults once and never retries:
+  it stops sending and ticking, and pending and new calls answer `NotLeader(0)`. (At `Start` a failing `NextIncarnation` throws
+  from `Start` instead.)
+- **Snapshots** trigger when `(entries >= SnapshotEveryEntries || bytes >= SnapshotMinBytes) && bytes >= last snapshot size`
+  (entries and bytes counted since the last snapshot), so their cost is amortized O(1) per logged byte. They stay synchronous
+  until P3.
+- **Client router:** the same placement function; a cached leader per partition. Per status:
+  - `NotLeader(hint)`: switch to the hint; `NotLeader(0)`: the next replica in rank order.
+  - `Electing(RetryAfterMs, hint)`: switch to the hint (if any) and wait `RetryAfterMs`. A re-elected leader's fence answers
+    `Electing(HeartbeatIntervalMs, self)`; a dead or faulted replica answers `Electing(ElectionTimeoutMinMs, 0)`.
+  - `Pending`: resend that seq only, after `RetryAfterMs`.
+  - `Retry`: full replay of the key to the same target.
+  - `Failed` surfaces as `GrainCallException` (UTF-8 message); `Expired` as `GrainResultExpiredException`.
+  - A timeout or connection loss marks that host's partitions for full replay and tries the next replica.
+  - After a full round of the partition's replicas without progress it waits `RedirectBackoffMs` before the next attempt.
+  It raises `Failover` when a partition's leader changes. A timer confirms keys whose unconfirmed entries have been idle for
+  `DedupRetentionMs / 8`.
