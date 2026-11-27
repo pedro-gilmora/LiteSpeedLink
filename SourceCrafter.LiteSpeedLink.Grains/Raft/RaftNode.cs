@@ -35,8 +35,19 @@ public sealed class RaftNode
     // ronda recien creada nunca esta confirmada y el lider se retiraria en su primer latido.
     readonly long _quorumRounds;
 
-    // Reutilizados: calculo del commit y troceo de entries por envio.
-    readonly long[] _matchSorted;
+    // Lider: instante de envio t0 de las ultimas _quorumRounds rondas, en anillo indexado por ronda. Mientras es lider, la
+    // ronda confirmada por mayoria siempre esta en el anillo (CheckQuorum); si no, no alarga el lease.
+    readonly (long Round, long SentAt)[] _roundSentAt;
+
+    // Duracion del lease desde t0 (spec 6.3): reloj del lider lento frente a votantes rapidos, menos el margen.
+    readonly double _leaseSpan;
+
+    // Solo cuentan para el lease las rondas posteriores a esta: el relleno de _ackedRound en BecomeLeader no es una confirmacion.
+    long _leaseFromRound;
+    long _leaseEnd = long.MinValue;
+
+    // Reutilizados: ordenaciones (commit y lease) y troceo de entries por envio.
+    readonly long[] _sorted;
     readonly List<RaftEntry> _slice = new();
 
     int _votedFor;
@@ -74,6 +85,11 @@ public sealed class RaftNode
             throw new ArgumentException("Invalid election timeout range.", nameof(options));
         }
 
+        if (options.MaxDrift is < 0 or >= 1 || options.LeaseMarginMs < 0)
+        {
+            throw new ArgumentException("Invalid lease drift or margin.", nameof(options));
+        }
+
         _voters = new int[voters.Count];
         _self = -1;
         for (int i = 0; i < _voters.Length; i++)
@@ -101,8 +117,10 @@ public sealed class RaftNode
         _match = new long[_voters.Length];
         _matchFloor = new long[_voters.Length];
         _fencedIncarnation = new long[_voters.Length];
-        _matchSorted = new long[_voters.Length];
+        _sorted = new long[_voters.Length];
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / Math.Max(1, options.HeartbeatIntervalMs));
+        _roundSentAt = new (long, long)[_quorumRounds];
+        _leaseSpan = options.ElectionTimeoutMinMs * (1 - options.MaxDrift) / (1 + options.MaxDrift) - options.LeaseMarginMs;
         Log = log;
         Term = persisted.CurrentTerm;
         _votedFor = persisted.VotedFor;
@@ -137,6 +155,15 @@ public sealed class RaftNode
     public RaftLog Log { get; }
     public long CommitIndex { get; private set; }
     public long AppliedIndex { get; private set; }
+
+    /// <summary>
+    /// Fin del lease (exclusivo, truncado a ms): t0 de la ultima ronda confirmada por mayoria + la duracion de la spec 6.3.
+    /// <see cref="long.MinValue"/> sin lease; se borra al dejar de ser lider.
+    /// </summary>
+    public long LeaseEnd => _leaseEnd;
+
+    /// <summary>Solo el lider, y solo antes de <see cref="LeaseEnd"/>: protege lecturas y respuestas publicadas en <paramref name="now"/>.</summary>
+    public bool HasLease(long now) => Role == RaftRole.Leader && now < _leaseEnd;
 
     // Lider: mayor indice que el votante confirma tener (el propio LastIndex para si mismo).
     public long MatchIndexOf(int id)
@@ -259,7 +286,12 @@ public sealed class RaftNode
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
                 if (Role == RaftRole.Leader)
                 {
-                    _ackedRound[from] = Math.Max(_ackedRound[from], message.Round);
+                    if (message.Round > _ackedRound[from])
+                    {
+                        _ackedRound[from] = message.Round;
+                        ExtendLease();
+                    }
+
                     HandleAppendResponse(from, message);
                 }
 
@@ -538,11 +570,11 @@ public sealed class RaftNode
     {
         for (int i = 0; i < _voters.Length; i++)
         {
-            _matchSorted[i] = i == _self ? Log.LastIndex : _match[i];
+            _sorted[i] = i == _self ? Log.LastIndex : _match[i];
         }
 
-        Array.Sort(_matchSorted);
-        long n = _matchSorted[_voters.Length - _quorum];
+        Array.Sort(_sorted);
+        long n = _sorted[_voters.Length - _quorum];
         if (n > CommitIndex && Log.TryTerm(n, out long term) && term == Term)
         {
             CommitIndex = n;
@@ -560,6 +592,7 @@ public sealed class RaftNode
 
         Role = RaftRole.Follower;
         Leader = leader;
+        _leaseEnd = long.MinValue;
         ResetElectionDeadline(now);
     }
 
@@ -601,6 +634,8 @@ public sealed class RaftNode
         Role = RaftRole.Leader;
         Leader = Id;
         _leaderContactUntil = long.MinValue;
+        _leaseFromRound = _round;
+        _leaseEnd = long.MinValue;
         Array.Fill(_ackedRound, _round);
         Array.Fill(_next, Log.LastIndex + 1);
         Array.Clear(_match);
@@ -639,7 +674,10 @@ public sealed class RaftNode
             return;
         }
 
-        // Tarea 4: aqui se registra el instante de envio t0 de la ronda _round para el lease.
+        // Todo envio de esta ronda (latido, Propose o reenvio tras una respuesta) sale en t0 o despues: confirmarla prueba
+        // contacto posterior a t0. Con un solo votante la ronda ya es mayoria.
+        _roundSentAt[_round % _roundSentAt.Length] = (_round, now);
+        ExtendLease();
         _nextHeartbeat = now + _options.HeartbeatIntervalMs;
         for (int i = 0; i < _voters.Length; i++)
         {
@@ -701,6 +739,24 @@ public sealed class RaftNode
         }
 
         return heard >= _quorum;
+    }
+
+    // Lease desde el t0 de la mayor ronda confirmada por mayoria (el lider cuenta con la actual), nunca desde la llegada de la
+    // respuesta. Cuentan tambien los acks de pares en Recovering: el contacto les fija la stickiness y ademas no votan.
+    void ExtendLease()
+    {
+        for (int i = 0; i < _voters.Length; i++)
+        {
+            _sorted[i] = i == _self ? _round : _ackedRound[i];
+        }
+
+        Array.Sort(_sorted);
+        long round = _sorted[_voters.Length - _quorum];
+        var sent = _roundSentAt[round % _roundSentAt.Length];
+        if (round > _leaseFromRound && sent.Round == round)
+        {
+            _leaseEnd = Math.Max(_leaseEnd, (long)Math.Floor(sent.SentAt + _leaseSpan));
+        }
     }
 
     bool InLease(long now) => Role == RaftRole.Leader || now < _leaderContactUntil;
