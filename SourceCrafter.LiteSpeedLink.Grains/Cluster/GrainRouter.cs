@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Replication;
@@ -145,7 +146,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         return new ValueTask<ReadOnlyMemory<byte>>(token.CanBeCanceled ? task.WaitAsync(token) : task);
     }
 
-    // Tests: host lider cacheado de la particion, -1 si no se conoce.
+    /// <summary>Diagnostico: host lider cacheado de la particion, -1 si no se conoce.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
     public int CachedLeader(int partition)
     {
         lock (_gate) return _states[partition]?.Leader ?? -1;

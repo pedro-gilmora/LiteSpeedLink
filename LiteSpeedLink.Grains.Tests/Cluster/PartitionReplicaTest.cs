@@ -12,7 +12,7 @@ namespace LiteSpeedLink.Grains.Tests;
 [Collection("Cluster")]
 public class PartitionReplicaTest
 {
-    static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
+    static readonly TimeSpan Wait = ClusterTime.Of(TimeSpan.FromSeconds(10));
 
     static readonly GrainHandler<long, CounterState> Increment = (call, args, token) =>
     {
@@ -188,6 +188,46 @@ public class PartitionReplicaTest
         var (next, read) = await cluster.InvokeOnLeaderAsync(98, 3, 1, durable: true, ReadValue);
         next.Should().NotBe(leader);
         Decode(read.Result).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ArgsStayValidAfterEarlyCompletion()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new[] { new TaskCompletionSource<byte[]>(), new TaskCompletionSource<byte[]>() };
+        GrainHandler<long, CounterState> slow = async (call, args, token) =>
+        {
+            if (call.ClientId == 1)
+            {
+                entered.TrySetResult();
+                await gate.Task;
+            }
+
+            seen[call.ClientId - 1].TrySetResult(args.ToArray());
+            return default;
+        };
+
+        // El llamador cancela con el handler en curso y reutiliza su buffer: el handler, que lee despues, ve los bytes originales.
+        byte[] running = [1, 2, 3, 4];
+        using var cts = new CancellationTokenSource();
+        Task<GrainReply> cancelled = cluster[leader].InvokeAsync(new CallRequest<long>(1, 5, 1, 0, false), slow, running, cts.Token).AsTask();
+        await entered.Task.WaitAsync(Wait);
+        cts.Cancel();
+        await FluentActions.Awaiting(() => cancelled).Should().ThrowAsync<OperationCanceledException>();
+        running.AsSpan().Fill(0xFF);
+        gate.TrySetResult();
+        (await seen[0].Task.WaitAsync(Wait)).Should().Equal(1, 2, 3, 4);
+
+        // Cancelada antes de la admision: la copia se hace antes de que el llamador vea la cancelacion.
+        byte[] early = [5, 6, 7];
+        Task<GrainReply> abandoned = cluster[leader].InvokeAsync(new CallRequest<long>(2, 6, 1, 0, false), slow, early, new CancellationToken(true)).AsTask();
+        await FluentActions.Awaiting(() => abandoned).Should().ThrowAsync<OperationCanceledException>();
+        early.AsSpan().Fill(0xFF);
+        (await seen[1].Task.WaitAsync(Wait)).Should().Equal(5, 6, 7);
     }
 
     [Fact]

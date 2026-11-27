@@ -102,6 +102,12 @@ public sealed class GrainsHost : IAsyncDisposable
 
     internal long Now() => Clock?.Invoke() ?? Environment.TickCount64;
 
+    // Con RandomSeed, mezcla estable (no HashCode.Combine, que cambia en cada proceso) que incluye el host: las replicas de una
+    // particion no comparten secuencia de timeouts de eleccion (votos partidos en bucle).
+    internal Random ReplicaRandom(int unit, int partition) => _options.RandomSeed is int seed
+        ? new Random((int)StableHash.Mix(StableHash.Mix(StableHash.Mix((uint)seed, (uint)SelfIndex), (uint)unit), (uint)partition))
+        : new Random();
+
     public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(int unitId, GrainUnitOptions options, PartitionOptions partitionOptions)
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>

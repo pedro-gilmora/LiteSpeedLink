@@ -19,29 +19,49 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
 {
     static long[] KeysFor(int count, int round) => Enumerable.Range(0, count).Select(i => (long)i * 7919 + round * 104_729L).ToArray();
 
+    // Una semilla por ronda (base aleatoria, o GRAINS_E2E_SEED): timeouts de eleccion de las replicas y carga. Si la ronda falla se
+    // imprime para repetirla.
+    async Task RoundsAsync(Func<int, int, Task> body)
+    {
+        int baseSeed = int.TryParse(Environment.GetEnvironmentVariable("GRAINS_E2E_SEED"), out int fixedSeed) ? fixedSeed : Random.Shared.Next(1, 100_000);
+        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        {
+            int seed = baseSeed + round;
+            try
+            {
+                await body(round, seed);
+            }
+            catch
+            {
+                output.WriteLine($"round {round} FAILED with seed {seed} (rerun: GRAINS_E2E_SEED={baseSeed} GRAINS_E2E_ROUNDS={round + 1})");
+                throw;
+            }
+        }
+    }
+
     [Fact]
     public async Task ClusterServesCallsAcrossPartitions()
     {
-        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        await RoundsAsync(async (round, seed) =>
         {
-            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4);
+            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4, seed);
             long[] keys = KeysFor(64, round);
-            LoadRun load = cluster.StartLoad(keys, window: 4, callsPerKey: 8, seed: round + 1);
+            LoadRun load = cluster.StartLoad(keys, window: 4, callsPerKey: 8, seed: seed);
 
             await cluster.VerifyAsync(load);
             load.Issued.Should().BeGreaterThanOrEqualTo(2000);
             keys.Select(cluster.PartitionOf).Distinct().Count().Should().BeGreaterThan(32, "the keys spread over many partitions");
-            output.WriteLine($"round {round}: {load.Issued} calls in {load.Stopwatch.ElapsedMilliseconds} ms");
-        }
+            output.WriteLine($"round {round} (seed {seed}): {load.Issued} calls in {load.Stopwatch.ElapsedMilliseconds} ms");
+        });
     }
 
     [Fact]
     public async Task KillTheLeaderUnderLoad()
     {
-        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        await RoundsAsync(async (round, seed) =>
         {
-            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4);
-            LoadRun load = cluster.StartLoad(KeysFor(32, round), window: 4, durationMs: 3000, seed: round + 1);
+            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4, seed);
+            LoadRun load = cluster.StartLoad(KeysFor(32, round), window: 4, durationMs: 3000, seed: seed);
 
             await load.At(1000);
             int victim = cluster.MostLeadingHost();
@@ -52,21 +72,21 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
 
             await cluster.VerifyAsync(load);
             cluster.Failovers.Should().BeGreaterThan(0);
-            output.WriteLine($"round {round}: killed {victim}, {load.Issued} calls, {cluster.Failovers} failovers, {Reexecuted(cluster)} re-executions");
-        }
+            output.WriteLine($"round {round} (seed {seed}): killed {victim}, {load.Issued} calls, {cluster.Failovers} failovers, {Reexecuted(cluster)} re-executions");
+        });
     }
 
     [Fact]
     public async Task IsolatedLeaderStopsAnswering()
     {
         RaftOptions raft = Raft;
-        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        await RoundsAsync(async (round, seed) =>
         {
-            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4);
+            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4, seed);
             long[] keys = KeysFor(32, round);
             int[] touched = keys.Select(cluster.PartitionOf).Distinct().ToArray();
             // Solo inputs: un durable no comprometible bloquearia cada clave enseguida y nada llegaria al aislado cerca del fin del lease.
-            LoadRun load = cluster.StartLoad(keys, window: 2, seed: round + 1, durablePercent: 0);
+            LoadRun load = cluster.StartLoad(keys, window: 2, seed: seed, durablePercent: 0);
 
             await load.At(1000);
             int isolated = cluster.MostLeadingHost();
@@ -107,20 +127,20 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
             okAt.Should().Contain(ok => ok.Now >= isolatedAt, "inputs reach the isolated leader while its lease lasts (the probe is not vacuous)");
             okAt.Where(ok => ok.Now >= ok.LeaseEnd).Should().BeEmpty("no Ok is published at or after the node's lease end");
             okAt.Where(ok => ok.Now >= leaseBound).Should().BeEmpty("the isolated host's lease cannot outlive its last round before isolation");
-            output.WriteLine($"round {round}: routers moved off host {isolated} ({led.Length} partitions) in {movedMs} ms; {okAt.Count} Ok on it; {load.Issued} calls");
-        }
+            output.WriteLine($"round {round} (seed {seed}): routers moved off host {isolated} ({led.Length} partitions) in {movedMs} ms; {okAt.Count} Ok on it; {load.Issued} calls");
+        });
     }
 
     [Fact]
     public async Task RestartedHostRejoinsAsLearner()
     {
-        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        await RoundsAsync(async (round, seed) =>
         {
-            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4);
+            await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4, seed);
             long[] keys = KeysFor(32, round);
             int[] touched = keys.Select(cluster.PartitionOf).Distinct().ToArray();
             int watched = cluster.PartitionOf(keys[0]);
-            LoadRun load = cluster.StartLoad(keys, window: 2, seed: round + 1);
+            LoadRun load = cluster.StartLoad(keys, window: 2, seed: seed);
 
             await load.At(800);
             Eventually(() => cluster.LeadersOf(watched).Count == 1);
@@ -169,17 +189,17 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
 
             load.Stop();
             await cluster.VerifyAsync(load);
-            output.WriteLine($"round {round}: restarted {restarted}, {spy.Rejected} vote rejections, {granted} grants after catching up, leads {revived.LedPartitions}; {load.Issued} calls");
-        }
+            output.WriteLine($"round {round} (seed {seed}): restarted {restarted}, {spy.Rejected} vote rejections, {granted} grants after catching up, leads {revived.LedPartitions}; {load.Issued} calls");
+        });
     }
 
     [Fact]
     public async Task FiveHostsSurviveTwoKills()
     {
-        for (int round = 0; round < ClusterFixture.Rounds; round++)
+        await RoundsAsync(async (round, seed) =>
         {
-            await using var cluster = new ClusterFixture(hosts: 5, replicas: 5, routers: 4);
-            LoadRun load = cluster.StartLoad(KeysFor(32, round), window: 4, durationMs: 3000, seed: round + 1);
+            await using var cluster = new ClusterFixture(hosts: 5, replicas: 5, routers: 4, seed);
+            LoadRun load = cluster.StartLoad(KeysFor(32, round), window: 4, durationMs: 3000, seed: seed);
 
             await load.At(600);
             int first = cluster.MostLeadingHost();
@@ -196,8 +216,8 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
 
             await cluster.VerifyAsync(load);
             cluster.Failovers.Should().BeGreaterThan(0);
-            output.WriteLine($"round {round}: killed {first} then {second}, {load.Issued} calls, {cluster.Failovers} failovers, {Reexecuted(cluster)} re-executions");
-        }
+            output.WriteLine($"round {round} (seed {seed}): killed {first} then {second}, {load.Issued} calls, {cluster.Failovers} failovers, {Reexecuted(cluster)} re-executions");
+        });
     }
 
     // Ejecuciones de mas (lideres depuestos cuyo resultado no se comprometio, o repeticiones fenceadas): legitimas, solo informativas.

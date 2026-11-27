@@ -83,8 +83,9 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
     readonly GrainUnit<long, LongCodec, LedgerState, LedgerCodec>?[] _units;
     int _failovers;
 
-    public ClusterFixture(int hosts, int replicas, int routers)
+    public ClusterFixture(int hosts, int replicas, int routers, int? seed = null)
     {
+        Seed = seed;
         Topology = new GrainTopology(1, Enumerable.Range(0, hosts).Select(i => new GrainHostInfo($"host-{i}", null)).ToArray());
         _unitOptions = new GrainUnitOptions { Replicas = replicas };
         Stores = Enumerable.Range(0, hosts).Select(_ => new MemoryRaftStateStore()).ToArray();
@@ -107,6 +108,9 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
     }
 
     public static int Rounds => int.TryParse(Environment.GetEnvironmentVariable("GRAINS_E2E_ROUNDS"), out int rounds) && rounds > 0 ? rounds : 1;
+
+    // Semilla de los timeouts de eleccion de todas las replicas (GrainsHostOptions.RandomSeed); null = aleatoria.
+    public int? Seed { get; }
 
     public InMemoryNetwork Network { get; } = new();
 
@@ -140,7 +144,8 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
         return unit.InvokeAsync(request, Handler, args, token);
     }
 
-    // Muerte: el conector deja de verlo, la red tira sus envios y el host se libera (su memoria se pierde; el almacen queda).
+    // Muerte: el conector deja de verlo, la red tira sus envios y el host se libera (su memoria se pierde; el almacen queda sin lo
+    // staged que no llego a commit).
     public async Task KillAsync(int index)
     {
         GrainsHost host = Host(index) ?? throw new InvalidOperationException($"Host {index} is already down.");
@@ -148,6 +153,7 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
         Volatile.Write(ref _hosts[index], null);
         Network.Kill(index);
         await host.DisposeAsync();
+        Stores[index].Crash();
     }
 
     // Reinicio con perdida de memoria: GrainsHost nuevo sobre el mismo almacen; el transporte puede envolverse (espias).
@@ -158,14 +164,15 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
             throw new InvalidOperationException($"Host {index} is alive.");
         }
 
+        Stores[index].Crash();
         return StartHost(index, transport, revive: true);
     }
 
     GrainsHost StartHost(int index, Func<IRaftTransport, IRaftTransport>? transport, bool revive = false)
     {
         IRaftTransport wire = Network.Transport(index);
-        var host = new GrainsHost(Topology, index, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs }, ClusterTestKit.Raft,
-            Stores[index], transport?.Invoke(wire) ?? wire);
+        var options = new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs, RandomSeed = Seed };
+        var host = new GrainsHost(Topology, index, options, ClusterTestKit.Raft, Stores[index], transport?.Invoke(wire) ?? wire);
         var unit = host.AddUnit<long, LongCodec, LedgerState, LedgerCodec>(Unit, _unitOptions, new PartitionOptions());
         if (revive)
         {
@@ -219,7 +226,9 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
     /// </summary>
     public async Task VerifyAsync(LoadRun load, int timeoutMs = 30_000)
     {
-        await load.Completion.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs));
+        // Eventually ya escala su plazo; las demas esperas usan el escalado aqui.
+        int scaledMs = ClusterTime.Ms(timeoutMs);
+        await load.Completion.WaitAsync(TimeSpan.FromMilliseconds(scaledMs));
         load.Errors.Should().BeEmpty("every call completes Ok");
 
         ClusterTestKit.Eventually(() => load.Keys.All(key => Routers.All(router => router.Buffered(key) == 0)), timeoutMs);
@@ -253,7 +262,7 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
                 }
             }
 
-            (LedgerState state, long[] watermarks) = await ReadCommittedAsync(key, last, timeoutMs);
+            (LedgerState state, long[] watermarks) = await ReadCommittedAsync(key, last, scaledMs);
             watermarks.Should().Equal(last, $"key {key}: every issued seq is committed and nothing beyond");
             state.Count.Should().Be(count, $"key {key}: committed count equals the sum of the successful adds");
             state.Ledger.Should().Be(ledger, $"key {key}: each (client, seq) is applied exactly once");

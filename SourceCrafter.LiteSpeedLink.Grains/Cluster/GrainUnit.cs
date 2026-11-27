@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
 
@@ -87,7 +89,8 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
     public int LiveReplicas => Volatile.Read(ref _live);
 
-    // Diagnostico: particiones cuya replica local se cree lider ahora mismo.
+    /// <summary>Diagnostico: particiones cuya replica local se cree lider ahora mismo.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
     public int LedPartitions
     {
         get
@@ -112,13 +115,19 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     // Particion muerta en este host por exceso de reconstrucciones.
     public bool IsDead(int partition) => Volatile.Read(ref _dead[partition]);
 
-    // Diagnostico: la replica viva de la particion, o null si no se ha creado, esta muerta o el host esta cerrado.
+    /// <summary>Diagnostico: la replica viva de la particion, o null si no se ha creado, esta muerta o el host esta cerrado.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
     public PartitionReplica<TKey, TCodec, TState, TStateCodec>? Replica(int partition) => Volatile.Read(ref _replicas[partition]);
 
     /// <summary>
     /// Calcula la particion y entrega la llamada a su replica (creandola si hace falta). Un host que no es replica, cerrado o sin
     /// arrancar responde NotLeader(0); una particion muerta, Electing(ElectionTimeoutMinMs).
     /// </summary>
+    /// <remarks>
+    /// <paramref name="args"/> se presta solo hasta que la tarea devuelta completa; la replica copia los args cuando el handler puede
+    /// sobrevivir a esa tarea (cancelacion, fence, fallo o cierre). Ver
+    /// <see cref="PartitionReplica{TKey, TCodec, TState, TStateCodec}.InvokeAsync"/>.
+    /// </remarks>
     public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
     {
         int partition = PartitionOf(request.Key);
@@ -246,7 +255,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
             Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
-            incarnation);
+            incarnation, _host.ReplicaRandom(Unit, partition));
         _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
         return replica;

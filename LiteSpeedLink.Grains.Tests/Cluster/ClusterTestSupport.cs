@@ -1,4 +1,22 @@
+using System.Globalization;
+
 namespace LiteSpeedLink.Grains.Tests;
+
+// Escala de plazos para CI lento: GRAINS_TEST_TIME_SCALE (1.0 por defecto; > 0) multiplica solo las cotas superiores de los tests
+// de Cluster: plazos de Eventually (incluida la cota de 1.8 s para salir del lider aislado en IsolatedLeaderStopsAnswering), de
+// VerifyAsync, de InvokeOnLeaderAsync y de espera de respuestas. No toca los tiempos de Raft ni la ventana del lease, que el test
+// verifica como propiedad.
+public static class ClusterTime
+{
+    public static double Scale { get; } =
+        double.TryParse(Environment.GetEnvironmentVariable("GRAINS_TEST_TIME_SCALE"), NumberStyles.Float, CultureInfo.InvariantCulture, out double scale) && scale > 0
+            ? scale
+            : 1.0;
+
+    public static int Ms(int ms) => (int)Math.Ceiling(ms * Scale);
+
+    public static TimeSpan Of(TimeSpan span) => span * Scale;
+}
 
 // Tests de cluster con hilos y temporizadores reales: una sola coleccion, sin paralelizar.
 [CollectionDefinition("Cluster", DisableParallelization = true)]

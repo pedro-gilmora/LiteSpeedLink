@@ -206,7 +206,7 @@ public class GrainsHostTest
             await h.DisposeAsync();
         }
 
-        GrainReply reply = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        GrainReply reply = await pending.WaitAsync(ClusterTime.Of(TimeSpan.FromSeconds(10)));
         reply.Status.Should().Be(CallStatus.NotLeader);
         GrainReply after = await cluster.Units[host].InvokeAsync(new CallRequest<long>(7, Key, 3, 2, true), Increment, default, default);
         after.Status.Should().Be(CallStatus.NotLeader);
@@ -237,7 +237,7 @@ public class GrainsHostTest
         var (_, ok) = await cluster.InvokeUntilOkAsync(2, key, 1, durable: true, Increment);
         ok.Status.Should().Be(CallStatus.Ok, "the two healthy hosts are a majority");
         Eventually(() => host.Fault is not null);
-        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Status.Should().Be(CallStatus.NotLeader, "the fault completes pending calls");
+        (await pending.WaitAsync(ClusterTime.Of(TimeSpan.FromSeconds(10)))).Status.Should().Be(CallStatus.NotLeader, "the fault completes pending calls");
 
         // Fail-stop: un solo commit fallido (sin reintentos), sin mas tramas ni Tick, y NotLeader(0) para las llamadas.
         long frames = host.FramesSent;
@@ -336,7 +336,7 @@ public class GrainsHostTest
         };
 
         int host = 0;
-        long deadline = Environment.TickCount64 + 10_000;
+        long deadline = Environment.TickCount64 + ClusterTime.Ms(10_000);
         while (Environment.TickCount64 < deadline)
         {
             Task<GrainReply> call = cluster.Units[host].InvokeAsync(request, gated, default, default).AsTask();
@@ -548,7 +548,7 @@ public sealed class HostTestCluster : IAsyncDisposable
     public async Task<(int Host, GrainReply Reply)> InvokeUntilOkAsync(
         ulong client, long key, long seq, bool durable, GrainHandler<long, CounterState> handler, int timeoutMs = 15_000)
     {
-        long deadline = Environment.TickCount64 + timeoutMs;
+        long deadline = Environment.TickCount64 + ClusterTime.Ms(timeoutMs);
         int host = 0;
         while (Environment.TickCount64 < deadline)
         {

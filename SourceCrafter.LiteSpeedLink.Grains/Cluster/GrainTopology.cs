@@ -41,6 +41,9 @@ public sealed class GrainTopology
         return value.ToLowerInvariant();
     }
 
+    /// <summary>
+    /// Version de la lista de hosts. En P2c2 un par o un cliente configurado con otro epoch se rechaza; en P2c1 no se usa.
+    /// </summary>
     public long Epoch { get; }
 
     public IReadOnlyList<GrainHostInfo> Hosts => _hosts;

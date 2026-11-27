@@ -4,6 +4,7 @@ public sealed class GrainUnitOptions
 {
     public int Partitions { get; init; } = 1024;
 
-    // Votantes por particion: impar y >= 3 (RaftNode); Replicas = 1 es el camino de un solo host de P1.
+    // Votantes por particion: impar y >= 3 (y <= hosts de la topologia). Replicas = 1 no existe en este runtime: un solo host es el
+    // camino de P1 (GrainTable), sin Raft.
     public int Replicas { get; init; } = 3;
 }

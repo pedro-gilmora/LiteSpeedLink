@@ -1,4 +1,6 @@
-namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+
+namespace LiteSpeedLink.Grains.Tests;
 
 /// <summary>
 /// Red en memoria para tests de cluster: entrega asincrona en el thread pool (cada trama se copia al enviar). Cortes, aislamiento y

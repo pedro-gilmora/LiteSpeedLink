@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -64,9 +65,10 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     volatile bool _recovering;
 
     // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
+    // random: fuente de los timeouts de eleccion del nodo (con semilla, reproducible); null = new Random().
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
-        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0)
+        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
@@ -80,7 +82,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         {
             incarnation = store.NextIncarnation();
         }
-        _node = new RaftNode(selfId, voters, raft, new Random(), persisted, new RaftLog(), _clock(), incarnation);
+        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, new RaftLog(), _clock(), incarnation);
         _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
         _inboxWork = new InboxWork(this);
@@ -103,11 +105,18 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     public event Action<Exception>? Faulted;
 
-    // Solo para tests: se invoca en el executor al cerrar cada lote; si lanza, la replica cae como con cualquier fallo interno.
+    /// <summary>
+    /// Testing only (solo para tests): se invoca en el executor al cerrar cada lote; si lanza, la replica cae como con cualquier
+    /// fallo interno.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
     public Action? FaultInjection { get; set; }
 
-    // Solo para tests: se invoca en el executor con cada respuesta de admision o publicacion, el reloj de la replica con el que se
-    // decidio (el del filtro del lease) y el fin del lease del nodo en ese instante. Si lanza, la replica cae.
+    /// <summary>
+    /// Testing only (solo para tests): se invoca en el executor con cada respuesta de admision o publicacion, el reloj de la replica
+    /// con el que se decidio (el del filtro del lease) y el fin del lease del nodo en ese instante. Si lanza, la replica cae.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
     public Action<GrainReply, long, long>? ReplyHook
     {
         get => Volatile.Read(ref _replyHook);
@@ -117,6 +126,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     Action<GrainReply, long, long>? _replyHook;
 
     /// <summary>Diagnostico: lee el estado comprometido de la replica en su executor (el unico hilo que toca la maquina).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
     public Task<T> ReadStateAsync<T>(Func<PartitionState<TKey, TCodec>, T> read)
     {
         ArgumentNullException.ThrowIfNull(read);
@@ -128,13 +138,32 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     /// <summary>
     /// Admite y, si toca, ejecuta la llamada. Cancelar <paramref name="token"/> solo abandona la espera: la llamada sigue y publica.
     /// </summary>
+    /// <remarks>
+    /// <paramref name="args"/> se presta solo hasta que la tarea devuelta completa. El handler puede seguir corriendo despues
+    /// (cancelacion del llamador, fence por cambio de termino, fallo o cierre de la replica), asi que la replica copia los args una
+    /// vez en la admision cuando la llamada se ejecutara (Execute o Parked); las admisiones que solo responden no copian. Si el
+    /// llamador cancela antes de la admision, la copia se hace antes de que la tarea devuelta complete.
+    /// </remarks>
     public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(handler);
         var pending = new Pending(this, request, handler, args);
         _executor.Post(pending);
-        Task<GrainReply> task = pending.Task;
-        return new ValueTask<GrainReply>(token.CanBeCanceled ? task.WaitAsync(token) : task);
+        return token.CanBeCanceled ? WaitAsync(pending, token) : new ValueTask<GrainReply>(pending.Task);
+    }
+
+    static async ValueTask<GrainReply> WaitAsync(Pending pending, CancellationToken token)
+    {
+        try
+        {
+            return await pending.Task.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // El llamador recupera su buffer al ver la cancelacion: si aun no hubo admision, la copia se hace ahora.
+            pending.OwnArgs();
+            throw;
+        }
     }
 
     public void Deliver(RaftMessage message)
@@ -310,10 +339,12 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             switch (admission.Kind)
             {
                 case AdmissionKind.Execute:
+                    pending.OwnArgs();
                     _pending.Add(admission.Ticket, pending);
                     Enqueue(pending, admission);
                     break;
                 case AdmissionKind.Parked:
+                    pending.OwnArgs();
                     pending.Ticket = admission.Ticket;
                     _pending.Add(admission.Ticket, pending);
                     break;
@@ -519,7 +550,19 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         public bool Failed;
         bool _ran;
 
+        // Copia propia de los args; el handler solo ve esta. La hace la admision (executor) o la cancelacion del llamador, lo
+        // primero que llegue: ambas copian mientras el buffer prestado aun es valido.
+        byte[]? _args;
+
         public void Complete(in GrainReply reply) => TrySetResult(reply);
+
+        public void OwnArgs()
+        {
+            if (Volatile.Read(ref _args) is null)
+            {
+                Interlocked.CompareExchange(ref _args, args.ToArray(), null);
+            }
+        }
 
         // Primero admision; tras el handler, su fin. El Post del handler publica _ran y el resultado al executor.
         public void Run()
@@ -540,7 +583,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             ValueTask<ReadOnlyMemory<byte>> task;
             try
             {
-                task = handler(Call!, args, owner._lifetime.Token);
+                task = handler(Call!, Volatile.Read(ref _args), owner._lifetime.Token);
             }
             catch (Exception ex)
             {

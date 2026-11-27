@@ -20,9 +20,10 @@ public static class ClusterTestKit
         LeaseMarginMs = 20,
     };
 
-    // Sondea hasta que la condicion se cumple o vence el plazo; nunca una espera fija.
+    // Sondea hasta que la condicion se cumple o vence el plazo (escalado por ClusterTime); nunca una espera fija.
     public static void Eventually(Func<bool> condition, int timeoutMs = 10_000)
     {
+        timeoutMs = ClusterTime.Ms(timeoutMs);
         long deadline = Environment.TickCount64 + timeoutMs;
         while (!condition())
         {
@@ -198,7 +199,7 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
     public async Task<(int Id, GrainReply Reply)> InvokeOnLeaderAsync(
         ulong client, TKey key, long seq, bool durable, GrainHandler<TKey, CounterState> handler, int timeoutMs = 10_000)
     {
-        long deadline = Environment.TickCount64 + timeoutMs;
+        long deadline = Environment.TickCount64 + ClusterTime.Ms(timeoutMs);
         int probe = 0;
         while (Environment.TickCount64 < deadline)
         {
