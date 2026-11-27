@@ -15,11 +15,12 @@ public sealed record GrainSimulationSettings(
     public bool ShortRetention => Seed % 3 == 2;
 }
 
-// StatedLimit: repeticiones mas viejas que DedupRetentionMs (limite declarado en la spec §8), con la primera como evidencia.
+// StatedLimit: repeticiones mas viejas que DedupRetentionMs (limite declarado en la spec §8), con la primera como evidencia;
+// ExpiredResults cuenta las que respondieron Expired.
 public sealed record GrainSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
     long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
-    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence);
+    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults);
 
 /// <summary>
 /// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
@@ -81,6 +82,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
     long _calls, _observed, _replays, _confirms, _timeouts, _rebaselines, _gapRetries, _pendings, _failedCalls, _durableReplies;
     long _statedLimit;
     string? _statedLimitEvidence;
+
+    // Parte de _statedLimit: [Durable] repetidos que respondieron Expired.
+    long _expiredResults;
     int _installs;
 
     public GrainSimulation(GrainSimulationSettings settings)
@@ -120,7 +124,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         var r = _sim.Run();
         return new GrainSimulationResult(
             r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
-            _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence);
+            _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults);
     }
 
     public long Identity(RaftEntry entry)
@@ -835,11 +839,18 @@ public sealed class GrainSimulation : IRaftSimulationApp
                         + $"{reply.Status} {Convert.ToHexString(reply.Result.Span)}, the stream holds "
                         + (found ? $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}" : "nothing");
 
-                    // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima.
-                    if (!found || (expired && !durable) || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
+                    // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima. Expired solo
+                    // para un [Durable] y siempre sin resultado.
+                    if (!found || (expired && (!durable || !reply.Result.IsEmpty))
+                        || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
                     {
                         _sim.Fail(evidence);
                         return;
+                    }
+
+                    if (expired)
+                    {
+                        _expiredResults++;
                     }
 
                     AcceptStatedLimit($"{(expired ? "expired" : "lost")} result: {evidence}" + Expiry(client.Index, reply.Key));

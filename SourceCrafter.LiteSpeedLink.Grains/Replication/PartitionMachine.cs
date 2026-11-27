@@ -249,37 +249,43 @@ public sealed class PartitionMachine<TKey, TCodec>
             return;
         }
 
+        // Si Serialize lanza, lo ya propuesto sale de _stagedOrder igualmente: _staged y _stagedOrder siguen casando.
         int proposed = 0;
-        for (; proposed < _stagedOrder.Count; proposed++)
+        try
         {
-            TKey key = _stagedOrder[proposed];
-            Batch batch = _staged[key];
-
-            // Una vez por clave marcada: si Propose se niega, los bytes esperan al re-Flush salvo que otro Record la vuelva a marcar.
-            if (batch.Serialize)
+            for (; proposed < _stagedOrder.Count; proposed++)
             {
-                batch.State = _stateSource!.Serialize(key);
-                batch.Serialize = false;
-            }
+                TKey key = _stagedOrder[proposed];
+                Batch batch = _staged[key];
 
-            var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
-            _writer.ResetWrittenCount();
-            KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
-            if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
-            {
-                _pushedBack = true;
-                break;
-            }
+                // Una vez por clave marcada: si Propose se niega, los bytes esperan al re-Flush salvo que otro Record la vuelva a marcar.
+                if (batch.Serialize)
+                {
+                    batch.State = _stateSource!.Serialize(key);
+                    batch.Serialize = false;
+                }
 
-            _staged.Remove(key);
-            batch.Reset();
-            _batchPool.Push(batch);
+                var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
+                _writer.ResetWrittenCount();
+                KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
+                if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
+                {
+                    _pushedBack = true;
+                    break;
+                }
+
+                _staged.Remove(key);
+                batch.Reset();
+                _batchPool.Push(batch);
+            }
         }
-
-        _stagedOrder.RemoveRange(0, proposed);
-        if (_stagedOrder.Count == 0)
+        finally
         {
-            _pushedBack = false;
+            _stagedOrder.RemoveRange(0, proposed);
+            if (_stagedOrder.Count == 0)
+            {
+                _pushedBack = false;
+            }
         }
 
         Node.Replicate(now);

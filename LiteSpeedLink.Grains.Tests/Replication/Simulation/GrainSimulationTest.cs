@@ -74,7 +74,8 @@ public class GrainSimulationTest(ITestOutputHelper output)
             + $"{results.Sum(r => r.GapRetries)}, pendings {results.Sum(r => r.Pendings)}, failed calls {results.Sum(r => r.FailedCalls)}, "
             + $"durable replies {results.Sum(r => r.DurableReplies)}, restarts {results.Sum(r => r.Restarts)}, snapshots installed "
             + $"{results.Sum(r => r.SnapshotsInstalled)}, min calls per seed {results.Min(r => r.Calls)}; stated limit "
-            + $"{results.Sum(r => r.StatedLimit)} in {results.Count(r => r.StatedLimit > 0)} seeds, first: "
+            + $"{results.Sum(r => r.StatedLimit)} in {results.Count(r => r.StatedLimit > 0)} seeds (expired result "
+            + $"{results.Sum(r => r.ExpiredResults)}), first: "
             + $"{results.FirstOrDefault(r => r.StatedLimitEvidence is not null)?.StatedLimitEvidence ?? "none"}");
         return results;
     }

@@ -594,9 +594,11 @@ public class PartitionMachineTest
     {
         public int Calls;
         public byte Next = 0xA0;
+        public long ThrowFor = -1;
 
         public ReadOnlyMemory<byte> Serialize(long key)
         {
+            if (key == ThrowFor) throw new InvalidDataException("serialize");
             Calls++;
             return new byte[] { (byte)key, Next++ };
         }
@@ -631,17 +633,83 @@ public class PartitionMachineTest
         c.Drain(l);
         node.Log.LastIndex.Should().Be(afterFirst + 1);
         source.Calls.Should().Be(2);
+        c.Run(500);
+
+        // Un Record de fuente sobre una clave ya devuelta por Propose la vuelve a marcar: el re-Flush de Advance la serializa de nuevo.
+        c[l].Record(c.Admit(l, 1, 3, 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        long afterThird = node.Log.LastIndex;
+        c[l].Record(c.Admit(l, 1, 4, 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        node.Log.LastIndex.Should().Be(afterThird);
+        source.Calls.Should().Be(4);
+        c[l].Record(c.Admit(l, 1, 4, 2, ack: 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c.Drain(l);
+        node.Log.LastIndex.Should().Be(afterThird + 1);
+        source.Calls.Should().Be(5);
+        c.Run(500);
+
+        // Fuente y luego explicito: gana el explicito (una marca pegajosa serializaria).
+        c[l].Record(c.Admit(l, 1, 5, 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c.Record(l, c.Admit(l, 1, 5, 2, ack: 1).Ticket, state: [55]).Should().BeTrue();
+        c.Flush(l);
+        source.Calls.Should().Be(5);
+        c.Run(500);
+
+        // Un fallo conserva sus mutaciones: tambien marca la clave.
+        c[l].Record(c.Admit(l, 1, 6, 1).Ticket, new byte[] { 0xEE }, true, c.Now(l)).Should().BeTrue();
+        c.Flush(l);
+        source.Calls.Should().Be(6);
 
         c.Run(500);
-        source.Calls.Should().Be(2);
+        source.Calls.Should().Be(6);
         foreach (var machine in c.Machines)
         {
             machine.State.TryGetState(1, out var state1).Should().BeTrue();
             state1.ToArray().Should().Equal(1, 0xA0);
             machine.State.TryGetState(2, out var state2).Should().BeTrue();
             state2.ToArray().Should().Equal(2, 0xA1);
+            machine.State.TryGetState(3, out var state3).Should().BeTrue();
+            state3.ToArray().Should().Equal(3, 0xA2);
+            machine.State.TryGetState(4, out var state4).Should().BeTrue();
+            state4.ToArray().Should().Equal(4, 0xA4);
+            machine.State.TryGetState(5, out var state5).Should().BeTrue();
+            state5.ToArray().Should().Equal(55);
+            machine.State.TryGetState(6, out var state6).Should().BeTrue();
+            state6.ToArray().Should().Equal(6, 0xA5);
             machine.State.Watermark(1, 1).Should().Be(5);
             machine.State.Watermark(1, 2).Should().Be(2);
+            machine.State.Watermark(1, 4).Should().Be(2);
+            machine.State.TryGetOutcome(1, 6, 1, out bool failed, out _).Should().BeTrue();
+            failed.Should().BeTrue();
+        }
+    }
+
+    [Fact]
+    public void SerializeFaultLeavesFlushConsistent()
+    {
+        var source = new CountingSource { ThrowFor = 2 };
+        var c = new PartitionTestCluster(source: source);
+        int l = c.WaitForReadyLeader();
+        var node = c[l].Node;
+        c[l].Record(c.Admit(l, 1, 1, 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c[l].Record(c.Admit(l, 1, 2, 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        long before = node.Log.LastIndex;
+
+        c[l].Invoking(m => m.Flush(c.Now(l))).Should().Throw<InvalidDataException>();
+        node.Log.LastIndex.Should().Be(before + 1);
+
+        // La clave 1 ya propuesta no se repite; la 2 sigue preparada y marcada.
+        source.ThrowFor = -1;
+        c.Flush(l);
+        node.Log.LastIndex.Should().Be(before + 2);
+        c.Run(500);
+        foreach (var machine in c.Machines)
+        {
+            machine.State.TryGetState(1, out var state1).Should().BeTrue();
+            state1.ToArray().Should().Equal(1, 0xA0);
+            machine.State.TryGetState(2, out var state2).Should().BeTrue();
+            state2.ToArray().Should().Equal(2, 0xA1);
         }
     }
 
@@ -721,6 +789,11 @@ public class PartitionMachineTest
         RaftSnapshot first = node.Log.Snapshot!;
         first.Data.Length.Should().BeGreaterThan(64 * 1024);
 
+        // Maquina nueva sobre el mismo nodo (reinicio con el log conservado): el tamano del ultimo snapshot sale del log; sin eso
+        // compactaria a las 10 entradas.
+        node.AppliedIndex.Should().Be(first.LastIndex);
+        c.Machines[l - 1] = new PartitionMachine<long, LongCodec>(node, c.Options);
+
         long since = 0, last = 0;
         int count = 0;
         while (node.Log.Snapshot == first)
@@ -734,6 +807,20 @@ public class PartitionMachineTest
         count.Should().BeGreaterThan(10 * 10);
         since.Should().BeGreaterThanOrEqualTo(first.Data.Length);
         (since - last).Should().BeLessThan(first.Data.Length);
+    }
+
+    [Fact]
+    public void SnapshotMinBytesTriggersBeforeEntryCount()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { SnapshotEveryEntries = 1000, SnapshotMinBytes = 4096 });
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: [1]).Should().BeTrue();
+        c.Flush(l);
+        c[l].Node.Log.Snapshot.Should().BeNull();
+
+        c.Record(l, c.Admit(l, 1, 2, 1).Ticket, state: new byte[8192]).Should().BeTrue();
+        c.Flush(l);
+        c[l].Node.Log.Snapshot.Should().NotBeNull();
     }
 
     [Fact]
