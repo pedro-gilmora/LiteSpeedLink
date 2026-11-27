@@ -158,7 +158,7 @@ public class GrainClientSessionTest
         // Duplicate del servidor con el resultado guardado: cierra el prefijo y vacia el buffer.
         session.OnReply(1, 2, CallStatus.Ok, 3);
         session.Buffered(1).Should().Be(0);
-        session.HasUncovered(1).Should().BeFalse();
+        session.HasUnconfirmed(1).Should().BeFalse();
     }
 
     [Fact]
@@ -255,18 +255,41 @@ public class GrainClientSessionTest
     {
         var session = new GrainClientSession<long>(Client);
         session.Next(1, false, Payload(1));
-        session.Next(1, false, Payload(2));
         session.OnReply(1, 1, CallStatus.Ok, 0);
-        session.HasUncovered(1).Should().BeTrue();
+        session.HasUnconfirmed(1).Should().BeTrue();
 
         session.RequestConfirm(1);
         session.NeedsReplay(1).Should().BeTrue();
         var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
         session.TakeReplay(1, replay);
-        replay.Select(r => r.Request.Seq).Should().Equal(1, 2);
+        replay.Select(r => r.Request.Seq).Should().Equal(1);
 
         // Duplicate con watermark 1: el input queda cubierto y deja de necesitar confirmacion.
         session.OnReply(1, 1, CallStatus.Ok, 1);
-        session.HasUncovered(1).Should().BeFalse();
+        session.HasUnconfirmed(1).Should().BeFalse();
+    }
+
+    // Simulacion de grains (voters=3 seed=2, voters=5 seed=20): el reply del input 2 se pierde y un reply posterior lo cubre. Si la
+    // confirmacion no lo incluye, su siguiente intento llega tras la retencion y el input se re-aplica.
+    [Fact]
+    public void UnreceivedEntriesNeedConfirmation()
+    {
+        var session = new GrainClientSession<long>(Client);
+        for (byte i = 1; i <= 3; i++) session.Next(1, false, Payload(i));
+        session.OnReply(1, 1, CallStatus.Ok, 1);
+        session.OnReply(1, 3, CallStatus.Ok, 3);
+        session.HasUnconfirmed(1).Should().BeTrue("seq 2 is covered but its reply never arrived");
+
+        session.RequestConfirm(1);
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(2);
+
+        session.OnReply(1, 2, CallStatus.Ok, 3);
+        session.HasUnconfirmed(1).Should().BeFalse();
+
+        // Tambien uno sin respuesta por encima del watermark.
+        session.Next(1, false, Payload(4));
+        session.HasUnconfirmed(1).Should().BeTrue();
     }
 }

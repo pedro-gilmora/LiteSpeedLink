@@ -106,20 +106,21 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         foreach (KeyChannel channel in _channels.Values) channel.FullReplay = true;
     }
 
-    // Pide repetir todo lo bufferado de la clave (incluidos los recibidos no cubiertos) para que el servidor confirme su watermark.
+    // Pide repetir todo lo bufferado de la clave (sin respuesta o recibido sin cubrir) para que el servidor lo confirme.
     public void RequestConfirm(TKey key)
     {
         if (_channels.TryGetValue(key, out KeyChannel? channel)) channel.FullReplay = true;
     }
 
-    // El host debe repetir estos entries dentro de DedupRetentionMs/4 de inactividad: el servidor responde Duplicate con el
-    // watermark. Si no, la expiracion del dedup re-baselinea y re-aplica la cola de inputs.
-    public bool HasUncovered(TKey key)
+    // Hay entries sin confirmar: sin respuesta propia, o recibidos por encima del watermark. El host debe repetirlos
+    // (RequestConfirm) dentro de DedupRetentionMs/4 de inactividad de la clave: el servidor responde Duplicate con el resultado
+    // guardado y el watermark. Si no, la expiracion del dedup re-baselinea por el ack y re-aplica esos seqs.
+    public bool HasUnconfirmed(TKey key)
     {
         if (!_channels.TryGetValue(key, out KeyChannel? channel)) return false;
 
-        for (int i = FirstUncovered(channel); i < channel.Buffer.Count; i++)
-            if (channel.Buffer[i].Received) return true;
+        foreach (Entry entry in channel.Buffer)
+            if (!entry.Received || entry.Request.Seq > channel.Watermark) return true;
         return false;
     }
 
@@ -152,8 +153,4 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     private static bool IsBuffered(KeyChannel channel, long seq) => seq > channel.Dropped && seq <= channel.Last;
 
     private static int Index(KeyChannel channel, long seq) => (int)(seq - channel.Dropped - 1);
-
-    // Primer indice del buffer con seq > watermark. Un watermark por encima de lo asignado es un error del servidor: todo cubierto.
-    private static int FirstUncovered(KeyChannel channel) =>
-        (int)Math.Min(Math.Max(0, channel.Watermark - channel.Dropped), channel.Buffer.Count);
 }
