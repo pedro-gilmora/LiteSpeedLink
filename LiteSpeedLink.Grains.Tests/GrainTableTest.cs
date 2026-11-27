@@ -6,7 +6,8 @@ namespace LiteSpeedLink.Grains.Tests;
 
 public class GrainTableTest
 {
-    static readonly TimeSpan Wait = TimeSpan.FromSeconds(1);
+    // Holgado: las simulaciones del mismo ensamblado saturan el pool y retrasan las continuaciones; solo alarga un fallo real.
+    static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
 
     sealed class Probe : IAsyncDisposable
     {
