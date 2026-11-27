@@ -1,0 +1,890 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+// LoadUntilMs: desde ahi los clientes no emiten llamadas nuevas (repeticiones y confirmaciones siguen).
+// ShortRetention (una de cada tres semillas): DedupRetentionMs corto y clientes inactivos mas tiempo que el, para ejercitar la
+// expiracion, el baseline por ClientAck y la confirmacion de lo no confirmado.
+public sealed record GrainSimulationSettings(
+    int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, long LoadUntilMs = long.MaxValue)
+{
+    public bool ShortRetention => Seed % 3 == 2;
+}
+
+// StatedLimit: repeticiones mas viejas que DedupRetentionMs (limite declarado en la spec §8), con la primera como evidencia.
+public sealed record GrainSimulationResult(
+    string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
+    long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
+    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence);
+
+/// <summary>
+/// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
+/// por nodo, tres clientes con <see cref="GrainClientSession{TKey}"/> en hosts que nunca caen y un handler determinista cuyo
+/// estado por clave es (count, hash). Comprueba los invariantes 1-5 de la spec §9 tras cada evento.
+/// <para>
+/// Limite declarado (spec §8): una repeticion mas vieja que DedupRetentionMs ya no se deduplica (se re-ejecuta, o un [Durable]
+/// pierde su resultado guardado). Solo se acepta, contada en StatedLimit, si el registro del par expiro despues de aplicarse ese
+/// seq; el tiempo de log que mide la expiracion se comprueba contra el real. Cualquier otro caso es un fallo.
+/// </para>
+/// </summary>
+public sealed class GrainSimulation : IRaftSimulationApp
+{
+    public const int Keys = 8;
+    public const int Clients = 3;
+    public const int ShortRetentionMs = 5_000;
+    const ulong ClientBase = 0xC11E_0000_0000_0000UL;
+    const ulong FoldSeed = 14695981039346656037UL;
+    const ulong FoldPrime = 1099511628211UL;
+
+    readonly GrainSimulationSettings _s;
+    readonly PartitionOptions _options;
+    readonly RaftSimulation _sim;
+    readonly int _n;
+    readonly long _clientTimeoutMs, _confirmIdleMs;
+
+    // Por nodo (posicion = id - 1): maquina, tickets abiertos del host, activaciones vivas, indice aplicado observado.
+    readonly PartitionMachine<long, LongCodec>[] _machines;
+    readonly Dictionary<long, HostTicket>[] _tickets;
+    readonly Dictionary<long, (long Count, ulong Hash)>[] _activations;
+    readonly long[] _activationEpoch;
+    readonly long[] _seen;
+    readonly Queue<Request>[] _heldRequests;
+
+    // Flujo canonico de KeyEntry (lo aplicado por algun nodo): pliegue por clave, registros por (cliente, clave, seq), frontera
+    // maxima por (cliente, clave) y un PartitionState de referencia que aplica exactamente ese flujo.
+    long _stream;
+    readonly List<(long Index, long Count, ulong Hash)>[] _history = new List<(long, long, ulong)>[Keys];
+    readonly Dictionary<(int Client, long Key, long Seq), Outcome> _records = new();
+    readonly long[,] _frontier = new long[Clients, Keys];
+    readonly PartitionState<long, LongCodec> _reference;
+
+    // Por (cliente, clave): tiempo real de la ultima expiracion del registro en la referencia.
+    readonly long[,] _expiredAt = new long[Clients, Keys];
+
+    // Tiempo de log frente a tiempo real: minimo de ts - FirstSent * (1 + MaxDrift) sobre el flujo (ver Observe).
+    double _logClockFloor = double.MaxValue;
+
+    readonly SimClient[] _clients = new SimClient[Clients];
+
+    readonly List<RaftEntry> _entries = new();
+    readonly List<Publication> _publications = new();
+    readonly List<Admission> _released = new();
+    readonly List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)> _replay = new();
+
+    long _calls, _observed, _replays, _confirms, _timeouts, _rebaselines, _gapRetries, _pendings, _failedCalls, _durableReplies;
+    long _statedLimit;
+    string? _statedLimitEvidence;
+    int _installs;
+
+    public GrainSimulation(GrainSimulationSettings settings)
+    {
+        _s = settings;
+        _n = settings.Voters;
+        _options = settings.ShortRetention ? new PartitionOptions { DedupRetentionMs = ShortRetentionMs } : new PartitionOptions();
+        _machines = new PartitionMachine<long, LongCodec>[_n];
+        _tickets = new Dictionary<long, HostTicket>[_n];
+        _activations = new Dictionary<long, (long, ulong)>[_n];
+        _activationEpoch = new long[_n];
+        _seen = new long[_n];
+        _heldRequests = new Queue<Request>[_n];
+        _reference = new PartitionState<long, LongCodec>(_options);
+        for (int k = 0; k < Keys; k++)
+        {
+            _history[k] = new() { (0, 0, FoldSeed) };
+        }
+
+        for (int c = 0; c < Clients; c++)
+        {
+            _clients[c] = new SimClient(c, ClientBase + (ulong)c + 1);
+        }
+
+        // Origenes de reloj hasta 1e9 ms aparte: un error de base de tiempo de los sellos al cambiar de lider saltaria la expiracion.
+        _sim = new RaftSimulation(
+            new RaftSimulationSettings(settings.Voters, settings.Seed, settings.DurationMs, settings.FaultsUntilMs, MaxClockOffsetMs: 1_000_000_000),
+            this);
+        _clientTimeoutMs = 2L * _sim.Options.ElectionTimeoutMaxMs;
+
+        // Bastante por debajo de DedupRetentionMs/4 (regla de confirmacion de la spec 6.6).
+        _confirmIdleMs = Math.Min(_options.DedupRetentionMs / 8, 2_000);
+    }
+
+    public GrainSimulationResult Run()
+    {
+        var r = _sim.Run();
+        return new GrainSimulationResult(
+            r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
+            _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence);
+    }
+
+    public long Identity(RaftEntry entry)
+    {
+        if (entry.Kind == RaftEntryKind.Noop)
+        {
+            return -entry.Term;
+        }
+
+        ulong hash = FoldSeed;
+        foreach (byte b in entry.Data.Span)
+        {
+            hash = (hash ^ b) * FoldPrime;
+        }
+
+        return (long)(hash & long.MaxValue);
+    }
+
+    public void Created(int i, RaftNode node)
+    {
+        _machines[i] = new PartitionMachine<long, LongCodec>(node, _options);
+        _tickets[i] = new();
+        _activations[i] = new();
+        _activationEpoch[i] = _machines[i].ActivationEpoch;
+        _seen[i] = node.AppliedIndex;
+        _heldRequests[i] = new();
+    }
+
+    public void Start()
+    {
+        foreach (var client in _clients)
+        {
+            client.Target = _sim.Rng.Next(_n);
+            _sim.Schedule(_sim.Rng.Next(1, 31), new Pump(client.Index));
+        }
+    }
+
+    // Fin de lote: lo grabado desde el ultimo Tick se propone y se drena con el Tick.
+    public void BeforeTick(int i, RaftNode node) => _machines[i].Flush(_sim.Local(i));
+
+    public void Apply(int i, RaftNode node)
+    {
+        var machine = _machines[i];
+        long now = _sim.Local(i);
+        bool moved = false;
+
+        // Lo que Advance va a aplicar, visto antes: el snapshot instalado (nunca uno propio, que no supera lo aplicado) y los
+        // comprometidos siguientes, que entran en el prefijo canonico.
+        if (node.Log.Snapshot is { } snapshot && snapshot.LastIndex > _seen[i])
+        {
+            if (snapshot.LastIndex > _stream)
+            {
+                _sim.Fail($"node {node.Id} installs a snapshot at {snapshot.LastIndex} beyond the applied stream ({_stream})");
+                return;
+            }
+
+            _seen[i] = snapshot.LastIndex;
+            _installs++;
+            moved = true;
+        }
+
+        if (node.CommitIndex > _seen[i])
+        {
+            _entries.Clear();
+            node.Log.Slice(_seen[i] + 1, (int)(node.CommitIndex - _seen[i]), _entries);
+            foreach (var entry in _entries)
+            {
+                _sim.CheckApplied(node.Id, entry.Index, Identity(entry));
+                if (_sim.Failed)
+                {
+                    return;
+                }
+
+                if (entry.Index > _stream)
+                {
+                    Observe(entry);
+                    if (_sim.Failed)
+                    {
+                        return;
+                    }
+
+                    _stream = entry.Index;
+                }
+
+                _seen[i] = entry.Index;
+            }
+
+            moved = true;
+        }
+
+        machine.Advance(now);
+        if (node.AppliedIndex != _seen[i])
+        {
+            _sim.Fail($"node {node.Id} applied up to {node.AppliedIndex}, the simulation saw {_seen[i]}");
+            return;
+        }
+
+        Publish(i, node, machine, now);
+        if (moved && !_sim.Failed)
+        {
+            CheckReplica(i, node, machine);
+        }
+    }
+
+    public void Handle(object payload)
+    {
+        switch (payload)
+        {
+            case Pump pump:
+                OnPump(_clients[pump.Client]);
+                break;
+            case Request request:
+                OnRequest(request);
+                break;
+            case Reply reply:
+                OnReply(reply);
+                break;
+        }
+    }
+
+    public void Resumed(int i)
+    {
+        while (!_sim.Failed && _sim.NodeAt(i) is not null && _heldRequests[i].TryDequeue(out var request))
+        {
+            Serve(i, request);
+        }
+    }
+
+    // Invariante 5, al final de LivenessAfterHealing.
+    public string? Liveness()
+    {
+        foreach (var client in _clients)
+        {
+            if (client.Unreceived.Count > 0)
+            {
+                var (key, seq) = client.Unreceived.Keys.First();
+                _reference.TryGetWatermark(client.Id, key, out long watermark);
+                return LivenessFailure($"client {client.Index} never received a final reply for key {key} seq {seq} "
+                    + $"({client.Unreceived.Count} pending; applied {_records.ContainsKey((client.Index, key, seq))}, frontier "
+                    + $"{_frontier[client.Index, key]}, dedup watermark {watermark}, expired at {_expiredAt[client.Index, key]}, "
+                    + $"buffered {client.Session.Buffered(key)}, needs replay {client.Session.NeedsReplay(key)})");
+            }
+
+            for (long key = 0; key < Keys; key++)
+            {
+                if (client.Session.Buffered(key) != 0)
+                {
+                    return LivenessFailure($"client {client.Index} still buffers {client.Session.Buffered(key)} requests for key {key}");
+                }
+
+                for (long seq = 1; seq <= client.Issued[key]; seq++)
+                {
+                    if (!_records.ContainsKey((client.Index, key, seq)))
+                    {
+                        return LivenessFailure($"client {client.Index} key {key} seq {seq} was never applied");
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < _n; i++)
+        {
+            if (_sim.NodeAt(i) is null || _seen[i] != _stream)
+            {
+                return LivenessFailure($"node {i + 1} applied {_seen[i]} of {_stream}");
+            }
+        }
+
+        return null;
+    }
+
+    string LivenessFailure(string message) => $"voters={_n} seed={_s.Seed}: {message}";
+
+    void OnRequest(Request request)
+    {
+        _sim.Mix(request.Node);
+        _sim.Mix(request.Call.Seq);
+        int i = request.Node;
+        if (_sim.NodeAt(i) is null)
+        {
+            return;
+        }
+
+        if (_sim.IsPaused(i))
+        {
+            _heldRequests[i].Enqueue(request);
+            return;
+        }
+
+        Serve(i, request);
+    }
+
+    // El host del nodo: admision, handler sincrono bajo el turno de la clave, Record y drenaje.
+    void Serve(int i, Request request)
+    {
+        var machine = _machines[i];
+        long now = _sim.Local(i);
+        CallRequest<long> call = request.Call;
+        Admission admission = machine.Admit(in call, now);
+        _sim.Mix((long)admission.Kind);
+        _sim.Mix((long)admission.Status);
+        switch (admission.Kind)
+        {
+            case AdmissionKind.Execute:
+                _tickets[i].Add(admission.Ticket, new HostTicket(request.Client, call.Key, call.Seq, call.Durable, admission.StartTerm));
+                Execute(i, machine, admission.Ticket, now);
+                break;
+            case AdmissionKind.Parked:
+                _tickets[i].Add(admission.Ticket, new HostTicket(request.Client, call.Key, call.Seq, call.Durable, admission.StartTerm));
+                break;
+            default:
+                if (admission.Status == CallStatus.Pending)
+                {
+                    _pendings++;
+                }
+
+                _sim.Transmit(new Reply(
+                    request.Client, i, call.Key, call.Seq, admission.Status, admission.Result, admission.Watermark,
+                    admission.LeaderHint, admission.RetryAfterMs));
+                break;
+        }
+
+        if (!_sim.Failed)
+        {
+            _sim.AfterInput(i);
+        }
+    }
+
+    void Execute(int i, PartitionMachine<long, LongCodec> machine, long ticket, long now)
+    {
+        _released.Clear();
+        int next = 0;
+        while (true)
+        {
+            HostTicket t = _tickets[i][ticket];
+            if (machine.ActivationEpoch != _activationEpoch[i])
+            {
+                _activations[i].Clear();
+                _activationEpoch[i] = machine.ActivationEpoch;
+            }
+
+            // Activacion viva (estado tentativo del termino) o reconstruida desde el estado comprometido.
+            ref var activation = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations[i], t.Key, out bool exists);
+            if (!exists)
+            {
+                activation = machine.State.TryGetState(t.Key, out var bytes) ? Decode(bytes.Span) : (0, FoldSeed);
+            }
+
+            ulong clientId = _clients[t.Client].Id;
+            bool recorded;
+            if (Fails(clientId, t.Seq))
+            {
+                _failedCalls++;
+                recorded = machine.Record(ticket, false, default, ErrorOf(clientId, t.Seq), true, now);
+            }
+            else
+            {
+                activation = (activation.Count + 1, Fold(activation.Hash, clientId, t.Seq));
+                recorded = machine.Record(
+                    ticket, true, Encode(activation.Count, activation.Hash), t.Durable ? CountBytes(activation.Count) : default, false, now);
+            }
+
+            if (!recorded)
+            {
+                _sim.Fail($"node {i + 1} refused Record of fresh ticket {ticket}");
+                return;
+            }
+
+            machine.TakeReleased(_released);
+            if (next == _released.Count)
+            {
+                return;
+            }
+
+            ticket = _released[next++].Ticket;
+        }
+    }
+
+    void Publish(int i, RaftNode node, PartitionMachine<long, LongCodec> machine, long now)
+    {
+        _publications.Clear();
+        machine.TakePublications(_publications, now);
+        foreach (var p in _publications)
+        {
+            if (!_tickets[i].Remove(p.Ticket, out HostTicket t))
+            {
+                _sim.Fail($"node {node.Id} published {p.Status} for ticket {p.Ticket}, which is not open");
+                return;
+            }
+
+            // Invariante 1: Ok/Failed solo con lease en el now de la publicacion y en el termino de inicio del ticket.
+            if (p.Status is CallStatus.Ok or CallStatus.Failed
+                && (node.Role != RaftRole.Leader || !node.HasLease(now) || t.StartTerm != node.Term))
+            {
+                _sim.Fail($"publication safety: node {node.Id} ({node.Role}, term {node.Term}, lease {node.HasLease(now)}) published "
+                    + $"{p.Status} for client {t.Client} key {t.Key} seq {t.Seq} started in term {t.StartTerm}");
+                return;
+            }
+
+            _sim.Mix(p.Ticket);
+            _sim.Mix((long)p.Status);
+            _sim.Transmit(new Reply(t.Client, i, t.Key, t.Seq, p.Status, p.Result, p.Watermark, p.LeaderHint, p.RetryAfterMs));
+        }
+    }
+
+    // Un entry nuevo del flujo canonico: invariante 3 (como mucho una vez y pliegue) y sin huecos por (cliente, clave).
+    void Observe(RaftEntry raft)
+    {
+        if (raft.Kind == RaftEntryKind.Noop)
+        {
+            return;
+        }
+
+        KeyEntry<long> entry = KeyEntryCodec<long, LongCodec>.Read(raft.Data);
+        if ((ulong)entry.Key >= Keys)
+        {
+            _sim.Fail($"entry {raft.Index} carries unknown key {entry.Key}");
+            return;
+        }
+
+        var history = _history[entry.Key];
+        (_, long count, ulong hash) = history[^1];
+        long stampFloor = 0;
+        foreach (CallRecord call in entry.Calls)
+        {
+            int c = (int)(call.ClientId - ClientBase) - 1;
+            if (c is < 0 or >= Clients)
+            {
+                _sim.Fail($"entry {raft.Index} carries unknown client {call.ClientId:X}");
+                return;
+            }
+
+            bool known = _reference.TryGetWatermark(call.ClientId, entry.Key, out long watermark);
+            bool again = _records.TryGetValue((c, entry.Key, call.Seq), out Outcome first);
+            if (again)
+            {
+                string evidence = $"client {c} key {entry.Key} seq {call.Seq} applied at {first.Index} and again at {raft.Index}, "
+                    + $"{entry.Timestamp - first.Timestamp} ms of log time later";
+                if (!ExpiredSince(c, entry.Key, first.AppliedAt))
+                {
+                    _sim.Fail($"at most once: {evidence}" + (known ? $", dedup record holds {watermark}" : "") + ", no expiry in between");
+                    return;
+                }
+
+                AcceptStatedLimit($"re-execution: {evidence}" + Expiry(c, entry.Key));
+            }
+            else if (call.Seq > _frontier[c, entry.Key] + 1)
+            {
+                _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} applied at {raft.Index} above frontier {_frontier[c, entry.Key]}");
+                return;
+            }
+
+            if (!known && call.ClientAck > 0)
+            {
+                _rebaselines++;
+            }
+
+            if (call.Failed != Fails(call.ClientId, call.Seq))
+            {
+                _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} recorded failed={call.Failed} at {raft.Index}");
+                return;
+            }
+
+            if (call.Failed)
+            {
+                if (!call.Result.Span.SequenceEqual(ErrorOf(call.ClientId, call.Seq)))
+                {
+                    _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} recorded a wrong error at {raft.Index}");
+                    return;
+                }
+            }
+            else
+            {
+                count++;
+                hash = Fold(hash, call.ClientId, call.Seq);
+
+                // El resultado durable sale de la activacion: igual al pliegue solo si el handler corrio sobre el estado correcto.
+                if (call.Durable && !call.Result.Span.SequenceEqual(CountBytes(count)))
+                {
+                    _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} returned {Convert.ToHexString(call.Result.Span)} at "
+                        + $"{raft.Index}, the fold gives count {count}");
+                    return;
+                }
+            }
+
+            stampFloor = Math.Max(stampFloor, _clients[c].FirstSent[(entry.Key, call.Seq)]);
+            if (!again)
+            {
+                _records.Add((c, entry.Key, call.Seq), new Outcome(raft.Index, entry.Timestamp, _sim.Now, call.Failed, call.Result));
+                _frontier[c, entry.Key] = Math.Max(_frontier[c, entry.Key], call.Seq);
+            }
+        }
+
+        if (entry.HasState ? Decode(entry.State.Span) != (count, hash) : count != history[^1].Count)
+        {
+            _sim.Fail($"entry {raft.Index} for key {entry.Key} carries a state that is not the fold of the stream (count {count})");
+            return;
+        }
+
+        if (count != history[^1].Count)
+        {
+            history.Add((raft.Index, count, hash));
+        }
+
+        // La expiracion mide tiempo de log: que nunca adelante al tiempo real. El sello es posterior al primer envio de cada llamada
+        // y el tiempo de log avanza como mucho al ritmo del reloj de un lider, asi que para todo entry anterior A:
+        // ts - ts_A <= (ahora - FirstSent_A) * (1 + MaxDrift), con 2 ms de redondeo de los relojes.
+        double rate = 1 + _sim.Options.MaxDrift;
+        if (entry.Timestamp - _sim.Now * rate > _logClockFloor + 2)
+        {
+            _sim.Fail($"log time ran ahead of real time: entry {raft.Index} stamped {entry.Timestamp}, "
+                + $"{entry.Timestamp - _sim.Now * rate - _logClockFloor:F0} ms beyond what the leaders' clocks allow");
+            return;
+        }
+
+        _logClockFloor = Math.Min(_logClockFloor, entry.Timestamp - stampFloor * rate);
+
+        int before = KnownPairs();
+        _reference.Apply(in entry);
+        int expired = before & ~KnownPairs();
+        for (int bit = 0; expired != 0; bit++, expired >>= 1)
+        {
+            if ((expired & 1) != 0)
+            {
+                _expiredAt[bit / Keys, bit % Keys] = _sim.Now;
+            }
+        }
+
+        _observed++;
+    }
+
+    int KnownPairs()
+    {
+        int mask = 0;
+        for (int c = 0; c < Clients; c++)
+        {
+            for (int key = 0; key < Keys; key++)
+            {
+                if (_reference.TryGetWatermark(_clients[c].Id, key, out _))
+                {
+                    mask |= 1 << (c * Keys + key);
+                }
+            }
+        }
+
+        return mask;
+    }
+
+    // Limite declarado (spec §8): el registro del par expiro despues de aplicarse el seq, asi que la repeticion es mas vieja que
+    // DedupRetentionMs de tiempo de log (y la comprobacion del reloj de log impide que ese tiempo adelante al real).
+    bool ExpiredSince(int c, long key, long appliedAt) => _expiredAt[c, key] >= appliedAt;
+
+    string Expiry(int c, long key) =>
+        $", pair expired at t={_expiredAt[c, key]}ms (retention {_options.DedupRetentionMs} ms)";
+
+    void AcceptStatedLimit(string evidence)
+    {
+        _statedLimit++;
+        _statedLimitEvidence ??= $"voters={_n} seed={_s.Seed} t={_sim.Now}ms: {evidence}";
+    }
+
+    // Invariante 3 por replica: (count, hash) de cada clave igual al pliegue del flujo hasta lo que aplico; en la cabeza, el dedup
+    // igual al del estado de referencia (tambien tras instalar un snapshot).
+    void CheckReplica(int i, RaftNode node, PartitionMachine<long, LongCodec> machine)
+    {
+        long applied = _seen[i];
+        var state = machine.State;
+        for (long key = 0; key < Keys; key++)
+        {
+            var (count, hash) = At(_history[key], applied);
+            var held = state.TryGetState(key, out var bytes) ? Decode(bytes.Span) : (0, FoldSeed);
+            if (held != (count, hash))
+            {
+                _sim.Fail($"node {node.Id} holds count {held.Item1} for key {key} at {applied}; the stream folds to {count}");
+                return;
+            }
+        }
+
+        if (applied != _stream)
+        {
+            return;
+        }
+
+        if (state.LastTimestamp != _reference.LastTimestamp || state.DedupCount != _reference.DedupCount || state.KeyCount != _reference.KeyCount)
+        {
+            _sim.Fail($"node {node.Id} at {applied}: last {state.LastTimestamp}/{_reference.LastTimestamp}, dedup "
+                + $"{state.DedupCount}/{_reference.DedupCount}, keys {state.KeyCount}/{_reference.KeyCount} differ from the stream");
+            return;
+        }
+
+        foreach (var client in _clients)
+        {
+            for (long key = 0; key < Keys; key++)
+            {
+                bool known = state.TryGetWatermark(client.Id, key, out long watermark);
+                bool expected = _reference.TryGetWatermark(client.Id, key, out long reference);
+                if (known != expected || watermark != reference)
+                {
+                    _sim.Fail($"node {node.Id} at {applied}: client {client.Index} key {key} watermark {known}/{watermark}, the stream "
+                        + $"gives {expected}/{reference}");
+                    return;
+                }
+            }
+        }
+    }
+
+    void OnPump(SimClient client)
+    {
+        long now = _sim.Now;
+        var rng = _sim.Rng;
+        _sim.Schedule(now + rng.Next(10, 41), new Pump(client.Index));
+        _sim.Mix(client.Index);
+
+        // Timeout por llamada: sin respuesta final en 2 * ElectionTimeoutMaxMs desde su ultimo envio.
+        foreach (long sentAt in client.Unreceived.Values)
+        {
+            if (now - sentAt >= _clientTimeoutMs)
+            {
+                _timeouts++;
+                client.Session.OnConnectionLost();
+                client.Target = (client.Target + 1) % _n;
+                client.BlockedUntil = 0;
+                break;
+            }
+        }
+
+        if (now < client.BlockedUntil)
+        {
+            return;
+        }
+
+        // Repeticion antes de llamadas nuevas; confirmacion de lo no confirmado tras _confirmIdleMs sin actividad en la clave.
+        for (long key = 0; key < Keys; key++)
+        {
+            bool replay = client.Session.NeedsReplay(key);
+            if (!replay && now - client.LastActivity[key] >= _confirmIdleMs && client.Session.HasUnconfirmed(key))
+            {
+                client.Session.RequestConfirm(key);
+                _confirms++;
+                replay = true;
+            }
+
+            if (!replay)
+            {
+                continue;
+            }
+
+            _replay.Clear();
+            client.Session.TakeReplay(key, _replay);
+            foreach (var (request, _) in _replay)
+            {
+                _replays++;
+                Send(client, request, isNew: false);
+            }
+
+            client.LastActivity[key] = now;
+        }
+
+        if (now >= _s.LoadUntilMs || now < client.IdleUntil)
+        {
+            return;
+        }
+
+        if (rng.NextDouble() < 0.7)
+        {
+            long key = rng.Next(Keys);
+            bool durable = rng.NextDouble() < 0.3;
+            var request = client.Session.Next(key, durable, default);
+            if (durable)
+            {
+                client.Durable.Add((key, request.Seq));
+            }
+
+            client.Issued[key] = request.Seq;
+            _calls++;
+            Send(client, request, isNew: true);
+            client.LastActivity[key] = now;
+        }
+
+        // Huecos de inactividad mas largos que la retencion mas un barrido: el registro del cliente expira mientras otros avanzan el
+        // tiempo de log; al volver, su ClientAck es el baseline.
+        if (_s.ShortRetention && rng.NextDouble() < 0.002)
+        {
+            int retention = _options.DedupRetentionMs;
+            client.IdleUntil = now + rng.Next(retention + retention / 4 + 500, 2 * retention);
+        }
+    }
+
+    void Send(SimClient client, CallRequest<long> request, bool isNew)
+    {
+        var slot = (request.Key, request.Seq);
+        if (isNew)
+        {
+            client.FirstSent.Add(slot, _sim.Now);
+        }
+
+        if (isNew || client.Unreceived.ContainsKey(slot))
+        {
+            client.Unreceived[slot] = _sim.Now;
+        }
+
+        _sim.Transmit(new Request(client.Index, client.Target, request));
+    }
+
+    void OnReply(Reply reply)
+    {
+        var client = _clients[reply.Client];
+        long now = _sim.Now;
+        _sim.Mix(reply.Seq);
+        _sim.Mix((long)reply.Status);
+
+        // Invariante 4: ningun watermark cubre lo que el flujo canonico no tiene.
+        if (reply.Watermark > _frontier[client.Index, reply.Key])
+        {
+            _sim.Fail($"watermark safety: client {client.Index} key {reply.Key} received watermark {reply.Watermark} from node "
+                + $"{reply.From + 1}, committed frontier {_frontier[client.Index, reply.Key]}");
+            return;
+        }
+
+        // Primera respuesta final de un seq: la que ve la aplicacion. Las tardias de seqs ya recibidos (p. ej. Ok vacio de un
+        // resultado ya retirado por el ack) la sesion las ignora.
+        var slot = (reply.Key, reply.Seq);
+        if (reply.Status is CallStatus.Ok or CallStatus.Failed && client.Unreceived.Remove(slot))
+        {
+            bool failed = reply.Status == CallStatus.Failed;
+            if (failed != Fails(client.Id, reply.Seq))
+            {
+                _sim.Fail($"client {client.Index} key {reply.Key} seq {reply.Seq} received {reply.Status}");
+                return;
+            }
+
+            if (client.Durable.Contains(slot))
+            {
+                // Invariante 5 (resultados estables): un durable solo responde desde el entry comprometido.
+                _durableReplies++;
+                if (!_records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored)
+                    || stored.Failed != failed || !stored.Result.Span.SequenceEqual(reply.Result.Span))
+                {
+                    string evidence = $"client {client.Index} key {reply.Key} seq {reply.Seq} received durable {reply.Status} "
+                        + $"{Convert.ToHexString(reply.Result.Span)}, the stream holds "
+                        + (stored.Index == 0 ? "nothing" : $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}");
+                    if (stored.Index == 0 || !ExpiredSince(client.Index, reply.Key, stored.AppliedAt))
+                    {
+                        _sim.Fail(evidence);
+                        return;
+                    }
+
+                    AcceptStatedLimit($"lost durable result: {evidence}" + Expiry(client.Index, reply.Key));
+                }
+            }
+            else if (failed && !reply.Result.Span.SequenceEqual(ErrorOf(client.Id, reply.Seq)))
+            {
+                _sim.Fail($"client {client.Index} key {reply.Key} seq {reply.Seq} received a wrong error");
+                return;
+            }
+        }
+
+        client.Session.OnReply(reply.Key, reply.Seq, reply.Status, reply.Watermark);
+        switch (reply.Status)
+        {
+            case CallStatus.NotLeader:
+                if (reply.LeaderHint != 0)
+                {
+                    client.Target = reply.LeaderHint - 1;
+                }
+                else if (reply.From == client.Target)
+                {
+                    client.Target = (client.Target + 1) % _n;
+                }
+
+                break;
+            case CallStatus.Electing:
+                client.BlockedUntil = Math.Max(client.BlockedUntil, now + reply.RetryAfterMs);
+                if (reply.From == client.Target)
+                {
+                    client.Target = (client.Target + 1) % _n;
+                }
+
+                break;
+            case CallStatus.Pending:
+                client.BlockedUntil = Math.Max(client.BlockedUntil, now + reply.RetryAfterMs);
+                break;
+            case CallStatus.Retry:
+                _gapRetries++;
+                break;
+        }
+    }
+
+    static (long Count, ulong Hash) At(List<(long Index, long Count, ulong Hash)> history, long applied)
+    {
+        int lo = 0, hi = history.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            if (history[mid].Index <= applied)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return (history[lo].Count, history[lo].Hash);
+    }
+
+    static ulong Fold(ulong hash, ulong clientId, long seq) => (((hash ^ clientId) * FoldPrime) ^ (ulong)seq) * FoldPrime;
+
+    // ~2 % de las llamadas fallan, por hash de (cliente, seq): una repeticion da el mismo resultado.
+    static bool Fails(ulong clientId, long seq)
+    {
+        ulong x = clientId * 0x9E3779B97F4A7C15UL + (ulong)seq;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+        return (x ^ (x >> 31)) % 50 == 0;
+    }
+
+    static byte[] ErrorOf(ulong clientId, long seq) => new byte[] { 0xEE, (byte)clientId, (byte)seq };
+
+    static byte[] CountBytes(long count)
+    {
+        var bytes = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, count);
+        return bytes;
+    }
+
+    static byte[] Encode(long count, ulong hash)
+    {
+        var bytes = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, count);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(8), hash);
+        return bytes;
+    }
+
+    static (long Count, ulong Hash) Decode(ReadOnlySpan<byte> bytes) =>
+        (BinaryPrimitives.ReadInt64LittleEndian(bytes), BinaryPrimitives.ReadUInt64LittleEndian(bytes[8..]));
+
+    readonly record struct HostTicket(int Client, long Key, long Seq, bool Durable, long StartTerm);
+
+    // AppliedAt: tiempo real de la primera aplicacion en el flujo canonico.
+    readonly record struct Outcome(long Index, long Timestamp, long AppliedAt, bool Failed, ReadOnlyMemory<byte> Result);
+
+    sealed record Pump(int Client);
+
+    sealed record Request(int Client, int Node, CallRequest<long> Call);
+
+    // From: posicion del nodo; LeaderHint: id (0 = desconocido).
+    sealed record Reply(
+        int Client, int From, long Key, long Seq, CallStatus Status, ReadOnlyMemory<byte> Result, long Watermark, int LeaderHint,
+        int RetryAfterMs);
+
+    sealed class SimClient(int index, ulong id)
+    {
+        public readonly int Index = index;
+        public readonly ulong Id = id;
+        public readonly GrainClientSession<long> Session = new(id);
+        public int Target;
+        public long BlockedUntil, IdleUntil;
+        public readonly long[] LastActivity = new long[Keys];
+        public readonly long[] Issued = new long[Keys];
+
+        // Sin respuesta final aun, con el instante de su ultimo envio.
+        public readonly Dictionary<(long Key, long Seq), long> Unreceived = new();
+        public readonly HashSet<(long Key, long Seq)> Durable = new();
+
+        // Primer envio (tiempo real) de cada seq: cota inferior del sello de su entry.
+        public readonly Dictionary<(long Key, long Seq), long> FirstSent = new();
+    }
+}

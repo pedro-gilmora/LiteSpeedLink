@@ -1189,6 +1189,31 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Contador de campana para PreVote, solo si hace falta (pre-votos duplicados del mismo termino; solo vivacidad).
     - P2c: aislar excepciones por particion; el `InvalidOperationException` de dos lideres no debe tumbar el host.
     - Asignacion de `RaftMessage` (~20k objetos/s por host, aceptable); valorar un struct en P2c.
+- [x] **P2b. Estado replicado de grains sobre Raft** (`SourceCrafter.LiteSpeedLink.Grains`, espacio `SourceCrafter.LiteSpeedLink.Replication`; plan `docs/superpowers/plans/2026-11-27-lsl-grains-p2b-replicated-state.md`). Un entry por clave y `Flush` (sello de tiempo de log, estado nuevo opcional y registros de llamadas); `PartitionState` comprometido con dedup por (cliente, clave), ack del cliente, expiracion por tiempo de log y snapshots cada `SnapshotEveryEntries`; `PartitionMachine` con admision (orden por par, huecos aparcados `GapWaitMs`, `Pending` ante duplicados en vuelo), publicacion solo con lease y en el termino de inicio del ticket y fencing por `ActivationEpoch`; `GrainClientSession` con seqs por clave, ack = min(prefijo recibido, watermark), buffer, repeticion y confirmacion. En Raft cierra dos aplazados de P2a: snapshots en vuelo limitados y `MaxUncommittedEntries` (sin pipelining).
+  - Pruebas unitarias: `PartitionStateTest`, `PartitionMachineTest`, `GrainClientSessionTest` y las nuevas de Raft (`RaftReplicationTest`, `RaftElectionTest`). Grains.Tests: 157.
+  - Simulacion (`Replication/Simulation/GrainSimulation`): compone `RaftSimulation` mediante `IRaftSimulationApp` (carga, pasos 3-5 del drenaje, eventos propios y vivacidad); P2a no cambia (mismos hashes de traza en 160 ejecuciones antes y despues). Una `PartitionMachine` por nodo conducida segun su contrato; 3 clientes en hosts que no caen, con la misma red (retardo, perdida, duplicados); 8 claves, ~30 % durables; handler determinista con estado (count, hash) y ~2 % de fallos por hash(cliente, seq); relojes con origenes hasta 1e9 ms aparte; en una de cada tres semillas `DedupRetentionMs = 5000` y huecos de inactividad mas largos. Invariantes tras cada evento:
+    1. publicacion: Ok/Failed solo con `HasLease(now)` del `now` de la publicacion y en el termino de inicio, mas los cinco de P2a;
+    2. flujo canonico de `KeyEntry` prefijo-consistente entre nodos;
+    3. como mucho una vez por (cliente, clave, seq), sin huecos por par, (count, hash) de cada replica igual al pliegue del flujo, dedup de la replica en cabeza igual a un `PartitionState` de referencia (tambien tras instalar snapshot) y tiempo de log nunca por delante del real (detecta un error de base de tiempo en el primer cambio de lider);
+    4. todo watermark recibido <= frontera comprometida;
+    5. vivacidad: todo seq emitido aplicado, buffers vacios y resultados durables iguales a los guardados.
+    - `GrainSafetyHoldsAcrossSeeds` (3 y 5 votantes, 60 s simulados): 300 semillas por defecto; 3000 una vez sin fallos (27 s y 38 s).
+    - `GrainLivenessAfterHealing` (semillas 1-50, 3 y 5 votantes): fallos hasta 40 s, carga hasta 45 s, comprobacion a 60 s.
+    - `GrainSeedsAreReproducible`. Ejecucion por defecto de P2a + P2b: ~11 s (todo Grains.Tests ~19 s).
+  - Limite declarado (spec §8): una repeticion mas vieja que `DedupRetentionMs` ya no se deduplica (se re-ejecuta, o un durable responde sin su resultado). La simulacion solo lo acepta si el registro del par expiro despues de aplicarse ese seq, lo cuenta (`StatedLimit`) y comprueba que solo ocurre con la retencion corta: en 3000 semillas, 16 (5 votantes) y 51 (3 votantes), siempre con un cliente sin lider listo alcanzable mas de 5 s.
+  - Defectos hallados por la simulacion, corregidos con prueba unitaria:
+    - Confirmacion del cliente: `HasUncovered` no incluia los entries sin respuesta (perdida) que el watermark ya cubria, que caducaban antes del siguiente intento (semillas 2 y 20). Ahora `HasUnconfirmed`.
+    - Frontera de dedup: tras expirar, una repeticion vieja recreaba el registro por debajo del ack del cliente y el par quedaba bloqueado en Parked/Retry/Pending (semillas 95 y 2474). Ahora la frontera es max(tentativa, ClientAck) en la admision y `Apply` exige `Seq == max(Applied, ClientAck) + 1`.
+  - Decisiones: lider listo = `CanServeLeaseRead` (todo lo comprometido aplicado, activaciones desde bytes comprometidos); base de tiempo de los sellos = tiempo de log (`LastTimestamp`), no el reloj de cada lider; par desconocido parte del `ClientAck` y uno conocido nunca queda por debajo de el; un fallo del handler consume el seq; `Pending` para duplicados en vuelo; `Electing`/`NotLeader`/`Retry`/conexion perdida repiten todo, `Pending` solo su seq tras `RetryAfterMs`; el host confirma lo no confirmado dentro de `DedupRetentionMs / 4` de inactividad (spec 6.6).
+  - Aplazado:
+    - P2c: un cliente que nunca hace ack hace crecer su lista de resultados hasta expirar (frontera de confianza).
+    - P2c: los canales por clave de `GrainClientSession` nunca se borran (continuidad de seq); acotarlos.
+    - P2c: un durable repetido tras expirar su registro responde Ok sin resultado; valorar un estado explicito.
+    - Aparcados: busqueda lineal, y `ParkedAt` no se reinicia (tras grabar el predecesor, un hueco posterior puede expirar enseguida).
+    - Los dos borrados de `_snapshotSentAt` (encarnacion nueva y puesta al dia) no tienen prueba propia (solo afectan a la latencia).
+    - `InvalidFlagBytesThrow`: el caso `badHasState` no aisla la comprobacion.
+    - Aceptado: un rechazo obsoleto reordenado puede contar y provocar un snapshot de mas (el match solo baja).
+    - P2c: red, mapeo de particiones y rendezvous, cache de lider, evento `Failover`, parciales del generador y kill-the-leader bajo carga.
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).

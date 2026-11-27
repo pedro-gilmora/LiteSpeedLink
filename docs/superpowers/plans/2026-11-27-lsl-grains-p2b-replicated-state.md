@@ -83,7 +83,8 @@ model.
   - Stored results with `seq <= ClientAck` are dropped on apply. That is one varint on the wire in P2c.
 - **Dedup expiry is by entry timestamps,** never local clocks, so every replica and every snapshot agree.
   - A `(client, key)` record whose last touch is older than `DedupRetentionMs` before the applying entry's timestamp is removed.
-  - A replay older than that re-executes. This is a stated limit, recorded in the spec §8 edit of Task 5.
+  - A replay older than that re-executes (or, for a `[Durable]` call, may get its reply without the stored result). This is a
+    stated limit, recorded in the spec §8 edit of Task 5.
 - **Baseline for an unknown `(client, key)`** (new client, or record expired):
   - The baseline is the request's `ClientAck`: the first accepted seq is `ClientAck + 1`, and a new client starts at 1.
   - Every seq above `ClientAck` is unreceived and will be replayed in order, so nothing in flight is skipped.
@@ -91,6 +92,14 @@ model.
     tolerates a record swept between admission and apply) and in Task 3 admission (the frontiers of an unknown pair are the
     request's `ClientAck`, found with `TryGetWatermark`).
   - Admission validates `Seq >= 1` and `0 <= ClientAck < Seq`; anything else is `Rejected`/`Retry`, never proposed.
+  - Task 5 amendment: a *known* pair never stays below the request's `ClientAck` either. Admission frontier =
+    `max(tentative, ClientAck)`, and `Apply` requires `Seq == max(Applied, ClientAck) + 1`. After an expiry, an old replay can
+    re-create the record below the client's ack; waiting for seqs the client will never resend stalled the pair (simulation seeds
+    95 and 2474).
+- **Client confirmation** (Task 5 amendment): `GrainClientSession.HasUnconfirmed(key)` is true for every buffered entry with no
+  final reply or above the watermark. The host resends them (`RequestConfirm` + `TakeReplay`) within `DedupRetentionMs / 4` of
+  idleness on the key. Checking only received-but-uncovered entries let an unreceived, covered input outlive its record
+  (simulation seeds 2 and 20).
 - **Entry time base.**
   - Entry timestamps continue the log's own time, not each leader's monotonic origin.
   - `PartitionState.LastTimestamp` (the max applied entry timestamp, kept in the snapshot) is the base.

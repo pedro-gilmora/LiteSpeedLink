@@ -8,11 +8,42 @@ namespace LiteSpeedLink.Grains.Tests;
 // FaultsUntilMs < DurationMs: en ese instante se curan todos los fallos (particion, pausas, caidas) y no se inyectan mas.
 // Las semillas multiplo de 4 usan temporizacion de peor caso para el lease (ver _worstCase).
 public sealed record RaftSimulationSettings(
-    int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, double PDrop = 0.05, double PDup = 0.02);
+    int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, double PDrop = 0.05, double PDup = 0.02,
+    int MaxClockOffsetMs = 1_000_000);
 
 // Failure: primera violacion de invariante (con semilla, paso y tiempo real). LivenessFailure solo si hubo curacion.
 public sealed record RaftSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled);
+
+/// <summary>
+/// Capa de aplicacion sobre <see cref="RaftSimulation"/> (P2b: particion y clientes). Sustituye la carga de P2a, los pasos 3-5 del
+/// drenaje y la comprobacion de vivacidad; el mundo (relojes, red, fallos) y los invariantes Raft siguen en la simulacion.
+/// </summary>
+public interface IRaftSimulationApp
+{
+    // Identidad del entry para log matching, oraculo de commits y prefijo canonico.
+    long Identity(RaftEntry entry);
+
+    // Al arrancar y en cada reinicio con perdida de memoria.
+    void Created(int i, RaftNode node);
+
+    // Programa la carga propia al empezar Run.
+    void Start();
+
+    // Antes de cada Tick del nodo (vivo y no pausado); lo que proponga se drena con el Tick.
+    void BeforeTick(int i, RaftNode node);
+
+    // Pasos 3-5 del drenaje, tras persistir el estado duro y enviar los mensajes.
+    void Apply(int i, RaftNode node);
+
+    // Eventos programados con Schedule/Transmit.
+    void Handle(object payload);
+
+    // Tras entregar los mensajes Raft retenidos durante una pausa.
+    void Resumed(int i);
+
+    string? Liveness();
+}
 
 /// <summary>
 /// Simulacion determinista (semilla) de un grupo Raft: reloj por nodo con deriva, red con retardo, perdida y duplicados,
@@ -23,11 +54,12 @@ public sealed class RaftSimulation
     public const int TickMs = 10;
     public const int CompactEvery = 100;
 
-    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll }
+    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll, App }
 
-    readonly record struct SimEvent(Kind Kind, int Node, long Epoch, RaftMessage? Message);
+    readonly record struct SimEvent(Kind Kind, int Node, long Epoch, RaftMessage? Message, object? Payload = null);
 
     readonly RaftSimulationSettings _s;
+    readonly IRaftSimulationApp? _app;
     readonly RaftOptions _options = new();
     readonly Random _rng;
 
@@ -76,9 +108,10 @@ public sealed class RaftSimulation
     readonly List<RaftEntry> _scratch = new();
     readonly List<long> _done = new();
 
-    public RaftSimulation(RaftSimulationSettings settings)
+    public RaftSimulation(RaftSimulationSettings settings, IRaftSimulationApp? app = null)
     {
         _s = settings;
+        _app = app;
         _n = settings.Voters;
         _quorum = _n / 2 + 1;
         _faultBudget = _n - _quorum;
@@ -109,7 +142,7 @@ public sealed class RaftSimulation
             _rate[i] = _worstCase
                 ? 1 + (_rng.Next(2) == 0 ? -1 : 1) * _options.MaxDrift
                 : 1 + (_rng.NextDouble() * 2 - 1) * _options.MaxDrift;
-            _offset[i] = _rng.Next(0, 1_000_000);
+            _offset[i] = _rng.Next(0, settings.MaxClockOffsetMs);
             _held[i] = new Queue<RaftMessage>();
             _applied[i] = new List<long>();
         }
@@ -118,6 +151,32 @@ public sealed class RaftSimulation
         {
             long incarnation = ++_incarnations;
             _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, new RaftLog(), Local(i), incarnation);
+            _app?.Created(i, _nodes[i]!);
+        }
+    }
+
+    // Superficie para la capa de aplicacion.
+    public RaftOptions Options => _options;
+    public Random Rng => _rng;
+    public long Now => _now;
+    public bool Failed => _failure is not null;
+    public RaftNode? NodeAt(int i) => _nodes[i];
+    public bool IsPaused(int i) => _paused[i];
+
+    public void Schedule(long at, object payload) => Schedule(at, Kind.App, -1, payload: payload);
+
+    // Mensaje de aplicacion con el mismo modelo de red que los de Raft: retardo, perdida y duplicado.
+    public void Transmit(object payload)
+    {
+        if (_rng.NextDouble() < _s.PDrop)
+        {
+            return;
+        }
+
+        Schedule(_now + Delay(), Kind.App, -1, payload: payload);
+        if (_rng.NextDouble() < _s.PDup)
+        {
+            Schedule(_now + Delay(), Kind.App, -1, payload: payload);
         }
     }
 
@@ -130,7 +189,15 @@ public sealed class RaftSimulation
                 Schedule(_rng.Next(1, TickMs + 1), Kind.Tick, i);
             }
 
-            Schedule(_rng.Next(10, 51), Kind.Propose, -1);
+            if (_app is null)
+            {
+                Schedule(_rng.Next(10, 51), Kind.Propose, -1);
+            }
+            else
+            {
+                _app.Start();
+            }
+
             if (_s.FaultsUntilMs > 0)
             {
                 Schedule(_rng.Next(500, 3001), Kind.Fault, -1);
@@ -165,7 +232,7 @@ public sealed class RaftSimulation
             Fail(ex.ToString());
         }
 
-        string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? CheckLiveness() : null;
+        string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? _app is null ? CheckLiveness() : _app.Liveness() : null;
         return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs);
     }
 
@@ -177,10 +244,14 @@ public sealed class RaftSimulation
                 Schedule(_now + TickMs, Kind.Tick, ev.Node);
                 if (_nodes[ev.Node] is { } node && !_paused[ev.Node])
                 {
+                    _app?.BeforeTick(ev.Node, node);
                     node.Tick(Local(ev.Node));
                     AfterInput(ev.Node);
                 }
 
+                break;
+            case Kind.App:
+                _app!.Handle(ev.Payload!);
                 break;
             case Kind.Deliver:
                 Deliver(ev.Message!);
@@ -431,6 +502,7 @@ public sealed class RaftSimulation
         _lastRole[i] = node.Role;
         _lastTerm[i] = node.Term;
         _restarts++;
+        _app?.Created(i, node);
         if (_now < _s.FaultsUntilMs && _rng.NextDouble() < 0.35)
         {
             Schedule(_now + _rng.Next(20, 1501), Kind.CrashAgain, i, _crashEpoch[i]);
@@ -448,6 +520,11 @@ public sealed class RaftSimulation
             {
                 CheckGlobal();
             }
+        }
+
+        if (_failure is null)
+        {
+            _app?.Resumed(i);
         }
     }
 
@@ -474,7 +551,7 @@ public sealed class RaftSimulation
     }
 
     // Tras cada entrada a un nodo: invariantes del nodo y luego el drenaje en el orden que exige el contrato.
-    void AfterInput(int i)
+    public void AfterInput(int i)
     {
         var node = _nodes[i]!;
         CheckNode(i, node);
@@ -507,6 +584,12 @@ public sealed class RaftSimulation
         if (node.HardState != _persisted[i])
         {
             Fail($"node {node.Id} changed its hard state to {node.HardState} without HardStateChanged");
+            return;
+        }
+
+        if (_app is not null)
+        {
+            _app.Apply(i, node);
             return;
         }
 
@@ -568,7 +651,7 @@ public sealed class RaftSimulation
     }
 
     // Invariante 4 (las secuencias aplicadas son prefijos de una canonica) y la parte de aplicacion del 3.
-    void CheckApplied(int id, long index, long value)
+    public void CheckApplied(int id, long index, long value)
     {
         if (index <= _canonical.Count)
         {
@@ -893,14 +976,15 @@ public sealed class RaftSimulation
         return text.ToString();
     }
 
-    void Fail(string message) =>
+    public void Fail(string message) =>
         _failure ??= $"voters={_n} seed={_s.Seed} step={_step} t={_now}ms: {message}; {Describe()}";
 
-    static long Identity(RaftEntry entry) =>
-        entry.Kind == RaftEntryKind.Noop ? -entry.Term : BinaryPrimitives.ReadInt64LittleEndian(entry.Data.Span);
+    long Identity(RaftEntry entry) =>
+        _app is not null ? _app.Identity(entry)
+        : entry.Kind == RaftEntryKind.Noop ? -entry.Term : BinaryPrimitives.ReadInt64LittleEndian(entry.Data.Span);
 
     // Reloj local monotono: offset + rate * tiempo real.
-    long Local(int i) => _offset[i] + (long)Math.Floor(_rate[i] * _now);
+    public long Local(int i) => _offset[i] + (long)Math.Floor(_rate[i] * _now);
 
     // Semilla propia por nodo y encarnacion (HashCode.Combine se aleatoriza por proceso).
     Random NodeRandom(int id, long incarnation)
@@ -915,8 +999,8 @@ public sealed class RaftSimulation
         public override int Next(int minValue, int maxValue) => NextDouble() < 0.3 ? minValue : base.Next(minValue, maxValue);
     }
 
-    void Schedule(long at, Kind kind, int node, long epoch = 0, RaftMessage? message = null) =>
-        _queue.Enqueue(new SimEvent(kind, node, epoch, message), (at << 32) | (_sequence++ & 0xFFFF_FFFF));
+    void Schedule(long at, Kind kind, int node, long epoch = 0, RaftMessage? message = null, object? payload = null) =>
+        _queue.Enqueue(new SimEvent(kind, node, epoch, message, payload), (at << 32) | (_sequence++ & 0xFFFF_FFFF));
 
-    void Mix(long value) => _trace = (_trace ^ (ulong)value) * 1099511628211UL;
+    public void Mix(long value) => _trace = (_trace ^ (ulong)value) * 1099511628211UL;
 }

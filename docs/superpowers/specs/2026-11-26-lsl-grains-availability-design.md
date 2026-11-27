@@ -220,10 +220,17 @@ for the same reason, availability:
 - **Watermark.** Every keyed response carries it: the contiguous prefix of this `(client, key)`'s sequences committed in the
   partition log. It is a varint of a few bytes. It is a log fact, so it survives leader changes; a new leader computes it from the
   log, not from fresh counters.
-- **Client buffer.** The client keeps the already-serialized bytes of requests above the watermark (typically one batch,
-  sub-millisecond) and drops them as the watermark advances.
-- **Replay.** After a failover the client resends, in order and before new calls, every request above the new leader's
-  watermark, with the same ids. The leader deduplicates what is committed and executes the rest.
+- **Client buffer.** The client keeps the already-serialized bytes of every request it has not yet seen confirmed (typically one
+  batch, sub-millisecond). A request is confirmed once the client has its final reply and the watermark covers it; the client then
+  drops it.
+- **Replay.** After a failover the client resends, in order and before new calls, every unconfirmed request, with the same ids:
+  the ones with no final reply yet (even if the watermark covers them) and the ones above the watermark. The leader answers what is
+  committed as a duplicate, with the stored `[Durable]` result and the watermark, and executes the rest.
+- **Confirmation.** An unconfirmed request is also resent within `DedupRetentionMs / 4` of idleness on its key, failover or not.
+  Otherwise the dedup record can expire under it (8), and a later replay would be applied again.
+- **Client ack.** Each request carries the client's ack: the contiguous prefix of its seqs that it has received *and* that the
+  watermark covers. The leader drops stored results up to it. The ack is never above a committed watermark, so a leader never lets
+  the frontier of a `(client, key)` fall below it, not even after the record expired and an old replay re-created it lower.
 - **Input operations return no value** (4), so the client holds no tentative result that could differ after re-execution.
   `[Durable]` results are committed before the client sees them. The only visible effect of re-execution is through streams and
   reads, covered by `Rewind` (6.9).
@@ -328,6 +335,10 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 - **Idle keys**: eviction drops the live object on the leader. The serialized state stays in the partition, so nothing is lost.
   To remove a key's state, an explicit `[Deactivate]` operation does it, or G3 moves it to the store.
 - **Leader and issuing client lost together**: that client's uncommitted inputs are lost.
+- **Dedup retention**: a `(client, key)` dedup record expires after `DedupRetentionMs` of log time without a new entry (default
+  10 min). Log time is the leaders' entry timestamps, not wall clocks. A replay older than that is no longer deduplicated: it is
+  applied again, and a `[Durable]` replay can get its reply without the stored result. The confirmation rule (6.6) keeps a live
+  client clear of it, unless the client is cut off from every ready leader for longer than the retention.
 - **Clocks**: lease safety assumes monotonic clock rates drift by less than `MaxDrift` (for example 1%). Wall-clock
   synchronization is not required.
 - **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).
@@ -355,7 +366,8 @@ duplicated messages. Invariants checked at every step:
 5. With the client alive, every input it sent is eventually applied exactly once.
 
 The P2a simulation covers the Raft invariants (1 and 2: one leader per term, log matching, no lost commit, state machine safety,
-lease). Invariants 3-5 (dedup and watermark) and the kill-the-leader test under load belong to P2b/P2c.
+lease). The P2b simulation adds publication safety (1) and invariants 3-5 over replicated grain state, dedup, watermark and client
+replay; at most once there holds except for the dedup retention limit (8). The kill-the-leader test under load belongs to P2c.
 
 The networked implementation wraps the same state machine.
 
