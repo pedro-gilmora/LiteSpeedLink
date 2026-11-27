@@ -1,0 +1,582 @@
+using System.Text;
+
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
+
+// From/To: indices de host; -1 si se desconoce. Replayed: requests ya enviados que se repitieron al detectar el cambio.
+public readonly record struct GrainFailover(int Partition, int From, int To, int Replayed);
+
+/// <summary>
+/// Router de cliente (spec §6.6, §6.7, §13): lider cacheado por particion, si no las replicas en orden de rango; repeticion del
+/// buffer de la clave ante NotLeader, Electing, Retry, timeout o perdida de conexion; evento <see cref="Failover"/>; y un timer que
+/// confirma lo no confirmado de las claves inactivas.
+/// <para>
+/// Hilos: thread-safe. Un unico cerrojo guarda la sesion y el estado del router; nunca se mantiene durante un await ni durante la
+/// llamada al conector. Por clave, un solo hilo a la vez envia (bandera Pumping), en orden de seq y con a lo sumo
+/// <see cref="GrainRouterOptions.MaxInFlightPerKey"/> en vuelo; la repeticion va antes que las llamadas nuevas. Las respuestas a
+/// intentos de una epoca anterior de la clave (antes de su ultima repeticion completa) solo cuentan si son finales.
+/// </para>
+/// <para>
+/// Contrato: <c>args</c> se guarda sin copiar hasta que el request se confirma (puede repetirse despues de que la llamada
+/// termine): no reutilizar esa memoria. Cancelar el token del llamador solo abandona la espera: el request sigue en el buffer y
+/// se entrega o repite igual (exactamente una vez). Un handler de <see cref="Failover"/> que lanza se ignora.
+/// </para>
+/// </summary>
+public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    readonly record struct Outgoing(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload);
+
+    sealed class KeyState(TKey key, PartitionState partition)
+    {
+        public readonly TKey Key = key;
+        public readonly PartitionState Partition = partition;
+        // Pendientes de enviar, ordenados por seq.
+        public readonly List<Outgoing> Queue = new();
+        public readonly Dictionary<long, TaskCompletionSource<ReadOnlyMemory<byte>>> Waiters = new();
+        public int InFlight;
+        // Sube con cada repeticion completa (o espera previa a ella): separa intentos actuales de los anteriores.
+        public int Epoch;
+        // Redirecciones o perdidas seguidas sin progreso; pasada una vuelta de replicas, se espera RedirectBackoffMs.
+        public int Misses;
+        public bool Pumping;
+        public bool Holding;
+        public bool Tracked;
+        public long LastActivity;
+        public long MaxSent;
+    }
+
+    sealed class PartitionState(int index, int[] replicas)
+    {
+        public readonly int Index = index;
+        public readonly int[] Replicas = replicas;
+        // Claves de la particion con entries en el buffer de la sesion.
+        public readonly HashSet<KeyState> Buffered = new();
+        public int Leader = -1;
+        public int LastKnown = -1;
+        public int Cursor;
+        public int Replayed;
+    }
+
+    readonly GrainTopology _topology;
+    readonly int _unit;
+    readonly int _partitions;
+    readonly int _replicas;
+    readonly IGrainConnector<TKey> _connector;
+    readonly GrainRouterOptions _options;
+    readonly GrainClientSession<TKey> _session;
+    // ponytail: un cerrojo para todo el router (secciones cortas, sin awaits). Techo: contencion con muchos hilos llamando a la
+    // vez; mejora: cerrojo por particion con la sesion aparte.
+    readonly object _gate = new();
+    readonly Dictionary<TKey, KeyState> _keys = new();
+    readonly PartitionState?[] _states;
+    readonly long[] _suspectUntil;
+    readonly List<(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload)> _scratch = new();
+    readonly CancellationTokenSource _lifetime = new();
+    readonly Timer _confirmTimer;
+    bool _disposed;
+
+    public GrainRouter(GrainTopology topology, int unit, int partitions, int replicas, IGrainConnector<TKey> connector, GrainRouterOptions options, ulong clientId)
+    {
+        ArgumentNullException.ThrowIfNull(topology);
+        ArgumentNullException.ThrowIfNull(connector);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(partitions, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(replicas, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(replicas, topology.Count);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.AttemptTimeoutMs, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxInFlightPerKey, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ConfirmIntervalMs, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.RedirectBackoffMs);
+
+        _topology = topology;
+        _unit = unit;
+        _partitions = partitions;
+        _replicas = replicas;
+        _connector = connector;
+        _options = options;
+        _session = new GrainClientSession<TKey>(clientId);
+        _states = new PartitionState?[partitions];
+        _suspectUntil = new long[topology.Count];
+        _confirmTimer = new Timer(static s => ((GrainRouter<TKey, TCodec>)s!).Confirm(), this, options.ConfirmIntervalMs, options.ConfirmIntervalMs);
+    }
+
+    public event Action<GrainFailover>? Failover;
+
+    static long Now => Environment.TickCount64;
+
+    /// <summary>Ok devuelve el resultado; Failed lanza <see cref="GrainCallException"/>; Expired, <see cref="GrainResultExpiredException"/>.</summary>
+    public ValueTask<ReadOnlyMemory<byte>> CallAsync(TKey key, bool durable, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        var completion = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        KeyState state;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            state = KeyOf(key);
+            // Una repeticion pendiente (espera de Electing/Pending) se toma mas tarde, ya ordenada por seq por delante de esta.
+            CallRequest<TKey> request = _session.Next(key, durable, args);
+            state.Queue.Add(new Outgoing(request, args));
+            state.Waiters.Add(request.Seq, completion);
+            if (!state.Tracked)
+            {
+                state.Partition.Buffered.Add(state);
+                state.Tracked = true;
+            }
+        }
+
+        Pump(state);
+        Task<ReadOnlyMemory<byte>> task = completion.Task;
+        return new ValueTask<ReadOnlyMemory<byte>>(token.CanBeCanceled ? task.WaitAsync(token) : task);
+    }
+
+    // Tests: host lider cacheado de la particion, -1 si no se conoce.
+    public int CachedLeader(int partition)
+    {
+        lock (_gate) return _states[partition]?.Leader ?? -1;
+    }
+
+    // Entries de la clave aun en el buffer de la sesion (sin confirmar).
+    public int Buffered(TKey key)
+    {
+        lock (_gate) return _session.Buffered(key);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        var waiters = new List<TaskCompletionSource<ReadOnlyMemory<byte>>>();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (KeyState state in _keys.Values)
+            {
+                waiters.AddRange(state.Waiters.Values);
+                state.Waiters.Clear();
+            }
+        }
+
+        _lifetime.Cancel();
+        await _confirmTimer.DisposeAsync().ConfigureAwait(false);
+        foreach (TaskCompletionSource<ReadOnlyMemory<byte>> waiter in waiters)
+            waiter.TrySetException(new ObjectDisposedException(GetType().Name));
+    }
+
+    KeyState KeyOf(TKey key)
+    {
+        if (_keys.TryGetValue(key, out KeyState? state)) return state;
+
+        int partition = Placement.Partition<TKey, TCodec>(key, _partitions);
+        state = new KeyState(key, PartitionOf(partition));
+        _keys.Add(key, state);
+        return state;
+    }
+
+    PartitionState PartitionOf(int partition)
+    {
+        if (_states[partition] is { } state) return state;
+
+        var replicas = new int[_replicas];
+        Placement.Replicas(_topology, _unit, partition, replicas);
+        return _states[partition] = new PartitionState(partition, replicas);
+    }
+
+    // Un solo hilo envia por clave; el resto deja el trabajo en la cola y vuelve. Envia fuera del cerrojo, en orden de seq.
+    void Pump(KeyState state)
+    {
+        lock (_gate)
+        {
+            if (state.Pumping) return;
+            state.Pumping = true;
+        }
+
+        while (true)
+        {
+            Outgoing item;
+            int host, epoch;
+            lock (_gate)
+            {
+                if (_disposed || state.Holding || state.Queue.Count == 0 || state.InFlight >= _options.MaxInFlightPerKey)
+                {
+                    state.Pumping = false;
+                    return;
+                }
+
+                // ponytail: RemoveAt(0) es O(n) en la cola de la clave. Techo: miles de llamadas encoladas en una clave; mejora:
+                // indice de cabeza o deque.
+                item = state.Queue[0];
+                state.Queue.RemoveAt(0);
+                state.InFlight++;
+                state.LastActivity = Now;
+                state.MaxSent = Math.Max(state.MaxSent, item.Request.Seq);
+                host = TargetOf(state.Partition);
+                epoch = state.Epoch;
+            }
+
+            Send(state, item, host, epoch);
+        }
+    }
+
+    void Send(KeyState state, Outgoing item, int host, int epoch)
+    {
+        // ponytail: un CTS enlazado por intento (timer del timeout). Mejora: pool con TryReset si el perfil lo pide.
+        CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        attempt.CancelAfter(_options.AttemptTimeoutMs);
+        ValueTask<GrainReply> pending;
+        try
+        {
+            pending = _connector.CallAsync(host, item.Request, item.Payload, attempt.Token);
+        }
+        catch (Exception)
+        {
+            attempt.Dispose();
+            OnLost(state, host, epoch);
+            return;
+        }
+
+        if (pending.IsCompletedSuccessfully)
+        {
+            GrainReply reply = pending.Result;
+            attempt.Dispose();
+            OnReply(state, item.Request.Seq, host, epoch, reply);
+            return;
+        }
+
+        _ = AwaitReply(state, item.Request.Seq, host, epoch, pending, attempt);
+    }
+
+    async Task AwaitReply(KeyState state, long seq, int host, int epoch, ValueTask<GrainReply> pending, CancellationTokenSource attempt)
+    {
+        GrainReply reply;
+        try
+        {
+            reply = await pending.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            OnLost(state, host, epoch);
+            return;
+        }
+        finally
+        {
+            attempt.Dispose();
+        }
+
+        OnReply(state, seq, host, epoch, reply);
+    }
+
+    void OnReply(KeyState state, long seq, int host, int epoch, GrainReply reply)
+    {
+        TaskCompletionSource<ReadOnlyMemory<byte>>? waiter = null;
+        GrainFailover? failover;
+        int holdMs = -1, retryMs = -1;
+        bool countReplay = false;
+        lock (_gate)
+        {
+            if (_disposed) return;
+
+            state.InFlight--;
+            state.LastActivity = Now;
+            _suspectUntil[host] = 0;
+            PartitionState partition = state.Partition;
+            bool current = epoch == state.Epoch;
+            switch (reply.Status)
+            {
+                case CallStatus.Ok:
+                case CallStatus.Failed:
+                case CallStatus.Expired:
+                    _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
+                    state.Waiters.Remove(seq, out waiter);
+                    if (_session.Buffered(state.Key) == 0 && state.Tracked)
+                    {
+                        partition.Buffered.Remove(state);
+                        state.Tracked = false;
+                    }
+                    // Solo un lider responde un estado final: aprenderlo si no se conocia. Un intento de una epoca anterior puede
+                    // venir del lider ya descartado.
+                    if (current)
+                    {
+                        state.Misses = 0;
+                        if (partition.Leader < 0) partition.Leader = host;
+                    }
+                    break;
+                case CallStatus.Pending when current:
+                    _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
+                    state.Misses = 0;
+                    retryMs = reply.RetryAfterMs;
+                    break;
+                case CallStatus.Electing when current:
+                    _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
+                    state.Misses = 0;
+                    // Hint = el propio host: lider recien elegido aun sin lease; se espera y se repite en el mismo host.
+                    int electingHint = HostOf(reply.LeaderHint);
+                    if (electingHint >= 0) partition.Leader = electingHint;
+                    else Forget(partition, host);
+                    holdMs = Hold(state, reply.RetryAfterMs);
+                    countReplay = true;
+                    break;
+                case CallStatus.NotLeader when current:
+                    _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
+                    int hint = HostOf(reply.LeaderHint);
+                    if (hint >= 0 && hint != host) partition.Leader = hint;
+                    else Forget(partition, host);
+                    holdMs = Redirect(state, countFailover: true);
+                    countReplay = true;
+                    break;
+                case CallStatus.Retry when current:
+                    _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
+                    holdMs = Redirect(state, countFailover: false);
+                    break;
+            }
+
+            failover = CheckFailover(partition);
+        }
+
+        if (waiter is not null)
+        {
+            switch (reply.Status)
+            {
+                case CallStatus.Ok:
+                    waiter.TrySetResult(reply.Result);
+                    break;
+                case CallStatus.Failed:
+                    waiter.TrySetException(new GrainCallException(Encoding.UTF8.GetString(reply.Result.Span)));
+                    break;
+                default:
+                    waiter.TrySetException(new GrainResultExpiredException());
+                    break;
+            }
+        }
+
+        if (holdMs >= 0) _ = HoldThenReplay(state, holdMs, countReplay);
+        else if (retryMs >= 0) _ = RetryPending(state, retryMs, epoch);
+        Pump(state);
+        Raise(failover);
+    }
+
+    // Timeout o excepcion del conector: el host queda sospechoso; las particiones cacheadas en el repiten todo lo bufferado de
+    // sus claves y pasan a la siguiente replica.
+    void OnLost(KeyState state, int host, int epoch)
+    {
+        List<KeyState>? pumps = null;
+        List<KeyState>? holds = null;
+        lock (_gate)
+        {
+            if (_disposed) return;
+
+            state.InFlight--;
+            state.LastActivity = Now;
+            _suspectUntil[host] = Now + _options.AttemptTimeoutMs;
+            foreach (PartitionState? partition in _states)
+            {
+                if (partition is null || partition.Leader != host) continue;
+
+                Forget(partition, host);
+                foreach (KeyState key in partition.Buffered)
+                {
+                    if (key.Holding) continue;
+                    (Redirect(key, countFailover: true) >= 0 ? holds ??= new() : pumps ??= new()).Add(key);
+                }
+            }
+
+            // Intento actual de una particion sin lider conocido: probar la siguiente replica.
+            if (epoch == state.Epoch && !state.Holding)
+            {
+                Forget(state.Partition, host);
+                (Redirect(state, countFailover: true) >= 0 ? holds ??= new() : pumps ??= new()).Add(state);
+            }
+        }
+
+        if (holds is not null)
+            foreach (KeyState key in holds) _ = HoldThenReplay(key, _options.RedirectBackoffMs, countFailover: true);
+        if (pumps is not null)
+            foreach (KeyState key in pumps) Pump(key);
+        Pump(state);
+    }
+
+    // Repeticion completa ya, o tras una vuelta de replicas sin progreso, espera de RedirectBackoffMs. Devuelve la espera o -1.
+    int Redirect(KeyState state, bool countFailover)
+    {
+        if (++state.Misses > state.Partition.Replicas.Length) return Hold(state, _options.RedirectBackoffMs);
+
+        ReplayLocked(state, countFailover);
+        return -1;
+    }
+
+    // Detiene los envios de la clave hasta la repeticion; los intentos en vuelo pasan a ser de una epoca anterior.
+    static int Hold(KeyState state, int delayMs)
+    {
+        state.Holding = true;
+        state.Epoch++;
+        return Math.Max(delayMs, 0);
+    }
+
+    async Task HoldThenReplay(KeyState state, int delayMs, bool countFailover)
+    {
+        try
+        {
+            await Task.Delay(delayMs, _lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        GrainFailover? failover;
+        lock (_gate)
+        {
+            if (_disposed || !state.Holding) return;
+            state.Holding = false;
+            ReplayLocked(state, countFailover);
+            failover = CheckFailover(state.Partition);
+        }
+
+        Pump(state);
+        Raise(failover);
+    }
+
+    // Pending: tras RetryAfterMs se reenvia solo ese seq (TakeReplay sin repeticion completa da solo los marcados).
+    async Task RetryPending(KeyState state, int delayMs, int epoch)
+    {
+        try
+        {
+            await Task.Delay(delayMs, _lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            // Una repeticion completa posterior ya lo cubrio (y TakeReplay limpio la marca).
+            if (_disposed || state.Holding || state.Epoch != epoch) return;
+
+            _session.TakeReplay(state.Key, _scratch);
+            foreach ((CallRequest<TKey> request, ReadOnlyMemory<byte> payload) in _scratch) Merge(state, new Outgoing(request, payload));
+            _scratch.Clear();
+        }
+
+        Pump(state);
+    }
+
+    // Toda la cola pendiente esta en el buffer sin respuesta, asi que la repeticion completa la sustituye (en orden de seq).
+    void ReplayLocked(KeyState state, bool countFailover)
+    {
+        state.Epoch++;
+        _session.RequestConfirm(state.Key);
+        _session.TakeReplay(state.Key, _scratch);
+        state.Queue.Clear();
+        int resent = 0;
+        foreach ((CallRequest<TKey> request, ReadOnlyMemory<byte> payload) in _scratch)
+        {
+            state.Queue.Add(new Outgoing(request, payload));
+            if (request.Seq <= state.MaxSent) resent++;
+        }
+        _scratch.Clear();
+        if (countFailover) state.Partition.Replayed += resent;
+    }
+
+    static void Merge(KeyState state, Outgoing item)
+    {
+        List<Outgoing> queue = state.Queue;
+        int low = 0, high = queue.Count;
+        while (low < high)
+        {
+            int mid = (low + high) >>> 1;
+            if (queue[mid].Request.Seq < item.Request.Seq) low = mid + 1;
+            else high = mid;
+        }
+
+        if (low < queue.Count && queue[low].Request.Seq == item.Request.Seq) queue[low] = item;
+        else queue.Insert(low, item);
+    }
+
+    // Lider cacheado; si no, la primera replica no sospechosa desde el cursor (o la del cursor si todas lo son).
+    int TargetOf(PartitionState partition)
+    {
+        if (partition.Leader >= 0) return partition.Leader;
+
+        int[] replicas = partition.Replicas;
+        long now = Now;
+        for (int i = 0; i < replicas.Length; i++)
+        {
+            int host = replicas[(partition.Cursor + i) % replicas.Length];
+            if (_suspectUntil[host] <= now) return host;
+        }
+        return replicas[partition.Cursor];
+    }
+
+    // El host ya no sirve la particion: lider desconocido y cursor a la replica siguiente. Si ya se cacheo otro lider, no cambia.
+    static void Forget(PartitionState partition, int host)
+    {
+        if (partition.Leader >= 0 && partition.Leader != host) return;
+
+        partition.Leader = -1;
+        int[] replicas = partition.Replicas;
+        for (int rank = 0; rank < replicas.Length; rank++)
+        {
+            if (replicas[rank] != host) continue;
+            partition.Cursor = (rank + 1) % replicas.Length;
+            return;
+        }
+    }
+
+    // Hint de nodo Raft (indice + 1, 0 = desconocido) a indice de host, o -1.
+    int HostOf(int hint) => hint > 0 && hint <= _topology.Count ? hint - 1 : -1;
+
+    // Un evento por cambio de lider conocido a otro conocido, con lo repetido desde que se perdio el anterior.
+    static GrainFailover? CheckFailover(PartitionState partition)
+    {
+        if (partition.Leader < 0) return null;
+
+        GrainFailover? failover = null;
+        if (partition.LastKnown >= 0 && partition.LastKnown != partition.Leader)
+            failover = new GrainFailover(partition.Index, partition.LastKnown, partition.Leader, partition.Replayed);
+        partition.LastKnown = partition.Leader;
+        partition.Replayed = 0;
+        return failover;
+    }
+
+    void Raise(GrainFailover? failover)
+    {
+        if (failover is not { } value) return;
+        try
+        {
+            Failover?.Invoke(value);
+        }
+        catch (Exception)
+        {
+            // Un handler que lanza no puede dejar el router a medias: ya se envio todo lo que tocaba.
+        }
+    }
+
+    // Timer: repite las claves con entries sin confirmar e inactivas al menos ConfirmIntervalMs (spec §6.6).
+    void Confirm()
+    {
+        List<KeyState>? due = null;
+        lock (_gate)
+        {
+            if (_disposed) return;
+
+            long now = Now;
+            foreach (PartitionState? partition in _states)
+            {
+                if (partition is null) continue;
+                foreach (KeyState state in partition.Buffered)
+                {
+                    if (state.Holding || state.InFlight > 0 || state.Queue.Count > 0 || now - state.LastActivity < _options.ConfirmIntervalMs
+                        || !_session.HasUnconfirmed(state.Key)) continue;
+
+                    ReplayLocked(state, countFailover: false);
+                    (due ??= new()).Add(state);
+                }
+            }
+        }
+
+        if (due is not null)
+            foreach (KeyState state in due) Pump(state);
+    }
+}
