@@ -95,6 +95,7 @@ public class WireTest
             new(CallStatus.Failed, 8, 0, 0, "boom"u8.ToArray()),
             new(CallStatus.NotLeader, 9, 3, 0, default),
             new(CallStatus.Electing, 10, 0, 250, default),
+            new(CallStatus.Electing, 10, 2, 50, default),
             new(CallStatus.Retry, 11, 0, 0, default),
             new(CallStatus.Pending, 12, 0, 40, default),
             new(CallStatus.Expired, 13, 0, 0, default),

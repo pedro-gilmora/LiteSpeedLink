@@ -15,7 +15,9 @@ public readonly record struct GrainFailover(int Partition, int From, int To, int
 /// Hilos: thread-safe. Un unico cerrojo guarda la sesion y el estado del router; nunca se mantiene durante un await ni durante la
 /// llamada al conector. Por clave, un solo hilo a la vez envia (bandera Pumping), en orden de seq y con a lo sumo
 /// <see cref="GrainRouterOptions.MaxInFlightPerKey"/> en vuelo; la repeticion va antes que las llamadas nuevas. Las respuestas a
-/// intentos de una epoca anterior de la clave (antes de su ultima repeticion completa) solo cuentan si son finales.
+/// intentos de una epoca anterior de la clave (antes de su ultima repeticion completa) solo cuentan si son finales. Esos intentos
+/// viejos siguen ocupando hueco de la ventana hasta responder o vencer, asi que retrasan una repeticion como mucho
+/// <see cref="GrainRouterOptions.AttemptTimeoutMs"/>. El timeout no depende de que el conector respete su token.
 /// </para>
 /// <para>
 /// Contrato: <c>args</c> se guarda sin copiar hasta que el request se confirma (puede repetirse despues de que la llamada
@@ -70,11 +72,15 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     // ponytail: un cerrojo para todo el router (secciones cortas, sin awaits). Techo: contencion con muchos hilos llamando a la
     // vez; mejora: cerrojo por particion con la sesion aparte.
     readonly object _gate = new();
+    // ponytail: las claves nunca se borran, igual que los canales de la sesion (continuidad de seq). Techo: un KeyState por clave
+    // usada alguna vez; mejora en P2c: acotar por las claves vivas del cliente.
     readonly Dictionary<TKey, KeyState> _keys = new();
     readonly PartitionState?[] _states;
     readonly long[] _suspectUntil;
     readonly List<(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload)> _scratch = new();
     readonly CancellationTokenSource _lifetime = new();
+    // Copiado en el constructor: sigue usable tras Dispose de _lifetime (cancelado antes de liberarlo).
+    readonly CancellationToken _stopping;
     readonly Timer _confirmTimer;
     bool _disposed;
 
@@ -88,7 +94,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThan(replicas, topology.Count);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.AttemptTimeoutMs, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxInFlightPerKey, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.DedupRetentionMs, 8);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ConfirmIntervalMs, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ConfirmIntervalMs, options.DedupRetentionMs / 8);
         ArgumentOutOfRangeException.ThrowIfNegative(options.RedirectBackoffMs);
 
         _topology = topology;
@@ -100,9 +108,14 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         _session = new GrainClientSession<TKey>(clientId);
         _states = new PartitionState?[partitions];
         _suspectUntil = new long[topology.Count];
+        _stopping = _lifetime.Token;
         _confirmTimer = new Timer(static s => ((GrainRouter<TKey, TCodec>)s!).Confirm(), this, options.ConfirmIntervalMs, options.ConfirmIntervalMs);
     }
 
+    /// <summary>
+    /// Cambio del lider cacheado de una particion. Los handlers pueden correr en el hilo que esta enviando: no deben bloquearse
+    /// esperando una llamada a la misma clave, y eventos lanzados desde hilos distintos pueden llegar desordenados.
+    /// </summary>
     public event Action<GrainFailover>? Failover;
 
     static long Now => Environment.TickCount64;
@@ -159,6 +172,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         }
 
         _lifetime.Cancel();
+        _lifetime.Dispose();
         await _confirmTimer.DisposeAsync().ConfigureAwait(false);
         foreach (TaskCompletionSource<ReadOnlyMemory<byte>> waiter in waiters)
             waiter.TrySetException(new ObjectDisposedException(GetType().Name));
@@ -222,7 +236,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     void Send(KeyState state, Outgoing item, int host, int epoch)
     {
         // ponytail: un CTS enlazado por intento (timer del timeout). Mejora: pool con TryReset si el perfil lo pide.
-        CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(_stopping);
         attempt.CancelAfter(_options.AttemptTimeoutMs);
         ValueTask<GrainReply> pending;
         try
@@ -252,7 +266,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         GrainReply reply;
         try
         {
-            reply = await pending.ConfigureAwait(false);
+            reply = await pending.AsTask().WaitAsync(attempt.Token).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -282,6 +296,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
             _suspectUntil[host] = 0;
             PartitionState partition = state.Partition;
             bool current = epoch == state.Epoch;
+            // La espera la marca el servidor: acotada para que un valor absurdo no congele la clave.
+            int retryAfterMs = Math.Clamp(reply.RetryAfterMs, 0, _options.AttemptTimeoutMs);
             switch (reply.Status)
             {
                 case CallStatus.Ok:
@@ -289,11 +305,6 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.Expired:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     state.Waiters.Remove(seq, out waiter);
-                    if (_session.Buffered(state.Key) == 0 && state.Tracked)
-                    {
-                        partition.Buffered.Remove(state);
-                        state.Tracked = false;
-                    }
                     // Solo un lider responde un estado final: aprenderlo si no se conocia. Un intento de una epoca anterior puede
                     // venir del lider ya descartado.
                     if (current)
@@ -305,7 +316,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.Pending when current:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     state.Misses = 0;
-                    retryMs = reply.RetryAfterMs;
+                    retryMs = retryAfterMs;
                     break;
                 case CallStatus.Electing when current:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
@@ -314,7 +325,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     int electingHint = HostOf(reply.LeaderHint);
                     if (electingHint >= 0) partition.Leader = electingHint;
                     else Forget(partition, host);
-                    holdMs = Hold(state, reply.RetryAfterMs);
+                    holdMs = Hold(state, retryAfterMs);
                     countReplay = true;
                     break;
                 case CallStatus.NotLeader when current:
@@ -329,6 +340,13 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     holdMs = Redirect(state, countFailover: false);
                     break;
+            }
+
+            // Cualquier respuesta con watermark puede vaciar el buffer de la clave.
+            if (state.Tracked && _session.Buffered(state.Key) == 0)
+            {
+                partition.Buffered.Remove(state);
+                state.Tracked = false;
             }
 
             failover = CheckFailover(partition);
@@ -417,7 +435,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     {
         try
         {
-            await Task.Delay(delayMs, _lifetime.Token).ConfigureAwait(false);
+            await Task.Delay(delayMs, _stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -442,7 +460,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     {
         try
         {
-            await Task.Delay(delayMs, _lifetime.Token).ConfigureAwait(false);
+            await Task.Delay(delayMs, _stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

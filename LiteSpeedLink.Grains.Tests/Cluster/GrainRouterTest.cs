@@ -171,6 +171,131 @@ public class GrainRouterTest
             failovers.Select(f => (f.Partition, f.From, f.To)).Should().Equal((0, Ranks[0], Ranks[1]), (0, Ranks[1], Ranks[2]));
             failovers.Should().AllSatisfy(f => f.Replayed.Should().BeGreaterThan(0));
         }
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Should().AllSatisfy(s => s.Ack.Should().BeLessThanOrEqualTo(s.SeenWatermark));
+        sent.Should().Contain(s => s.Ack > 0);
+    }
+
+    [Fact]
+    public async Task HostLossReplaysOnlyPartitionsOnThatHost()
+    {
+        const int partitions = 16;
+        static int PartitionOf(long key) => Placement.Partition<long, LongCodec>(key, partitions);
+        static int[] RanksIn(int partition)
+        {
+            var ranks = new int[3];
+            Placement.Replicas(Topology, Unit, partition, ranks);
+            return ranks;
+        }
+
+        long lost = 1;
+        int dead = RanksIn(PartitionOf(lost))[0];
+        long sibling = Enumerable.Range(2, 1000).First(k => PartitionOf(k) != PartitionOf(lost) && RanksIn(PartitionOf(k))[0] == dead);
+        long other = Enumerable.Range(2, 1000).First(k => RanksIn(PartitionOf(k))[0] != dead);
+        int down = 0;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            int[] ranks = RanksIn(PartitionOf(request.Key));
+            bool isDown = Volatile.Read(ref down) == 1;
+            if (isDown && host == dead) throw new IOException("host down");
+            int leader = isDown && ranks[0] == dead ? ranks[1] : ranks[0];
+            if (host != leader) return Reply(CallStatus.NotLeader, hint: leader + 1);
+            // Antes de la caida, Ok sin cubrir: cada clave queda con un entry sin confirmar.
+            return isDown ? Ok(request.Seq, request.Seq) : Ok(0, request.Seq);
+        });
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, partitions, 3, connector, new GrainRouterOptions(), clientId: 7);
+
+        foreach (long key in new[] { lost, sibling, other }) await router.CallAsync(key, false, Encode(key), default);
+        router.CachedLeader(PartitionOf(sibling)).Should().Be(dead);
+
+        Volatile.Write(ref down, 1);
+        Decode(await router.CallAsync(lost, false, Encode(2), default)).Should().Be(2);
+        Eventually(() => router.Buffered(sibling) == 0, 5000);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Where(s => s.Key == sibling).Select(s => s.Host).Should().Equal(dead, RanksIn(PartitionOf(sibling))[1]);
+        sent.Where(s => s.Key == other).Should().ContainSingle();
+        router.Buffered(other).Should().Be(1);
+        router.CachedLeader(PartitionOf(other)).Should().Be(RanksIn(PartitionOf(other))[0]);
+        router.CachedLeader(PartitionOf(lost)).Should().Be(RanksIn(PartitionOf(lost))[1]);
+    }
+
+    [Fact]
+    public async Task NotLeaderBurstReplaysOnce()
+    {
+        int first = Ranks[0], second = Ranks[1];
+        var gate = new TaskCompletionSource<GrainReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connector = new ScriptedConnector((host, request, _, _) =>
+            host == first ? new ValueTask<GrainReply>(gate.Task)
+            : host == second ? Ok(request.Seq, request.Seq)
+            : Reply(CallStatus.NotLeader, hint: second + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { MaxInFlightPerKey = 16 });
+
+        Task<ReadOnlyMemory<byte>>[] calls = Enumerable.Range(1, 16).Select(i => router.CallAsync(1, false, Encode(i), default).AsTask()).ToArray();
+        connector.Snapshot().Select(s => (s.Host, s.Seq)).Should().Equal(Enumerable.Range(1, 16).Select(i => (first, (long)i)));
+
+        gate.SetResult(new GrainReply(CallStatus.NotLeader, 0, second + 1, 0, default));
+        await Task.WhenAll(calls);
+
+        connector.Snapshot().Where(s => s.Host == second).Select(s => s.Seq).Should().Equal(Enumerable.Range(1, 16).Select(i => (long)i));
+    }
+
+    [Fact]
+    public async Task DisposeFailsWaitersCancelOnlyAbandons()
+    {
+        var gate = new TaskCompletionSource<GrainReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken attemptToken = default;
+        var connector = new ScriptedConnector((_, request, _, token) =>
+        {
+            if (request.Seq > 1) return Hang(token);
+            attemptToken = token;
+            return new ValueTask<GrainReply>(gate.Task);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector);
+
+        using var caller = new CancellationTokenSource();
+        ValueTask<ReadOnlyMemory<byte>> abandoned = router.CallAsync(1, false, Encode(1), caller.Token);
+        caller.Cancel();
+        Func<Task> wait = async () => await abandoned;
+        await wait.Should().ThrowAsync<OperationCanceledException>();
+
+        // La espera se abandono, el envio no: el request sigue en vuelo y su respuesta lo confirma.
+        attemptToken.IsCancellationRequested.Should().BeFalse();
+        router.Buffered(1).Should().Be(1);
+        gate.SetResult(new GrainReply(CallStatus.Ok, 1, 0, 0, default));
+        Eventually(() => router.Buffered(1) == 0, 5000);
+
+        ValueTask<ReadOnlyMemory<byte>> pending = router.CallAsync(1, false, Encode(2), default);
+        await router.DisposeAsync();
+        Func<Task> disposed = async () => await pending;
+        await disposed.Should().ThrowAsync<ObjectDisposedException>();
+        Func<Task> after = async () => await router.CallAsync(1, false, Encode(3), default);
+        await after.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public async Task ElectingWithoutHintMovesToNextReplica()
+    {
+        const int retryAfterMs = 50;
+        int first = Ranks[0], second = Ranks[1];
+        var connector = new ScriptedConnector((host, request, _, _) =>
+            host == first ? (request.Seq == 1 ? Ok(1, 1) : Reply(CallStatus.Electing, retryAfterMs: retryAfterMs))
+            : host == second ? Ok(request.Seq, request.Seq)
+            : Reply(CallStatus.NotLeader, hint: second + 1));
+        var failovers = new List<GrainFailover>();
+        await using GrainRouter<long, LongCodec> router = Router(connector);
+        router.Failover += f => { lock (failovers) failovers.Add(f); };
+
+        await router.CallAsync(1, false, Encode(1), default);
+        router.CachedLeader(0).Should().Be(first);
+        Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Select(s => (s.Host, s.Seq)).Should().Equal((first, 1L), (first, 2L), (second, 2L));
+        Ms(sent[1].At, sent[2].At).Should().BeGreaterThanOrEqualTo(retryAfterMs - 20);
+        router.CachedLeader(0).Should().Be(second);
+        lock (failovers) failovers.Should().Equal(new GrainFailover(0, first, second, 1));
     }
 
     [Fact]
@@ -232,18 +357,36 @@ public class GrainRouterTest
         Ms(sent[0].At, sent[1].At).Should().BeGreaterThanOrEqualTo(confirmMs - 20);
     }
 
-    // Conector con respuestas guionizadas por host; registra cada envio con su instante.
+    // Conector con respuestas guionizadas por host; registra cada envio con su instante y el mayor watermark ya respondido.
     sealed class ScriptedConnector(Func<int, CallRequest<long>, ReadOnlyMemory<byte>, CancellationToken, ValueTask<GrainReply>> script)
         : IGrainConnector<long>
     {
-        public readonly record struct Sent(int Host, long Key, long Seq, long Ack, long At);
+        public readonly record struct Sent(int Host, long Key, long Seq, long Ack, long At, long SeenWatermark);
 
         readonly List<Sent> _sent = new();
+        // Mayor watermark respondido por clave.
+        readonly Dictionary<long, long> _watermarks = new();
 
         public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<long> request, ReadOnlyMemory<byte> args, CancellationToken token)
         {
-            lock (_sent) _sent.Add(new Sent(hostIndex, request.Key, request.Seq, request.ClientAck, Stopwatch.GetTimestamp()));
-            return script(hostIndex, request, args, token);
+            lock (_sent) _sent.Add(new Sent(hostIndex, request.Key, request.Seq, request.ClientAck, Stopwatch.GetTimestamp(), _watermarks.GetValueOrDefault(request.Key)));
+            ValueTask<GrainReply> reply = script(hostIndex, request, args, token);
+            if (!reply.IsCompletedSuccessfully) return Observe(request.Key, reply);
+            Raise(request.Key, reply.Result.Watermark);
+            return reply;
+        }
+
+        async ValueTask<GrainReply> Observe(long key, ValueTask<GrainReply> pending)
+        {
+            GrainReply reply = await pending;
+            Raise(key, reply.Watermark);
+            return reply;
+        }
+
+        // El router solo conoce watermarks ya respondidos: su ack nunca puede superarlos.
+        void Raise(long key, long watermark)
+        {
+            lock (_sent) _watermarks[key] = Math.Max(_watermarks.GetValueOrDefault(key), watermark);
         }
 
         public Sent[] Snapshot()

@@ -513,10 +513,12 @@ public sealed class PartitionMachine<TKey, TCodec>
     {
         ActivationEpoch++;
 
-        // Como en Admit: lider conocido, NotLeader(hint); si no, Electing.
+        // Como en Admit: lider conocido, NotLeader(hint); si no, Electing. Reelegido este nodo (hint = si mismo): Electing tras un
+        // latido con hint = si mismo, para que el cliente reintente aqui sin perder el lider cacheado.
         int hint = Node.Leader;
-        CallStatus status = hint != 0 ? CallStatus.NotLeader : CallStatus.Electing;
-        int retryAfterMs = hint != 0 ? 0 : Node.Options.ElectionTimeoutMinMs;
+        (CallStatus status, int retryAfterMs) = hint == 0 ? (CallStatus.Electing, Node.Options.ElectionTimeoutMinMs)
+            : hint == Node.Id ? (CallStatus.Electing, Node.Options.HeartbeatIntervalMs)
+            : (CallStatus.NotLeader, 0);
         foreach (long ticket in _tickets.Keys)
         {
             _out.Add(new Publication(ticket, status, default, 0, hint, retryAfterMs));

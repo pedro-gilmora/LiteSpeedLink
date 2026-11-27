@@ -513,6 +513,38 @@ public class PartitionMachineTest
     }
 
     [Fact]
+    public void ReelectedLeaderFencesWithElectingSelf()
+    {
+        var c = new PartitionTestCluster();
+        int a = c.WaitForReadyLeader();
+        long term = c[a].Node.Term;
+        var open = c.Admit(a, 1, 1, 1);
+        open.Kind.Should().Be(AdmissionKind.Execute);
+
+        // La maquina de `a` no observa nada hasta que `a` vuelve a ser lider en un termino nuevo: el cercado ve hint = si mismo.
+        Action<RaftNode> apply = c.Raft.Apply!;
+        c.Raft.Apply = node => { if (node.Id != a) apply(node); };
+        c.Raft.Isolated.Add(a);
+        int b = c.WaitForReadyLeader(except: a);
+        c.Raft.Isolated.Remove(a);
+        c.Run(500);
+        int other = 6 - a - b;
+        c.Raft.Isolated.Add(b);
+        c.Raft.Frozen.Add(other);
+        for (int waited = 0; !(c[a].Node.Role == RaftRole.Leader && c[a].Node.Term > term) && waited < 20_000; waited += RaftTestCluster.TickMs)
+            c.Run(RaftTestCluster.TickMs);
+        c[a].Node.Role.Should().Be(RaftRole.Leader);
+        c[a].Node.Term.Should().BeGreaterThan(term);
+
+        c.Raft.Apply = apply;
+        c.Drain(a);
+        var fenced = c.PublicationsOf(a, open.Ticket).Should().ContainSingle().Subject;
+        fenced.Status.Should().Be(CallStatus.Electing);
+        fenced.LeaderHint.Should().Be(a);
+        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+    }
+
+    [Fact]
     public void NewLeaderAnswersElectingUntilReady()
     {
         var c = new PartitionTestCluster();

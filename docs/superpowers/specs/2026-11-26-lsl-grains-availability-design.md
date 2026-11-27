@@ -479,8 +479,9 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   status travels in the payload:
   - request body = `[clientId:8 LE][seq varint][ack delta varint (Seq - ClientAck >= 1)][operation arguments]`;
   - response body = `[grain status:1][watermark varint]` followed by, per status: `Ok` the result bytes, `Failed` the UTF-8
-    error, `NotLeader` the leader's host index + 1 as a varint (0 = unknown), `Electing`/`Pending` `RetryAfterMs` as a varint,
-    `Retry`/`Expired` nothing.
+    error, `NotLeader` the leader's host index + 1 as a varint (0 = unknown), `Electing` `RetryAfterMs` as a varint then the
+    leader hint as a varint (host index + 1, 0 = unknown; a new leader not yet ready names itself), `Pending` `RetryAfterMs`
+    as a varint only, `Retry`/`Expired` nothing.
   - `[Durable]` is known per operation at compile time, so it is not on the wire.
 - **New status `Expired`:** a replayed `[Durable]` call whose stored result has expired (8). The client surfaces it as an error;
   it is never confused with an empty result.

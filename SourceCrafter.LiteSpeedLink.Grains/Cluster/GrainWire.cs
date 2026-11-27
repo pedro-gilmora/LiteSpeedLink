@@ -48,6 +48,9 @@ public static class GrainWire
                 WriteLong(writer, reply.LeaderHint);
                 break;
             case CallStatus.Electing:
+                WriteLong(writer, reply.RetryAfterMs);
+                WriteLong(writer, reply.LeaderHint);
+                break;
             case CallStatus.Pending:
                 WriteLong(writer, reply.RetryAfterMs);
                 break;
@@ -74,6 +77,8 @@ public static class GrainWire
         int leaderHint = 0, retryAfterMs = 0;
         if (callStatus == CallStatus.NotLeader) leaderHint = ReadInt(ref source);
         else if (callStatus is CallStatus.Electing or CallStatus.Pending) retryAfterMs = ReadInt(ref source);
+        // Electing lleva tambien la pista: el lider recien elegido aun sin lease se indica a si mismo.
+        if (callStatus == CallStatus.Electing) leaderHint = ReadInt(ref source);
         if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras la respuesta.");
         return new GrainReply(callStatus, watermark, leaderHint, retryAfterMs, default);
     }
