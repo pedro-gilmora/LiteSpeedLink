@@ -66,11 +66,8 @@ public class GrainClientSessionTest
         var session = new GrainClientSession<long>(Client);
         for (byte i = 1; i <= 4; i++) session.Next(1, false, Payload(i));
 
-        session.OnReply(1, 1, CallStatus.Ok, 0);
-        session.Buffered(1).Should().Be(4);
-
         // Seq 1 recibido y cubierto: se descarta. Seq 2 cubierto pero no recibido: se queda.
-        session.OnReply(1, 2, CallStatus.Pending, 2);
+        session.OnReply(1, 1, CallStatus.Ok, 2);
         session.Buffered(1).Should().Be(3);
 
         // Seq 4 recibido fuera de orden, no cubierto: se queda. Seq 3 recibido y cubierto tras un hueco: se queda hasta cerrar el hueco.
@@ -113,7 +110,8 @@ public class GrainClientSessionTest
         var session = new GrainClientSession<long>(Client);
         for (byte i = 1; i <= 4; i++) session.Next(1, false, Payload(i));
         session.OnReply(1, 1, CallStatus.Ok, 0);
-        session.OnReply(1, 2, CallStatus.Electing, 2);
+        session.OnReply(1, 2, CallStatus.Ok, 2);
+        session.OnConnectionLost();
 
         var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
         session.TakeReplay(1, replay);
@@ -136,5 +134,124 @@ public class GrainClientSessionTest
 
         session.Next(1, false, Payload(3)).Seq.Should().Be(3);
         session.Buffered(1).Should().Be(3);
+    }
+
+    [Fact]
+    public void CoveredButUnreceivedIsReplayed()
+    {
+        var session = new GrainClientSession<long>(Client);
+        for (byte i = 1; i <= 3; i++) session.Next(1, true, Payload(i));
+
+        session.OnReply(1, 1, CallStatus.Ok, 1);
+        session.OnReply(1, 2, CallStatus.NotLeader, 0);
+        // Seq 3 llega con watermark 3: el seq 2 queda cubierto pero sin respuesta propia.
+        session.OnReply(1, 3, CallStatus.Ok, 3);
+        session.NeedsReplay(1).Should().BeTrue();
+
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+
+        session.NeedsReplay(1).Should().BeFalse();
+        replay.Select(r => r.Request.Seq).Should().Equal(2);
+        replay[0].Request.ClientAck.Should().Be(1);
+
+        // Duplicate del servidor con el resultado guardado: cierra el prefijo y vacia el buffer.
+        session.OnReply(1, 2, CallStatus.Ok, 3);
+        session.Buffered(1).Should().Be(0);
+        session.HasUncovered(1).Should().BeFalse();
+    }
+
+    [Fact]
+    public void WatermarkNeverRegresses()
+    {
+        var session = new GrainClientSession<long>(Client);
+        for (byte i = 1; i <= 4; i++) session.Next(1, false, Payload(i));
+        for (long seq = 1; seq <= 3; seq++) session.OnReply(1, seq, CallStatus.Ok, 3);
+
+        // Un reply tardio con watermark 0 no reabre lo ya cubierto.
+        session.OnReply(1, 4, CallStatus.NotLeader, 0);
+        session.Next(1, false, Payload(5)).ClientAck.Should().Be(3);
+
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+
+        replay.Select(r => r.Request.Seq).Should().Equal(4, 5);
+        replay.Should().OnlyContain(r => r.Request.ClientAck == 3);
+    }
+
+    [Fact]
+    public void FailedReplyIsFinal()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, false, Payload(1));
+        session.Next(1, false, Payload(2));
+
+        session.OnReply(1, 1, CallStatus.Failed, 1);
+
+        session.Buffered(1).Should().Be(1);
+        session.NeedsReplay(1).Should().BeFalse();
+        session.Next(1, false, Payload(3)).ClientAck.Should().Be(1);
+    }
+
+    [Fact]
+    public void PendingAndElectingRetryOnlyTheirSeq()
+    {
+        var session = new GrainClientSession<long>(Client);
+        for (byte i = 1; i <= 3; i++) session.Next(1, false, Payload(i));
+        session.OnReply(1, 1, CallStatus.Ok, 0);
+        session.OnReply(1, 2, CallStatus.Pending, 0);
+
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.NeedsReplay(1).Should().BeTrue();
+        session.TakeReplay(1, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(2);
+        session.NeedsReplay(1).Should().BeFalse();
+
+        session.OnReply(1, 3, CallStatus.Electing, 0);
+        replay.Clear();
+        session.TakeReplay(1, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(3);
+    }
+
+    [Fact]
+    public void ConnectionLossReplaysEveryKey()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, false, Payload(1));
+        session.Next(2, false, Payload(2));
+        session.OnReply(1, 1, CallStatus.Ok, 0);
+
+        session.OnConnectionLost();
+        session.NeedsReplay(1).Should().BeTrue();
+        session.NeedsReplay(2).Should().BeTrue();
+
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(1);
+        session.NeedsReplay(1).Should().BeFalse();
+
+        replay.Clear();
+        session.TakeReplay(2, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(1);
+    }
+
+    [Fact]
+    public void ConfirmReplaysReceivedUncovered()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, false, Payload(1));
+        session.Next(1, false, Payload(2));
+        session.OnReply(1, 1, CallStatus.Ok, 0);
+        session.HasUncovered(1).Should().BeTrue();
+
+        session.RequestConfirm(1);
+        session.NeedsReplay(1).Should().BeTrue();
+        var replay = new List<(CallRequest<long> Request, ReadOnlyMemory<byte> Payload)>();
+        session.TakeReplay(1, replay);
+        replay.Select(r => r.Request.Seq).Should().Equal(1, 2);
+
+        // Duplicate con watermark 1: el input queda cubierto y deja de necesitar confirmacion.
+        session.OnReply(1, 1, CallStatus.Ok, 1);
+        session.HasUncovered(1).Should().BeFalse();
     }
 }
