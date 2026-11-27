@@ -1175,6 +1175,12 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Ruta fija del dll del parcial en el csproj.
       - El paso de pruebas de CI sin `-p:Version`.
       - El README debe decir que las instancias se liberan aunque haya llamadas en curso al vencer el plazo.
+- [x] **P2a. Nucleo Raft** (`SourceCrafter.LiteSpeedLink.Grains`, espacio `SourceCrafter.LiteSpeedLink.Raft`; plan `docs/superpowers/plans/2026-11-26-lsl-grains-p2a-raft-core.md`). Maquina de estados determinista (sin reloj, hilos ni azar propio): `RaftLog`, `RaftNode` con PreVote/Vote, CheckQuorum por rondas, stickiness, estado duro persistido, aprendices en `Recovering` con salida aislada por encarnacion, replicacion con snapshots y lease del lider desde t0 del envio (spec 6.3).
+  - Pruebas unitarias: `RaftLogTest`, `RaftElectionTest`, `RaftReplicationTest`, `RaftLeaseTest`.
+  - Simulacion determinista (`Raft/Simulation`): deriva de reloj por nodo, red con retardo 1-30 ms, perdida 5 % y duplicados 2 %, particiones (grupos y enlaces sueltos), pausas de 0,5-3 s, caidas con perdida de memoria (presupuesto: minoria caida o en `Recovering`; a veces reinicio doble), rafagas y huecos de carga, compactacion cada 100 aplicados. Cinco invariantes tras cada evento: un lider por termino, log matching, ningun commit perdido (con completitud del lider), seguridad de la maquina de estados y lease.
+    - `SafetyHoldsAcrossSeeds` (3 y 5 votantes, 60 s simulados por semilla): 300 semillas por defecto (~4 s), 3000 y 30000 semillas una vez (`RAFT_SIM_SEEDS`), sin fallos.
+    - `LivenessAfterHealing` (semillas 1-50, 3 y 5 votantes): tras curar a los 40 s, lider y propuesta nueva aplicada en todos los nodos en 20 s.
+    - `SeedsAreReproducible`: misma semilla, mismo hash de traza.
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).
