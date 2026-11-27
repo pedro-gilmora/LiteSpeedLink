@@ -1,0 +1,129 @@
+using FluentAssertions;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+public class RaftLogTest
+{
+    static RaftEntry Entry(long index, long term) => new(term, index, RaftEntryKind.Normal, default);
+
+    [Fact]
+    public void EmptyLogMatchesZero()
+    {
+        var log = new RaftLog();
+
+        log.Matches(0, 0).Should().BeTrue();
+        log.LastIndex.Should().Be(0);
+    }
+
+    [Fact]
+    public void AppendExtendsAndReportsLastIndex()
+    {
+        var log = new RaftLog();
+
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1) }).Should().Be(2);
+
+        log.LastIndex.Should().Be(2);
+        log.LastTerm.Should().Be(1);
+    }
+
+    [Fact]
+    public void MismatchedPrevReturnsMinusOne()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1) });
+
+        log.Append(1, 2, new[] { Entry(2, 2) }).Should().Be(-1);
+        log.Append(5, 1, new[] { Entry(6, 1) }).Should().Be(-1);
+
+        log.LastIndex.Should().Be(1);
+    }
+
+    [Fact]
+    public void ConflictTruncatesFromFirstMismatch()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2) });
+
+        log.Append(1, 1, new[] { Entry(2, 1), Entry(3, 3) }).Should().Be(3);
+
+        log.LastIndex.Should().Be(3);
+        log.TryTerm(1, out long t1).Should().BeTrue();
+        log.TryTerm(2, out long t2).Should().BeTrue();
+        log.TryTerm(3, out long t3).Should().BeTrue();
+        (t1, t2, t3).Should().Be((1L, 1L, 3L));
+    }
+
+    [Fact]
+    public void DuplicateAppendIsIdempotent()
+    {
+        var log = new RaftLog();
+        var entries = new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2) };
+
+        log.Append(0, 0, entries);
+        log.Append(0, 0, entries).Should().Be(3);
+
+        // Un append anterior y mas corto que llega tarde no debe truncar el log mas largo.
+        log.Append(0, 0, new[] { Entry(1, 1) }).Should().Be(3);
+
+        log.LastIndex.Should().Be(3);
+        log.TryTerm(3, out long term).Should().BeTrue();
+        term.Should().Be(2);
+    }
+
+    [Fact]
+    public void CompactKeepsTermOfSnapshotIndex()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 2), Entry(3, 3) });
+
+        log.Compact(new RaftSnapshot(2, 2, default));
+
+        log.TryTerm(2, out long term).Should().BeTrue();
+        term.Should().Be(2);
+        log.TryTerm(1, out _).Should().BeFalse();
+        log.FirstIndex.Should().Be(3);
+    }
+
+    [Fact]
+    public void CompactedPrefixIsSkippedOnAppend()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2) });
+        log.Compact(new RaftSnapshot(2, 1, default));
+
+        // El prefijo 1..2 esta en el snapshot (ya comprometido): se omite sin rechazar el append.
+        log.Append(1, 1, new[] { Entry(2, 1), Entry(3, 2), Entry(4, 2) }).Should().Be(4);
+
+        log.LastIndex.Should().Be(4);
+        log.LastTerm.Should().Be(2);
+    }
+
+    [Fact]
+    public void SliceRespectsMax()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 1), Entry(4, 2) });
+        var into = new List<RaftEntry>();
+
+        log.Slice(2, 2, into);
+
+        into.Select(e => e.Index).Should().Equal(2L, 3L);
+    }
+
+    [Fact]
+    public void RestoreReplacesOlderLog()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 1) });
+
+        log.Restore(new RaftSnapshot(5, 2, default));
+
+        log.LastIndex.Should().Be(5);
+        log.LastTerm.Should().Be(2);
+        log.FirstIndex.Should().Be(6);
+        log.TryTerm(3, out _).Should().BeFalse();
+        log.Snapshot!.LastIndex.Should().Be(5);
+    }
+}
