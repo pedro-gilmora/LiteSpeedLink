@@ -28,7 +28,7 @@ public sealed class RaftTestCluster
             Persisted[i] = hardState?.Invoke(id) ?? default;
             Committed[i] = new List<RaftEntry>();
             Installed[i] = new List<RaftSnapshot>();
-            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now);
+            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now, incarnation: ++_restarts);
         }
     }
 

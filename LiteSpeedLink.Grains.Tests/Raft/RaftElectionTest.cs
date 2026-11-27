@@ -22,7 +22,7 @@ public class RaftElectionTest
     }
 
     static RaftNode Single(HardState hardState = default, RaftLog? log = null) =>
-        new(1, Voters, new RaftOptions(), new Random(42), hardState, log ?? new RaftLog(), 0);
+        new(1, Voters, new RaftOptions(), new Random(42), hardState, log ?? new RaftLog(), 0, incarnation: 1);
 
     static List<RaftMessage> Take(RaftNode node)
     {

@@ -57,16 +57,18 @@ public sealed class RaftNode
     /// producen timeouts identicos y votos divididos sin fin.
     /// </param>
     /// <param name="incarnation">
-    /// Identifica este arranque del nodo; 0 lo sortea de <paramref name="random"/>. Cada reinicio debe usar un valor distinto
-    /// (el llamador o la simulacion lo garantizan): asi el lider distingue respuestas de la encarnacion anterior.
+    /// Identifica este arranque del nodo; distinto de 0 y distinto en cada reinicio (el llamador lo garantiza, p. ej. un
+    /// contador persistido): asi el lider distingue respuestas de la encarnacion anterior. No se sortea de
+    /// <paramref name="random"/> porque su semilla suele repetirse por id y repetiria la encarnacion.
     /// </param>
-    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation = 0)
+    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation)
     {
         ArgumentNullException.ThrowIfNull(voters);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(random);
         ArgumentNullException.ThrowIfNull(log);
         ArgumentOutOfRangeException.ThrowIfLessThan(id, 1);
+        ArgumentOutOfRangeException.ThrowIfZero(incarnation);
         if (options.ElectionTimeoutMinMs <= 0 || options.ElectionTimeoutMaxMs < options.ElectionTimeoutMinMs)
         {
             throw new ArgumentException("Invalid election timeout range.", nameof(options));
@@ -89,11 +91,6 @@ public sealed class RaftNode
         }
 
         Id = id;
-        while (incarnation == 0)
-        {
-            incarnation = random.NextInt64();
-        }
-
         Incarnation = incarnation;
         _quorum = _voters.Length / 2 + 1;
         _options = options;
@@ -112,6 +109,7 @@ public sealed class RaftNode
         CommitIndex = AppliedIndex = log.Snapshot?.LastIndex ?? 0;
 
         // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar.
+        // Hasta LocalLog (P3) un reinicio debe perder tambien el snapshot; uno con snapshot y sin cola de log votaria.
         Recovering = log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
 
         // Stickiness de reinicio: un nodo con termino persistido pudo seguir a un lider vivo justo antes de caer.

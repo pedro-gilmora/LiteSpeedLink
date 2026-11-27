@@ -65,7 +65,7 @@ public class RaftReplicationTest
         // Figura 8: el indice 2 es de un lider del termino 2 que cayo antes de comprometerlo.
         var log = new RaftLog();
         log.Append(0, 0, new RaftEntry[] { new(1, 1, RaftEntryKind.Normal, new byte[] { 1 }), new(2, 2, RaftEntryKind.Normal, new byte[] { 2 }) });
-        var node = new RaftNode(1, Voters, new RaftOptions(), new Random(42), new HardState(2, 0), log, 0);
+        var node = new RaftNode(1, Voters, new RaftOptions(), new Random(42), new HardState(2, 0), log, 0, incarnation: 1);
         long now = 2000;
 
         node.Tick(now);
@@ -194,7 +194,7 @@ public class RaftReplicationTest
     [Fact]
     public void RestartedPeerStaleMatchIsNotCounted()
     {
-        var node = new RaftNode(1, new[] { 1, 2, 3, 4, 5 }, new RaftOptions(), new Random(42), default, new RaftLog(), 0);
+        var node = new RaftNode(1, new[] { 1, 2, 3, 4, 5 }, new RaftOptions(), new Random(42), default, new RaftLog(), 0, incarnation: 1);
         long now = 2000;
 
         void Respond(int from, long index, long round, bool reject = false, long hint = 0, RaftMessageType type = RaftMessageType.AppendResponse) =>
@@ -259,7 +259,7 @@ public class RaftReplicationTest
     static void FirstSuccessfulContactIsFenced(bool bySnapshot)
     {
         int[] voters = { 1, 2, 3, 4, 5 };
-        var leader = new RaftNode(1, voters, new RaftOptions(), new Random(42), default, new RaftLog(), 0);
+        var leader = new RaftNode(1, voters, new RaftOptions(), new Random(42), default, new RaftLog(), 0, incarnation: 1);
         long now = 2000;
 
         void Respond(int from, long index, long round) =>
