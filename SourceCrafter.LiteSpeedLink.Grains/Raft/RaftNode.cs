@@ -4,7 +4,25 @@ public enum RaftRole : byte { Follower, PreCandidate, Candidate, Leader }
 
 /// <summary>
 /// Maquina de estados Raft determinista: no lee reloj ni hilos; el tiempo llega en <c>now</c> y el azar del <see cref="System.Random"/> recibido.
-/// El llamador debe persistir <see cref="HardState"/> (si <see cref="HardStateChanged"/>) antes de enviar los mensajes del mismo drenaje.
+/// <para>Contrato del llamador. Tras cada <see cref="Tick"/>, <see cref="Step"/> o <see cref="Propose"/>, drenar en este orden:</para>
+/// <list type="number">
+/// <item>Si <see cref="HardStateChanged"/>, persistir (fsync) <see cref="HardState"/>. Leerlo ANTES de <see cref="TakeMessages"/>, que borra la marca.</item>
+/// <item><see cref="TakeMessages"/> y enviar los mensajes.</item>
+/// <item><see cref="TakeSnapshotToInstall"/> e instalarlo.</item>
+/// <item><see cref="TakeCommitted"/> y aplicar los entries (los <see cref="RaftEntryKind.Noop"/> se omiten).</item>
+/// <item>Opcional: <see cref="Compact"/>, siempre despues de los dos pasos anteriores.</item>
+/// </list>
+/// <para>
+/// La aplicacion es sincrona dentro del drenaje: lo devuelto por los pasos 3 y 4 se aplica antes del siguiente Tick/Step/Propose y
+/// antes de servir lecturas por lease (<see cref="AppliedIndex"/> lo da por aplicado al devolverlo).
+/// </para>
+/// <para>
+/// No es seguro entre hilos: un solo llamador a la vez. <c>now</c> es monotono por nodo. Todos los votantes usan el mismo
+/// <see cref="RaftOptions.ElectionTimeoutMinMs"/> y <see cref="RaftOptions.MaxDrift"/>. Cada arranque lleva una encarnacion unica y
+/// distinta de 0, y cada nodo su propio <see cref="System.Random"/>. Hasta LocalLog (P3) nunca se construye con un snapshot
+/// persistido: un reinicio pierde log y snapshot. <see cref="Log"/> es de solo lectura para el llamador.
+/// </para>
+/// <para>Solo grupos de 3 o mas votantes en numero impar: <c>Replicas = 1</c> usa el camino de un solo host de P1, nunca RaftNode.</para>
 /// </summary>
 public sealed class RaftNode
 {
@@ -98,11 +116,39 @@ public sealed class RaftNode
             throw new ArgumentException("Invalid lease drift or margin.", nameof(options));
         }
 
+        if (options.HeartbeatIntervalMs <= 0 || options.HeartbeatIntervalMs >= options.ElectionTimeoutMinMs)
+        {
+            throw new ArgumentException("HeartbeatIntervalMs must be positive and lower than ElectionTimeoutMinMs.", nameof(options));
+        }
+
+        if (options.MaxEntriesPerAppend <= 0)
+        {
+            throw new ArgumentException("MaxEntriesPerAppend must be positive.", nameof(options));
+        }
+
+        _leaseSpan = options.ElectionTimeoutMinMs * (1 - options.MaxDrift) / (1 + options.MaxDrift) - options.LeaseMarginMs;
+        if (_leaseSpan <= 0)
+        {
+            throw new ArgumentException(
+                "The lease span ElectionTimeoutMinMs * (1 - MaxDrift) / (1 + MaxDrift) - LeaseMarginMs must be positive.", nameof(options));
+        }
+
+        if (voters.Count < 3 || voters.Count % 2 == 0)
+        {
+            throw new ArgumentException(
+                "A Raft group needs an odd number of voters, at least 3 (Replicas = 1 uses the single-host path, not RaftNode).", nameof(voters));
+        }
+
         _voters = new int[voters.Count];
         _self = -1;
         for (int i = 0; i < _voters.Length; i++)
         {
             _voters[i] = voters[i];
+            if (voters[i] < 1 || IndexOf(voters[i]) < i)
+            {
+                throw new ArgumentException("Voter ids must be >= 1 and unique.", nameof(voters));
+            }
+
             if (voters[i] == id)
             {
                 _self = i;
@@ -126,9 +172,8 @@ public sealed class RaftNode
         _matchFloor = new long[_voters.Length];
         _fencedIncarnation = new long[_voters.Length];
         _sorted = new long[_voters.Length];
-        _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / Math.Max(1, options.HeartbeatIntervalMs));
+        _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs);
         _roundSentAt = new (long, long)[_quorumRounds];
-        _leaseSpan = options.ElectionTimeoutMinMs * (1 - options.MaxDrift) / (1 + options.MaxDrift) - options.LeaseMarginMs;
         _lastNow = now;
         Log = log;
         Term = persisted.CurrentTerm;
@@ -160,9 +205,18 @@ public sealed class RaftNode
     public bool Recovering { get; private set; }
 
     public HardState HardState => new(Term, _votedFor);
+
+    // Se borra en TakeMessages: leer y persistir HardState antes de drenar los mensajes.
     public bool HardStateChanged { get; private set; }
+
+    // Solo lectura para el llamador: lo modifican Step, Propose y Compact.
     public RaftLog Log { get; }
     public long CommitIndex { get; private set; }
+
+    /// <summary>
+    /// Ultimo indice entregado al llamador (por <see cref="TakeCommitted"/> o como snapshot por <see cref="TakeSnapshotToInstall"/>).
+    /// Se da por aplicado al entregarlo: el llamador lo aplica antes del siguiente Tick/Step/Propose y de servir lecturas por lease.
+    /// </summary>
     public long AppliedIndex { get; private set; }
 
     /// <summary>
@@ -177,7 +231,10 @@ public sealed class RaftNode
     /// </summary>
     public bool HasLease(long now) => Role == RaftRole.Leader && now < _leaseEnd;
 
-    /// <summary>Lectura por lease: lease valido, commit del termino actual (no-op comprometido) y todo lo comprometido aplicado.</summary>
+    /// <summary>
+    /// Lectura por lease: lease valido, commit del termino actual (no-op comprometido) y todo lo comprometido aplicado. Supone que lo
+    /// entregado por <see cref="TakeSnapshotToInstall"/> y <see cref="TakeCommitted"/> ya esta aplicado (ver <see cref="AppliedIndex"/>).
+    /// </summary>
     public bool CanServeLeaseRead(long now) =>
         HasLease(now) && Log.TryTerm(CommitIndex, out long term) && term == Term && AppliedIndex >= CommitIndex;
 
@@ -343,7 +400,10 @@ public sealed class RaftNode
         return true;
     }
 
-    /// <summary>Compacta el log hasta <paramref name="index"/> (ya aplicado) con el estado serializado del llamador.</summary>
+    /// <summary>
+    /// Compacta el log hasta <paramref name="index"/> (ya aplicado) con el estado serializado del llamador. Solo despues de
+    /// <see cref="TakeSnapshotToInstall"/> y <see cref="TakeCommitted"/> del mismo drenaje.
+    /// </summary>
     public void Compact(long index, ReadOnlyMemory<byte> snapshotData)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(index, AppliedIndex);
@@ -363,6 +423,10 @@ public sealed class RaftNode
         HardStateChanged = false;
     }
 
+    /// <summary>
+    /// Entrega los entries comprometidos aun no entregados y avanza <see cref="AppliedIndex"/> hasta ellos: el llamador los aplica
+    /// (omitiendo los <see cref="RaftEntryKind.Noop"/>) dentro de este drenaje.
+    /// </summary>
     public void TakeCommitted(List<RaftEntry> into)
     {
         if (CommitIndex <= AppliedIndex)
@@ -375,7 +439,8 @@ public sealed class RaftNode
         AppliedIndex += into.Count - before;
     }
 
-    // Debe drenarse antes de TakeCommitted: los entries comprometidos siguientes parten del snapshot.
+    // Debe drenarse e instalarse antes de TakeCommitted: los entries comprometidos siguientes parten del snapshot, y
+    // AppliedIndex ya lo cuenta como aplicado.
     public RaftSnapshot? TakeSnapshotToInstall()
     {
         var snapshot = _snapshotToInstall;
@@ -482,7 +547,7 @@ public sealed class RaftNode
             To = message.From,
             Term = Term,
             Reject = match < 0,
-            RejectHint = Log.LastIndex,
+            RejectHint = match < 0 ? Log.LastIndex : 0,
             // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
             Index = match < 0 ? message.Index : match,
             Round = message.Round,
@@ -624,12 +689,6 @@ public sealed class RaftNode
         Leader = 0;
         ResetElectionDeadline(now);
         StartVoteRound();
-        if (_quorum == 1)
-        {
-            BecomeCandidate(now);
-            return;
-        }
-
         SendVoteRequests(RaftMessageType.PreVote, Term + 1);
     }
 
@@ -642,12 +701,6 @@ public sealed class RaftNode
         Leader = 0;
         ResetElectionDeadline(now);
         StartVoteRound();
-        if (_quorum == 1)
-        {
-            BecomeLeader(now);
-            return;
-        }
-
         SendVoteRequests(RaftMessageType.Vote, Term);
     }
 
@@ -697,9 +750,8 @@ public sealed class RaftNode
         }
 
         // Todo envio de esta ronda (latido, Propose o reenvio tras una respuesta) sale en t0 o despues: confirmarla prueba
-        // contacto posterior a t0. Con un solo votante la ronda ya es mayoria.
+        // contacto posterior a t0.
         _roundSentAt[_round % _roundSentAt.Length] = (_round, now);
-        ExtendLease();
         _nextHeartbeat = now + _options.HeartbeatIntervalMs;
         for (int i = 0; i < _voters.Length; i++)
         {

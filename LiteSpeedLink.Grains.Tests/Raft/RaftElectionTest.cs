@@ -86,6 +86,25 @@ public class RaftElectionTest
         isolated.Leader.Should().Be(leader.Id);
     }
 
+    [Theory]
+    [InlineData(new[] { 1 }, 200, 256, 50)]
+    [InlineData(new[] { 1, 2 }, 200, 256, 50)]
+    [InlineData(new[] { 1, 2, 3, 4 }, 200, 256, 50)]
+    [InlineData(new[] { 1, 2, 2 }, 200, 256, 50)]
+    [InlineData(new[] { 1, 0, 3 }, 200, 256, 50)]
+    [InlineData(new[] { 1, 2, 3 }, 0, 256, 50)]
+    [InlineData(new[] { 1, 2, 3 }, 1000, 256, 50)]
+    [InlineData(new[] { 1, 2, 3 }, 200, 0, 50)]
+    [InlineData(new[] { 1, 2, 3 }, 200, 256, 1000)]
+    public void InvalidGroupOrOptionsAreRejected(int[] voters, int heartbeatMs, int maxEntries, int leaseMarginMs)
+    {
+        var options = new RaftOptions { HeartbeatIntervalMs = heartbeatMs, MaxEntriesPerAppend = maxEntries, LeaseMarginMs = leaseMarginMs };
+
+        var act = () => new RaftNode(1, voters, options, new Random(42), default, new RaftLog(), 0, incarnation: 1);
+
+        act.Should().ThrowExactly<ArgumentException>();
+    }
+
     [Fact]
     public void VotesAreBoundToOneCandidatePerTerm()
     {

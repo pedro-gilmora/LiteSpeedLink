@@ -159,7 +159,8 @@ public class RaftLeaseTest
 
         // Mismo termino que el lider nuevo: ni la respuesta real ni la forma previa al arreglo (ronda alta) cuentan como confirmacion.
         leader.Step(reply, 1000);
-        leader.Step(reply with { Round = 500 }, 1000);
+        reply.Round = 500;
+        leader.Step(reply, 1000);
         leader.HasLease(1000).Should().BeFalse();
 
         // Aislado, se retira por CheckQuorum en la ronda K (contando la de la eleccion), sin lease en ningun momento.

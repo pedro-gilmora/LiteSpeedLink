@@ -23,15 +23,19 @@ public enum RaftMessageType : byte
     TimeoutNow,
 }
 
-public sealed record RaftMessage
+// Clase y no record: sin igualdad por valor ni copias con `with` en el camino caliente.
+public sealed class RaftMessage
 {
     public RaftMessageType Type { get; set; }
     public int From { get; set; }
     public int To { get; set; }
     public long Term { get; set; }
 
-    // Append: termino y indice previos. Votos: termino y indice del ultimo entry del candidato.
+    // Append: termino del prev. Votos: termino del ultimo entry del candidato.
     public long LogTerm { get; set; }
+
+    // Peticiones: Append, el indice prev; Snapshot, su LastIndex; votos, el ultimo indice del candidato.
+    // Respuestas: el match si se acepta; el prev rechazado si se rechaza; -1 en las respuestas a un termino obsoleto.
     public long Index { get; set; }
 
     RaftEntry[] _entries = Array.Empty<RaftEntry>();
@@ -39,14 +43,15 @@ public sealed record RaftMessage
     public long Commit { get; set; }
 
     public bool Reject { get; set; }
-    // En un conflicto, el ultimo indice del seguidor.
+    // Solo en rechazos de Append: el ultimo indice del seguidor (0 en el resto).
     public long RejectHint { get; set; }
 
-    // Id de la ronda de heartbeat; se devuelve en las respuestas.
+    // Id de la ronda de heartbeat; se devuelve en las respuestas. 0 en las respuestas a un termino obsoleto.
     public long Round { get; set; }
 
-    // Respuestas: encarnacion del seguidor mientras esta en Recovering (0 si no lo esta).
-    // Append/Snapshot: la encarnacion que el lider ya aislo para ese par; el aprendiz solo sale de Recovering si es la suya.
+    // Respuestas: encarnacion del seguidor mientras esta en Recovering.
+    // Append/Snapshot: la encarnacion que el lider ya aislo para ese par (eco); el aprendiz solo sale de Recovering si es la suya.
+    // 0 en el resto.
     public long Incarnation { get; set; }
 
     public RaftSnapshot? Snapshot { get; set; }
