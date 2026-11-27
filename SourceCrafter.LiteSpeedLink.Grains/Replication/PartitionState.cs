@@ -28,23 +28,30 @@ public sealed class PartitionState<TKey, TCodec>
 
     public int DedupCount => _dedup.Count;
 
+    // Marca de tiempo maxima de las entradas aplicadas; el lider la usa para rebasar sus sellos.
+    public long LastTimestamp { get; private set; }
+
+    // Lanzar desde Apply es fatal para el nodo: el estado puede quedar aplicado a medias.
     public void Apply(in KeyEntry<TKey> entry)
     {
         if (entry.HasState) _states[entry.Key] = entry.State;
+        if (entry.Timestamp > LastTimestamp) LastTimestamp = entry.Timestamp;
 
         foreach (CallRecord call in entry.Calls)
         {
             var id = (call.ClientId, entry.Key);
             _dedup.TryGetValue(id, out DedupRecord? rec);
-            // Par desconocido (cliente nuevo o expirado): la base es el ack del cliente, que prueba que <= ack ya se aplico.
-            long baseline = rec?.Applied ?? call.ClientAck;
-            if (call.Seq != baseline + 1)
-                throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; la base es {baseline}.");
-
             if (rec is null)
             {
+                // Par desconocido (cliente nuevo o expirado): el ack prueba que <= ack ya se aplico, asi que el seq debe ir por encima; puede saltar.
+                if (call.Seq <= call.ClientAck)
+                    throw new InvalidOperationException($"Seq {call.Seq} no supera el ack {call.ClientAck} del cliente {call.ClientId} sin registro.");
                 rec = new DedupRecord();
                 _dedup.Add(id, rec);
+            }
+            else if (call.Seq != rec.Applied + 1)
+            {
+                throw new InvalidOperationException($"Seq {call.Seq} fuera de orden para el cliente {call.ClientId}; el ultimo aplicado es {rec.Applied}.");
             }
             rec.Applied = call.Seq;
             rec.LastTouched = entry.Timestamp;
@@ -67,7 +74,18 @@ public sealed class PartitionState<TKey, TCodec>
         }
     }
 
-    public long Watermark(ulong clientId, TKey key) => _dedup.TryGetValue((clientId, key), out DedupRecord? rec) ? rec.Applied : 0;
+    public long Watermark(ulong clientId, TKey key) => TryGetWatermark(clientId, key, out long applied) ? applied : 0;
+
+    public bool TryGetWatermark(ulong clientId, TKey key, out long applied)
+    {
+        if (_dedup.TryGetValue((clientId, key), out DedupRecord? rec))
+        {
+            applied = rec.Applied;
+            return true;
+        }
+        applied = 0;
+        return false;
+    }
 
     public bool TryGetOutcome(ulong clientId, TKey key, long seq, out bool failed, out ReadOnlyMemory<byte> result)
     {
@@ -91,6 +109,7 @@ public sealed class PartitionState<TKey, TCodec>
     {
         Varint.WriteByte(writer, FormatTag);
         Varint.Write(writer, (ulong)_lastSweep);
+        Varint.Write(writer, (ulong)LastTimestamp);
 
         Varint.Write(writer, (ulong)_states.Count);
         foreach (var (key, state) in _states)
@@ -122,6 +141,7 @@ public sealed class PartitionState<TKey, TCodec>
         ReadOnlySpan<byte> source = data.Span;
         if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de snapshot desconocido.");
         state._lastSweep = (long)Varint.Read(ref source);
+        state.LastTimestamp = (long)Varint.Read(ref source);
 
         int stateCount = Varint.ReadCount(ref source);
         for (int i = 0; i < stateCount; i++)
@@ -144,7 +164,9 @@ public sealed class PartitionState<TKey, TCodec>
             for (int j = 0; j < outcomeCount; j++)
             {
                 long seq = (long)Varint.Read(ref source);
-                bool failed = Varint.ReadByte(ref source) != 0;
+                byte failedByte = Varint.ReadByte(ref source);
+                if (failedByte > 1) throw new InvalidDataException("Byte de fallo invalido en el snapshot.");
+                bool failed = failedByte == 1;
                 rec.Outcomes.Add((seq, failed, Varint.ReadBytes(ref source).ToArray()));
             }
             state._dedup[(clientId, key)] = rec;

@@ -39,7 +39,9 @@ public static class KeyEntryCodec<TKey, TCodec>
 
         long timestamp = (long)Varint.Read(ref source);
         TKey key = TCodec.Read(ref source);
-        bool hasState = Varint.ReadByte(ref source) != 0;
+        byte hasStateByte = Varint.ReadByte(ref source);
+        if (hasStateByte > 1) throw new InvalidDataException("Byte de estado invalido.");
+        bool hasState = hasStateByte == 1;
         ReadOnlyMemory<byte> state = hasState ? Varint.ReadBytes(ref source).ToArray() : default;
 
         int count = Varint.ReadCount(ref source);
@@ -50,6 +52,7 @@ public static class KeyEntryCodec<TKey, TCodec>
             long seq = (long)Varint.Read(ref source);
             long clientAck = (long)Varint.Read(ref source);
             byte flags = Varint.ReadByte(ref source);
+            if (flags > 3) throw new InvalidDataException("Flags de llamada invalidos.");
             bool durable = (flags & 1) != 0;
             bool failed = (flags & 2) != 0;
             ReadOnlyMemory<byte> result = durable || failed ? Varint.ReadBytes(ref source).ToArray() : default;

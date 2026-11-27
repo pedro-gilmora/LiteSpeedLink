@@ -19,6 +19,7 @@ public readonly struct LongCodec : IKeyCodec<long>
 
     public static long Read(ref ReadOnlySpan<byte> source)
     {
+        if (source.Length < 8) throw new InvalidDataException("Clave truncada.");
         long key = BinaryPrimitives.ReadInt64LittleEndian(source);
         source = source[8..];
         return key;
@@ -42,11 +43,11 @@ public class PartitionStateTest
         return bytes;
     }
 
-    // Vuelca todo lo observable: watermarks, resultados almacenados, estados y tamanos.
-    static string Observe(PartitionState<long, LongCodec> state)
+    // Vuelca todo lo observable: tiempo base, watermarks, resultados almacenados, estados y tamanos. Recorre los ids emitidos.
+    static string Observe(PartitionState<long, LongCodec> state, ulong idsIssued)
     {
-        var sb = new StringBuilder();
-        for (ulong client = 1; client <= 4; client++)
+        var sb = new StringBuilder($"last={state.LastTimestamp}\n");
+        for (ulong client = 1; client < idsIssued; client++)
             for (long key = 0; key < 3; key++)
             {
                 sb.Append($"{client}/{key}: wm={state.Watermark(client, key)}");
@@ -92,7 +93,22 @@ public class PartitionStateTest
         KeyEntryCodec<long, LongCodec>.Write(second, decoded);
 
         second.WrittenMemory.ToArray().Should().Equal(first.WrittenMemory.ToArray());
-        decoded.Calls[1].Failed.Should().BeTrue();
+        decoded.Timestamp.Should().Be(entry.Timestamp);
+        decoded.Key.Should().Be(entry.Key);
+        decoded.HasState.Should().BeTrue();
+        decoded.State.ToArray().Should().Equal(entry.State.ToArray());
+        decoded.Calls.Should().HaveCount(entry.Calls.Length);
+        for (int i = 0; i < entry.Calls.Length; i++)
+        {
+            CallRecord expected = entry.Calls[i];
+            CallRecord actual = decoded.Calls[i];
+            actual.ClientId.Should().Be(expected.ClientId);
+            actual.Seq.Should().Be(expected.Seq);
+            actual.ClientAck.Should().Be(expected.ClientAck);
+            actual.Durable.Should().Be(expected.Durable);
+            actual.Failed.Should().Be(expected.Failed);
+            actual.Result.ToArray().Should().Equal(expected.Result.ToArray());
+        }
     }
 
     [Fact]
@@ -106,6 +122,9 @@ public class PartitionStateTest
 
         state.Watermark(1, 5).Should().Be(3);
         state.Watermark(2, 5).Should().Be(0);
+        state.TryGetWatermark(2, 5, out _).Should().BeFalse();
+        state.TryGetWatermark(1, 5, out long applied).Should().BeTrue();
+        applied.Should().Be(3);
     }
 
     [Fact]
@@ -120,13 +139,15 @@ public class PartitionStateTest
     }
 
     [Fact]
-    public void UnknownPairRequiresAckPlusOne()
+    public void UnknownPairRequiresSeqAboveAck()
     {
-        var state = new PartitionState<long, LongCodec>(Options);
-
-        var act = () => state.Apply(Entry(1, 5, Call(1, 3, ack: 1)));
-
+        var rejecting = new PartitionState<long, LongCodec>(Options);
+        var act = () => rejecting.Apply(Entry(1, 5, Call(1, 1, ack: 1)));
         act.Should().Throw<InvalidOperationException>();
+
+        var accepting = new PartitionState<long, LongCodec>(Options);
+        accepting.Apply(Entry(1, 5, Call(1, 3, ack: 1)));
+        accepting.Watermark(1, 5).Should().Be(3);
     }
 
     [Fact]
@@ -142,6 +163,145 @@ public class PartitionStateTest
         state.Apply(Entry(600_002, 5, Call(1, 6, ack: 5)));
 
         state.Watermark(1, 5).Should().Be(6);
+    }
+
+    [Fact]
+    public void StaleUnsweptRecordSweptByAnotherEntryDoesNotPoison()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        for (long seq = 1; seq <= 5; seq++) state.Apply(Entry(0, 5, Call(1, seq)));
+
+        // La entrada de otro cliente barre el registro caducado antes de que aplique la del cliente 1 (ack menor que Applied).
+        state.Apply(Entry(600_001, 5, Call(2, 1)));
+        state.Apply(Entry(600_002, 5, Call(1, 6, ack: 3)));
+
+        state.Watermark(1, 5).Should().Be(6);
+    }
+
+    [Fact]
+    public void SweepRunsAfterCallsInSameEntry()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        for (long seq = 1; seq <= 4; seq++) state.Apply(Entry(0, 5, Call(1, seq)));
+        state.Apply(Entry(0, 5, Call(1, 5, durable: true, result: new byte[] { 5 })));
+
+        // El registro ya caduco para el barrido, pero la propia entrada lo toca antes de barrer: el resultado de seq 5 sobrevive.
+        state.Apply(Entry(600_001, 5, Call(1, 6)));
+
+        state.Watermark(1, 5).Should().Be(6);
+        state.TryGetOutcome(1, 5, 5, out _, out _).Should().BeTrue();
+    }
+
+    [Fact]
+    public void TruncatedEntryThrows()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        KeyEntryCodec<long, LongCodec>.Write(writer, new KeyEntry<long>(42, 7, true, new byte[] { 1, 2 }, new[]
+        {
+            Call(1, 5, ack: 4, durable: true, result: new byte[] { 9, 9 }),
+            Call(2, 1, failed: true, result: new byte[] { 0xEE }),
+        }));
+        byte[] bytes = writer.WrittenMemory.ToArray();
+
+        for (int length = 0; length < bytes.Length; length++)
+        {
+            ReadOnlyMemory<byte> truncated = bytes.AsMemory(0, length);
+            var act = () => KeyEntryCodec<long, LongCodec>.Read(truncated);
+            act.Should().Throw<InvalidDataException>($"con {length} de {bytes.Length} bytes");
+        }
+    }
+
+    [Fact]
+    public void OversizedLengthPrefixThrows()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        Varint.WriteByte(writer, 1);
+        Varint.Write(writer, 0);
+        LongCodec.Write(writer, 7);
+        Varint.WriteByte(writer, 1);
+        Varint.Write(writer, 1_000_000);
+
+        var act = () => KeyEntryCodec<long, LongCodec>.Read(writer.WrittenMemory);
+
+        act.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void ElevenByteVarintThrows()
+    {
+        byte[] eleven = Enumerable.Repeat((byte)0x80, 11).ToArray();
+        byte[] overflow = Enumerable.Repeat((byte)0x80, 9).Append((byte)0x02).ToArray();
+
+        var act = () => ReadVarint(eleven);
+        act.Should().Throw<InvalidDataException>();
+        var overflowAct = () => ReadVarint(overflow);
+        overflowAct.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void BadFormatTagThrows()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        KeyEntryCodec<long, LongCodec>.Write(writer, Entry(1, 7, Call(1, 1)));
+        byte[] bytes = writer.WrittenMemory.ToArray();
+        bytes[0] = 2;
+
+        var act = () => KeyEntryCodec<long, LongCodec>.Read(bytes);
+        var snapshotAct = () => PartitionState<long, LongCodec>.ReadSnapshot(new byte[] { 2 }, Options);
+
+        act.Should().Throw<InvalidDataException>();
+        snapshotAct.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void InvalidFlagBytesThrow()
+    {
+        var badHasState = new ArrayBufferWriter<byte>();
+        Varint.WriteByte(badHasState, 1);
+        Varint.Write(badHasState, 0);
+        LongCodec.Write(badHasState, 7);
+        Varint.WriteByte(badHasState, 2);
+
+        var badFlags = new ArrayBufferWriter<byte>();
+        Varint.WriteByte(badFlags, 1);
+        Varint.Write(badFlags, 0);
+        LongCodec.Write(badFlags, 7);
+        Varint.WriteByte(badFlags, 0);
+        Varint.Write(badFlags, 1);
+        Varint.WriteFixed64(badFlags, 1);
+        Varint.Write(badFlags, 1);
+        Varint.Write(badFlags, 0);
+        Varint.WriteByte(badFlags, 4);
+
+        // Snapshot con un registro cuyo byte de fallo vale 2.
+        var badSnapshot = new ArrayBufferWriter<byte>();
+        Varint.WriteByte(badSnapshot, 1);
+        Varint.Write(badSnapshot, 0);
+        Varint.Write(badSnapshot, 0);
+        Varint.Write(badSnapshot, 0);
+        Varint.Write(badSnapshot, 1);
+        Varint.WriteFixed64(badSnapshot, 1);
+        LongCodec.Write(badSnapshot, 7);
+        Varint.Write(badSnapshot, 1);
+        Varint.Write(badSnapshot, 0);
+        Varint.Write(badSnapshot, 1);
+        Varint.Write(badSnapshot, 1);
+        Varint.WriteByte(badSnapshot, 2);
+        Varint.WriteBytes(badSnapshot, ReadOnlySpan<byte>.Empty);
+
+        var stateAct = () => KeyEntryCodec<long, LongCodec>.Read(badHasState.WrittenMemory);
+        var flagsAct = () => KeyEntryCodec<long, LongCodec>.Read(badFlags.WrittenMemory);
+        var snapshotAct = () => PartitionState<long, LongCodec>.ReadSnapshot(badSnapshot.WrittenMemory, Options);
+
+        stateAct.Should().Throw<InvalidDataException>();
+        flagsAct.Should().Throw<InvalidDataException>();
+        snapshotAct.Should().Throw<InvalidDataException>();
+    }
+
+    static void ReadVarint(byte[] bytes)
+    {
+        ReadOnlySpan<byte> span = bytes;
+        Varint.Read(ref span);
     }
 
     [Fact]
@@ -239,7 +399,7 @@ public class PartitionStateTest
         {
             full.Apply(entries[i]);
             restored.Apply(entries[i]);
-            Observe(restored).Should().Be(Observe(full), $"tras la entrada {i}");
+            Observe(restored, nextId).Should().Be(Observe(full, nextId), $"tras la entrada {i}");
         }
 
         full.DedupCount.Should().BeLessThan(applied.Count, "el escenario debe ejercitar expiraciones");

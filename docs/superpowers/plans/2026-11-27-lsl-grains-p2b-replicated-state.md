@@ -87,8 +87,15 @@ model.
 - **Baseline for an unknown `(client, key)`** (new client, or record expired):
   - The baseline is the request's `ClientAck`: the first accepted seq is `ClientAck + 1`, and a new client starts at 1.
   - Every seq above `ClientAck` is unreceived and will be replayed in order, so nothing in flight is skipped.
-  - This applies in `PartitionState.Apply` (no record: require `Seq == ClientAck + 1`) and in Task 3 admission (the committed and
-    tentative frontiers of an unknown pair are the request's `ClientAck`).
+  - This applies in `PartitionState.Apply` (no record: require `Seq > ClientAck`, the record starts at `Applied = Seq`; this
+    tolerates a record swept between admission and apply) and in Task 3 admission (the frontiers of an unknown pair are the
+    request's `ClientAck`, found with `TryGetWatermark`).
+  - Admission validates `Seq >= 1` and `0 <= ClientAck < Seq`; anything else is `Rejected`/`Retry`, never proposed.
+- **Entry time base.**
+  - Entry timestamps continue the log's own time, not each leader's monotonic origin.
+  - `PartitionState.LastTimestamp` (the max applied entry timestamp, kept in the snapshot) is the base.
+  - At readiness, a leader sets `_stampBase = State.LastTimestamp - now`, and stamps `max(lastStamp, now + _stampBase)`.
+  - So a leader change never jumps the expiry clock. The time between leaders is not counted, which only lengthens retention.
 - **A handler failure consumes the seq.** It is recorded with `Failed` and its error bytes. A replay returns the same failure, and
   later seqs never park on it.
 - **Duplicate of an in-flight call** on the same leader: `Pending(RetryAfterMs = HeartbeatIntervalMs)`, never a second execution.
