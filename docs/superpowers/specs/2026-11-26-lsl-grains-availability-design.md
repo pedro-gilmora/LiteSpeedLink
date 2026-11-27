@@ -294,7 +294,8 @@ moved in batches. Most real downtime is planned, which is why this matters most.
   partition is unavailable until enough of them return.
 - **Memory-only state (default)** is lost if a majority of a partition's replicas lose memory before repair. For example, 2 of 3
   crash before the first restarted one has caught up. A restarted replica keeps its persisted Raft hard state and rejoins as a
-  **learner**: it does not count toward commit until it is caught up. Unrepaired replicas count as unavailable.
+  **learner**: it neither votes nor counts toward commit until it has caught up with a leader. An empty voter could otherwise elect a
+  leader that lacks committed entries. Unrepaired replicas count as unavailable.
 - **Whole-cluster restart** loses memory-only state. Compile-time option `Durability = LocalLog` adds an append-only log per host
   with group commit, so state survives restarts. It costs an fsync per batch on durable commits. G3 (an external snapshot store)
   is the alternative.
@@ -372,7 +373,7 @@ The user delegated these technical decisions ("take the best technical decisions
 | Two candidates could both win with the same epoch | Raft votes: one per term per voter, bound to a candidate; PreVote (6.4) |
 | Delayed grants and paused invocations could overlap the takeover | Lease measured from the leader's send time; lease checked at reply publication (6.1, 6.3) |
 | "Longest tail" could pick a stale-epoch branch | Election restriction, truncation of conflicting suffixes, commit only current-term entries (6.4) |
-| Restarted replicas forgot promises and data | Restarted replicas rejoin as learners and wait an election timeout before voting; limits counted in 8 |
+| Restarted replicas forgot promises and data | Hard state persisted; a replica that lost its log rejoins as a learner that neither votes nor counts toward commit until caught up; limits counted in 8 |
 | Highest sequence was not a safe dedup or durability frontier | Ordered application, contiguous frontiers, sparse acknowledgements (6.5) |
 | Coalesced state lacked an atomic dedup cut | One entry carries state + every call record + results (6.1) |
 | External effects were not exactly-once | Scope stated; derived ids for grain calls; idempotency key or outbox for external ones (6.5) |
