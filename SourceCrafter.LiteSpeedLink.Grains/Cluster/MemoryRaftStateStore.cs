@@ -1,0 +1,45 @@
+using SourceCrafter.LiteSpeedLink.Raft;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
+
+// Sin I/O: lo "durable" es lo que queda en el objeto. Reutilizarlo en un nuevo GrainsHost simula reinicio con perdida de memoria.
+public sealed class MemoryRaftStateStore : IRaftStateStore
+{
+    readonly object _lock = new();
+    readonly Dictionary<(int Unit, int Partition), HardState> _durable = new();
+    readonly Dictionary<(int Unit, int Partition), HardState> _staged = new();
+    long _incarnation;
+
+    public long NextIncarnation()
+    {
+        lock (_lock) return ++_incarnation;
+    }
+
+    public HardState Load(int unit, int partition)
+    {
+        lock (_lock) return _durable.TryGetValue((unit, partition), out var state) ? state : default;
+    }
+
+    public void Stage(int unit, int partition, HardState state)
+    {
+        lock (_lock) _staged[(unit, partition)] = state;
+    }
+
+    public bool HasStaged
+    {
+        get { lock (_lock) return _staged.Count > 0; }
+    }
+
+    public ValueTask CommitAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        lock (_lock)
+        {
+            foreach (var entry in _staged) _durable[entry.Key] = entry.Value;
+            _staged.Clear();
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
