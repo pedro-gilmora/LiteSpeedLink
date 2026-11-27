@@ -1228,6 +1228,38 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Coalescencia: appends y latidos por par de hosts con campos por particion.
       - Formato de cable: id 8 B + varint seq + varint delta de ack; respuesta con estado + varint watermark + pista/retry-after/resultado segun el estado.
       - Huecos de la API cliente: `OnConnectionLost` por host (hoy toda la sesion); conjunto de claves sucias o cola de temporizadores en vez de recorridos O(claves) para confirmar; indicador de resultado guardado (ver arriba).
+- [x] **P2c1. Runtime de cluster en proceso** (`SourceCrafter.LiteSpeedLink.Grains`, espacio `SourceCrafter.LiteSpeedLink.Grains.Cluster`; plan `docs/superpowers/plans/2026-11-27-lsl-grains-p2c1-cluster-runtime.md`; spec §13). Colocacion estable (`Placement`, `GrainTopology`), formatos de cable (`RaftWire` con lote por par, `GrainWire` con estado del grain en la carga), almacen de estado duro (`FileRaftStateStore` con commit en grupo y trama CRC32C, `MemoryRaftStateStore`), `PartitionReplica` (un `SerialExecutor` por replica, turno por clave, activaciones vivas, estado serializado una vez por clave y `Flush`), `GrainsHost`/`GrainUnit` (particiones perezosas, `OutboundPump` con un commit del almacen por ciclo antes de enviar y una trama por par, aislamiento de fallos por replica, fail-stop del host si falla el almacen), `InMemoryNetwork` y `GrainRouter` (lider cacheado, repeticion, `Failover`, temporizador de confirmacion).
+  - Pruebas: `PlacementTest` (9, con valores dorados), `WireTest` (10), `RaftStateStoreTest` (14), `PartitionReplicaTest` (9), `GrainsHostTest` (10), `GrainRouterTest` (12) y `ClusterEndToEndTest` (5). Grains.Tests: 243. Las de cluster van en la coleccion `Cluster` sin paralelizar, esperan con `Eventually` (plazo) y nunca con esperas fijas: 36 pruebas, ~29 s (las 5 de extremo a extremo ~16 s); Grains.Tests completo ~51-56 s.
+  - Extremo a extremo (`ClusterFixture`: N `GrainsHost` en una `InMemoryNetwork`, un `MemoryRaftStateStore` por host que sobrevive a los reinicios, M routers y un conector en proceso que lanza si el host esta muerto; grain `Counter` con estado (cuenta, pliegue de mezclas de (cliente, seq)), `Add` y `AddAndGet` [Durable]). Exactamente una vez se comprueba sobre lo comprometido (watermarks y pliegue del `PartitionState` del lider tras drenar los routers), no sobre las ejecuciones: un lider depuesto puede ejecutar sin comprometer (~45-250 reejecuciones por ronda).
+    - `ClusterServesCallsAcrossPartitions`: 3 hosts, 64 claves, 4 routers, 2048 llamadas.
+    - `KillTheLeaderUnderLoad`: 3 hosts, 32 claves, 3 s de carga (~400k llamadas); muere el host que mas lidera y vuelve sin memoria; todo Ok, cuentas y pliegues exactos, durables crecientes por (cliente, clave), `Failover` lanzado.
+    - `IsolatedLeaderStopsAnswering`: carga solo de inputs; los routers dejan el lider aislado en 0,7-1,1 s (< 3 x `ElectionTimeoutMaxMs`); ningun Ok del aislado con `now` >= su fin de lease (gancho `ReplyHook`) ni posterior a su ultima ronda antes de aislarlo.
+    - `RestartedHostRejoinsAsLearner`: el seguidor reiniciado nace en `Recovering`, rechaza los votos (sin el no hay mayoria) hasta ponerse al dia y luego lidera tras un cambio de lider.
+    - `FiveHostsSurviveTwoKills`: R = 5, dos muertes seguidas y dos vueltas; mismas comprobaciones.
+    - Rondas con `GRAINS_E2E_ROUNDS` (1 por defecto). Con 10: 50/50 en 2,6 min. Mutaciones comprobadas (revertidas): lease ignorado en `HasLease` (lo detecta `IsolatedLeaderStopsAnswering`) y repeticion de inputs recibidos sin cubrir desactivada en la sesion (las llamadas no terminan).
+    - Defectos hallados por estas pruebas en las tareas 1-6: ninguno.
+  - Decisiones:
+    - Direcciones de topologia ASCII, canonizadas a minusculas para hash, unicidad y zonas; el orden de hosts debe ser identico en todos los procesos (id de nodo = indice + 1, contrato del operador).
+    - Almacen: una trama CRC32C por commit; se para y trunca en la primera trama mala; corrupcion a mitad de archivo o un registro que baja el termino = fail-stop; `Stage` exige el invariante termino/voto; rename durable; `Load` devuelve lo staged o lo durable. Si `CommitAsync` lanza, el host cae (nunca reintenta).
+    - Handler `(call, args, token)`; si lanza se graba `Failed` con el mensaje UTF-8 y las mutaciones quedan; el resultado de una llamada no durable se ignora.
+    - Estado duro antes que mensajes: la replica hace `Stage` y luego encola; el pump compromete todo lo staged (un `CommitAsync`, un fsync por ciclo) antes de enviar lo que tomo.
+    - Encarnacion por ejecucion del host (en `Start`), compartida por las replicas creadas en ella; una reconstruccion o recreacion pide otra.
+    - Un host que no es replica responde `NotLeader(0)`; el router prueba las replicas por rango.
+    - El siguiente handler de una clave solo arranca tras el `Flush` del lote (`Serialize` nunca coincide con un handler de la clave).
+    - `Electing` en el cable lleva `RetryAfterMs` y la pista de lider; el cercado de un lider reelegido responde `Electing(self)`.
+    - Router: por clave, orden de seq, repeticion antes que llamadas nuevas y como mucho `MaxInFlightPerKey` en vuelo; confirmacion cada `DedupRetentionMs / 8`; `RedirectBackoffMs` tras una vuelta de redirecciones sin progreso.
+    - Reconstrucciones: como mucho 3 por particion en 10 s; despues la particion queda muerta en ese host hasta reiniciarlo.
+  - Aplazado:
+    - Antes de publicar: pruebas del almacen en Linux/WSL y prueba de humo de NativeAOT en Linux (resolucion de `libc`).
+    - Activaciones sin desalojo por inactividad dentro de un termino.
+    - `Faulted` traga en silencio las excepciones de sus suscriptores.
+    - Router: un cerrojo para todo, un CTS enlazado por intento, claves nunca borradas (ponytail); `Failover.Replayed` solo cuenta lo repetido al detectar el cambio; la ventana de sospecha es `AttemptTimeoutMs`.
+    - Tope de reconstrucciones fijo (ponytail): backoff o cuarentena.
+  - P2c2, notas:
+    - `fromHostIndex` debe salir de la identidad mTLS autenticada del par (certificado -> indice de topologia), nunca del contenido de la trama.
+    - Colas de envio por par con plazo: un `SendAsync` atascado no debe frenar el commit ni el resto de pares (hoy el pump envia a los pares uno tras otro).
+    - El cliente generado pasa un buffer de args nuevo por llamada (el router lo guarda sin copiar hasta confirmarlo).
+    - Generador, atributos, `IGrainContext`, contrato `IRaft` de LSL, TCP, TLS mutuo, certificados y enlace JSON. Snapshots asincronos en P3.
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).

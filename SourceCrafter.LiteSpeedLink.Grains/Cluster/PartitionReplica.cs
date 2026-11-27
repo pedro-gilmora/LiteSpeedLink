@@ -106,6 +106,25 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // Solo para tests: se invoca en el executor al cerrar cada lote; si lanza, la replica cae como con cualquier fallo interno.
     public Action? FaultInjection { get; set; }
 
+    // Solo para tests: se invoca en el executor con cada respuesta de admision o publicacion, el reloj de la replica con el que se
+    // decidio (el del filtro del lease) y el fin del lease del nodo en ese instante. Si lanza, la replica cae.
+    public Action<GrainReply, long, long>? ReplyHook
+    {
+        get => Volatile.Read(ref _replyHook);
+        set => Volatile.Write(ref _replyHook, value);
+    }
+
+    Action<GrainReply, long, long>? _replyHook;
+
+    /// <summary>Diagnostico: lee el estado comprometido de la replica en su executor (el unico hilo que toca la maquina).</summary>
+    public Task<T> ReadStateAsync<T>(Func<PartitionState<TKey, TCodec>, T> read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        var work = new ReadWork<T>(this, read);
+        _executor.Post(work);
+        return work.Task;
+    }
+
     /// <summary>
     /// Admite y, si toca, ejecuta la llamada. Cancelar <paramref name="token"/> solo abandona la espera: la llamada sigue y publica.
     /// </summary>
@@ -243,9 +262,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _machine.TakePublications(_publications, now);
         foreach (Publication publication in _publications)
         {
+            var reply = new GrainReply(publication.Status, publication.Watermark, publication.LeaderHint, publication.RetryAfterMs, publication.Result);
+            ReplyHook?.Invoke(reply, now, _node.LeaseEnd);
             if (_pending.Remove(publication.Ticket, out Pending? pending))
             {
-                pending.Complete(new GrainReply(publication.Status, publication.Watermark, publication.LeaderHint, publication.RetryAfterMs, publication.Result));
+                pending.Complete(reply);
             }
         }
 
@@ -283,7 +304,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         // veria: se responde aqui antes de propagar el fallo. TrySetResult es idempotente si ya estaba registrada.
         try
         {
-            Admission admission = _machine.Admit(pending.Request, _clock());
+            long now = _clock();
+            Admission admission = _machine.Admit(pending.Request, now);
             SyncEpoch();
             switch (admission.Kind)
             {
@@ -296,7 +318,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
                     _pending.Add(admission.Ticket, pending);
                     break;
                 default:
-                    pending.Complete(new GrainReply(admission.Status, admission.Watermark, admission.LeaderHint, admission.RetryAfterMs, admission.Result));
+                    var reply = new GrainReply(admission.Status, admission.Watermark, admission.LeaderHint, admission.RetryAfterMs, admission.Result);
+                    ReplyHook?.Invoke(reply, now, _node.LeaseEnd);
+                    pending.Complete(reply);
                     break;
             }
         }
@@ -572,6 +596,22 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class TickWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
     {
         public void Run() => owner.OnTick();
+    }
+
+    sealed class ReadWork<T>(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, Func<PartitionState<TKey, TCodec>, T> read)
+        : TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork
+    {
+        public void Run()
+        {
+            try
+            {
+                TrySetResult(read(owner._machine.State));
+            }
+            catch (Exception ex)
+            {
+                TrySetException(ex);
+            }
+        }
     }
 
     sealed class DisposeWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner)
