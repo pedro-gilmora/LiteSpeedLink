@@ -6,6 +6,7 @@ using SourceCrafter.LiteSpeedLink.Raft;
 namespace LiteSpeedLink.Grains.Tests;
 
 // FaultsUntilMs < DurationMs: en ese instante se curan todos los fallos (particion, pausas, caidas) y no se inyectan mas.
+// Las semillas multiplo de 4 usan temporizacion de peor caso para el lease (ver _worstCase).
 public sealed record RaftSimulationSettings(
     int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, double PDrop = 0.05, double PDup = 0.02);
 
@@ -29,6 +30,10 @@ public sealed class RaftSimulation
     readonly RaftSimulationSettings _s;
     readonly RaftOptions _options = new();
     readonly Random _rng;
+
+    // Una de cada cuatro semillas: temporizacion en el peor caso para el lease (relojes en +-MaxDrift exacto, timeouts de
+    // eleccion a menudo en el minimo, mitad de las entregas en 1 ms).
+    readonly bool _worstCase;
     readonly int _n, _quorum, _faultBudget;
     readonly int[] _voters;
     readonly PriorityQueue<SimEvent, long> _queue = new();
@@ -65,7 +70,7 @@ public sealed class RaftSimulation
     // Comprometidos por un lider pero aun sin mayoria de votantes no Recovering que los tengan.
     readonly Dictionary<long, (long Term, long Id, long By)> _pending = new();
     readonly List<long> _canonical = new();
-    long _maxCommittedIndex, _maxCommitTerm;
+    long _maxCommittedIndex, _maxCommitTerm, _maxLeaderTerm;
 
     readonly List<RaftMessage> _out = new();
     readonly List<RaftEntry> _scratch = new();
@@ -78,6 +83,7 @@ public sealed class RaftSimulation
         _quorum = _n / 2 + 1;
         _faultBudget = _n - _quorum;
         _rng = new Random(settings.Seed);
+        _worstCase = settings.Seed % 4 == 0;
         _voters = new int[_n];
         _nodes = new RaftNode?[_n];
         _persisted = new HardState[_n];
@@ -100,7 +106,9 @@ public sealed class RaftSimulation
         for (int i = 0; i < _n; i++)
         {
             _voters[i] = i + 1;
-            _rate[i] = 1 + (_rng.NextDouble() * 2 - 1) * _options.MaxDrift;
+            _rate[i] = _worstCase
+                ? 1 + (_rng.Next(2) == 0 ? -1 : 1) * _options.MaxDrift
+                : 1 + (_rng.NextDouble() * 2 - 1) * _options.MaxDrift;
             _offset[i] = _rng.Next(0, 1_000_000);
             _held[i] = new Queue<RaftMessage>();
             _applied[i] = new List<long>();
@@ -109,7 +117,7 @@ public sealed class RaftSimulation
         for (int i = 0; i < _n; i++)
         {
             long incarnation = ++_incarnations;
-            _nodes[i] = new RaftNode(i + 1, _voters, _options, new Random(NodeSeed(i + 1, incarnation)), default, new RaftLog(), Local(i), incarnation);
+            _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, new RaftLog(), Local(i), incarnation);
         }
     }
 
@@ -234,6 +242,8 @@ public sealed class RaftSimulation
         Mix(message.Term);
         Mix(message.Index);
         Mix(message.Round);
+        Mix(message.Commit);
+        Mix(message.Entries.Length);
         int to = message.To - 1;
 
         // La particion se evalua al llegar; lo que ya esta en la cola de un nodo pausado se entrega al reanudar.
@@ -259,12 +269,14 @@ public sealed class RaftSimulation
             return;
         }
 
-        Schedule(_now + _rng.Next(1, 31), Kind.Deliver, -1, message: message);
+        Schedule(_now + Delay(), Kind.Deliver, -1, message: message);
         if (_rng.NextDouble() < _s.PDup)
         {
-            Schedule(_now + _rng.Next(1, 31), Kind.Deliver, -1, message: message);
+            Schedule(_now + Delay(), Kind.Deliver, -1, message: message);
         }
     }
+
+    int Delay() => _worstCase && _rng.Next(2) == 0 ? 1 : _rng.Next(1, 31);
 
     // Cliente: propone a quien se cree lider (tambien a uno obsoleto en minoria). Carga util = numero de secuencia unico.
     void Propose()
@@ -312,8 +324,8 @@ public sealed class RaftSimulation
         }
     }
 
-    // Mitad particiones en dos grupos; mitad enlaces cortados al azar (no transitivas: A ve a B y C, B no ve a C), que es donde
-    // importan PreVote, CheckQuorum y la stickiness.
+    // Un tercio particiones en dos grupos; un tercio enlaces cortados al azar en ambos sentidos (no transitivas: A ve a B y C,
+    // B no ve a C), que es donde importan PreVote, CheckQuorum y la stickiness; un tercio cortes en un solo sentido.
     void Partition()
     {
         if (_partitioned)
@@ -321,7 +333,7 @@ public sealed class RaftSimulation
             return;
         }
 
-        bool groups = _rng.Next(2) == 0;
+        int kind = _rng.Next(3);
         for (int i = 0; i < _n; i++)
         {
             _side[i] = _rng.Next(2);
@@ -332,7 +344,15 @@ public sealed class RaftSimulation
         {
             for (int b = a + 1; b < _n; b++)
             {
-                bool cut = groups ? _side[a] != _side[b] : _rng.Next(2) == 0;
+                if (kind == 2)
+                {
+                    _cut[a * _n + b] = _rng.Next(2) == 0;
+                    _cut[b * _n + a] = _rng.Next(2) == 0;
+                    any |= _cut[a * _n + b] | _cut[b * _n + a];
+                    continue;
+                }
+
+                bool cut = kind == 0 ? _side[a] != _side[b] : _rng.Next(2) == 0;
                 _cut[a * _n + b] = _cut[b * _n + a] = cut;
                 any |= cut;
             }
@@ -404,7 +424,7 @@ public sealed class RaftSimulation
     {
         long incarnation = ++_incarnations;
         var node = new RaftNode(
-            i + 1, _voters, _options, new Random(NodeSeed(i + 1, incarnation)), _persisted[i], new RaftLog(), Local(i), incarnation);
+            i + 1, _voters, _options, NodeRandom(i + 1, incarnation), _persisted[i], new RaftLog(), Local(i), incarnation);
         _nodes[i] = node;
         _applied[i] = new List<long>();
         _lastCompacted[i] = _checkedIndex[i] = _checkedTerm[i] = _lastCommit[i] = 0;
@@ -588,6 +608,7 @@ public sealed class RaftSimulation
             else
             {
                 _leaders.Add(node.Term, node.Id);
+                _maxLeaderTerm = Math.Max(_maxLeaderTerm, node.Term);
             }
 
             if (_lastRole[i] != RaftRole.Leader || _lastTerm[i] != node.Term)
@@ -610,14 +631,27 @@ public sealed class RaftSimulation
         var log = node.Log;
         for (long k = Math.Max(1, log.FirstIndex - 1); k <= _maxCommittedIndex; k++)
         {
-            if (_committed.TryGetValue(k, out var committed) && committed.By < node.Term
-                && (!log.TryTerm(k, out long term) || term != committed.Term))
+            if (_committed.TryGetValue(k, out var committed) && committed.By < node.Term && !Covers(log, k, committed.Term))
             {
                 Fail($"leader completeness: node {node.Id} elected in term {node.Term} lacks committed ({k}, term {committed.Term})");
                 return;
             }
         }
+
+        // Los pendientes tambien: el lider que los comprometio ya los aplico, asi que son commits reales.
+        foreach (var (k, pending) in _pending)
+        {
+            if (pending.By < node.Term && !Covers(log, k, pending.Term))
+            {
+                Fail($"leader completeness: node {node.Id} elected in term {node.Term} lacks pending commit ({k}, term {pending.Term})");
+                return;
+            }
+        }
     }
+
+    // El snapshot cubre el indice, o el log tiene (indice, termino).
+    static bool Covers(RaftLog log, long index, long term) =>
+        index < log.FirstIndex - 1 || (log.TryTerm(index, out long held) && held == term);
 
     // Invariante 2, incremental: cada (indice, termino) tiene una sola carga y un solo termino previo; por induccion, dos logs
     // con el mismo (indice, termino) tienen prefijos identicos. Solo se revisa la cola nueva salvo truncado o compactacion.
@@ -752,8 +786,7 @@ public sealed class RaftSimulation
                 continue;
             }
 
-            var log = node.Log;
-            if (index < log.FirstIndex - 1 || (log.TryTerm(index, out long held) && held == term))
+            if (Covers(node.Log, index, term))
             {
                 count++;
             }
@@ -805,6 +838,13 @@ public sealed class RaftSimulation
             }
 
             holder = node.Id;
+
+            // Con lease nadie puede haber ganado una eleccion posterior: los votantes del lease aun no votan.
+            if (node.Term < _maxLeaderTerm)
+            {
+                Fail($"lease safety: node {node.Id} (term {node.Term}) holds a lease while term {_maxLeaderTerm} elected a leader");
+                return;
+            }
 
             // Con lease, ningun termino posterior ha comprometido nada; para servir lecturas, su termino es el mas alto comprometido.
             if (node.Term < _maxCommitTerm || (node.CanServeLeaseRead(local) && node.Term != _maxCommitTerm))
@@ -863,7 +903,17 @@ public sealed class RaftSimulation
     long Local(int i) => _offset[i] + (long)Math.Floor(_rate[i] * _now);
 
     // Semilla propia por nodo y encarnacion (HashCode.Combine se aleatoriza por proceso).
-    int NodeSeed(int id, long incarnation) => unchecked(_s.Seed * 1_000_003 + id * 10_007 + (int)incarnation * 101);
+    Random NodeRandom(int id, long incarnation)
+    {
+        int seed = unchecked(_s.Seed * 1_000_003 + id * 10_007 + (int)incarnation * 101);
+        return _worstCase ? new MinBiasedRandom(seed) : new Random(seed);
+    }
+
+    // El nodo solo sortea el timeout de eleccion con Next(min, max): el 30 % de las veces sale el minimo.
+    sealed class MinBiasedRandom(int seed) : Random(seed)
+    {
+        public override int Next(int minValue, int maxValue) => NextDouble() < 0.3 ? minValue : base.Next(minValue, maxValue);
+    }
 
     void Schedule(long at, Kind kind, int node, long epoch = 0, RaftMessage? message = null) =>
         _queue.Enqueue(new SimEvent(kind, node, epoch, message), (at << 32) | (_sequence++ & 0xFFFF_FFFF));
