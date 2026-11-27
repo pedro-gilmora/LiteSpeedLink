@@ -44,15 +44,13 @@ public class RaftLogTest
     public void ConflictTruncatesFromFirstMismatch()
     {
         var log = new RaftLog();
-        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2) });
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2), Entry(4, 2) });
 
-        log.Append(1, 1, new[] { Entry(2, 1), Entry(3, 3) }).Should().Be(3);
+        log.Append(2, 1, new[] { Entry(3, 3) }).Should().Be(3);
 
         log.LastIndex.Should().Be(3);
-        log.TryTerm(1, out long t1).Should().BeTrue();
-        log.TryTerm(2, out long t2).Should().BeTrue();
-        log.TryTerm(3, out long t3).Should().BeTrue();
-        (t1, t2, t3).Should().Be((1L, 1L, 3L));
+        log.TryTerm(3, out long term).Should().BeTrue();
+        term.Should().Be(3);
     }
 
     [Fact]
@@ -64,8 +62,8 @@ public class RaftLogTest
         log.Append(0, 0, entries);
         log.Append(0, 0, entries).Should().Be(3);
 
-        // Un append anterior y mas corto que llega tarde no debe truncar el log mas largo.
-        log.Append(0, 0, new[] { Entry(1, 1) }).Should().Be(3);
+        // Un append anterior y mas corto que llega tarde devuelve su propio indice de coincidencia y no trunca el log mas largo.
+        log.Append(0, 0, new[] { Entry(1, 1) }).Should().Be(1);
 
         log.LastIndex.Should().Be(3);
         log.TryTerm(3, out long term).Should().BeTrue();
@@ -80,6 +78,8 @@ public class RaftLogTest
 
         log.Compact(new RaftSnapshot(2, 2, default));
 
+        log.LastIndex.Should().Be(3);
+        log.LastTerm.Should().Be(3);
         log.TryTerm(2, out long term).Should().BeTrue();
         term.Should().Be(2);
         log.TryTerm(1, out _).Should().BeFalse();
@@ -113,6 +113,19 @@ public class RaftLogTest
     }
 
     [Fact]
+    public void SliceBelowFirstIndexIsEmpty()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2) });
+        log.Compact(new RaftSnapshot(2, 1, default));
+        var into = new List<RaftEntry>();
+
+        log.Slice(2, 5, into);
+
+        into.Should().BeEmpty();
+    }
+
+    [Fact]
     public void RestoreReplacesOlderLog()
     {
         var log = new RaftLog();
@@ -125,5 +138,46 @@ public class RaftLogTest
         log.FirstIndex.Should().Be(6);
         log.TryTerm(3, out _).Should().BeFalse();
         log.Snapshot!.LastIndex.Should().Be(5);
+    }
+
+    [Fact]
+    public void RestoreStaleSnapshotIsIgnored()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2), Entry(4, 2) });
+        log.Compact(new RaftSnapshot(3, 2, default));
+
+        log.Restore(new RaftSnapshot(2, 1, default));
+
+        log.Snapshot!.LastIndex.Should().Be(3);
+        log.LastIndex.Should().Be(4);
+    }
+
+    [Fact]
+    public void RestoreInsideLogKeepsSuffix()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2), Entry(4, 2) });
+
+        log.Restore(new RaftSnapshot(2, 1, default));
+
+        log.Snapshot!.LastIndex.Should().Be(2);
+        log.FirstIndex.Should().Be(3);
+        log.LastIndex.Should().Be(4);
+        log.TryTerm(3, out long term).Should().BeTrue();
+        term.Should().Be(2);
+    }
+
+    [Fact]
+    public void RestoreInsideLogWithMismatchedTermClears()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, new[] { Entry(1, 1), Entry(2, 1), Entry(3, 2), Entry(4, 2) });
+
+        log.Restore(new RaftSnapshot(2, 5, default));
+
+        log.LastIndex.Should().Be(2);
+        log.LastTerm.Should().Be(5);
+        log.TryTerm(3, out _).Should().BeFalse();
     }
 }

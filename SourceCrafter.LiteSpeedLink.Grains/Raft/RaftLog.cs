@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace SourceCrafter.LiteSpeedLink.Raft;
 
 // Log en memoria. La posicion del entry de indice i es _entries[i - _baseIndex - 1]; _baseIndex es el ultimo indice cubierto por el snapshot (0 sin snapshot).
@@ -27,9 +29,15 @@ public sealed class RaftLog
     public bool Matches(long index, long term) =>
         (index == 0 && term == 0) || (TryTerm(index, out long actual) && actual == term);
 
-    // Devuelve el nuevo ultimo indice, o -1 si el prefijo no coincide. Los entries que ya coinciden se conservan: solo se trunca desde la primera discrepancia de termino.
+    /// <summary>
+    /// Aplica entries tras (prevIndex, prevTerm). Devuelve el indice de coincidencia prevIndex + entries.Length, o -1 si el prefijo no coincide.
+    /// Solo se trunca desde la primera discrepancia de termino; los entries que ya coinciden se conservan.
+    /// El seguidor debe usar este valor, no LastIndex, para el commit: el log puede tener un sufijo no verificado.
+    /// </summary>
     public long Append(long prevIndex, long prevTerm, ReadOnlySpan<RaftEntry> entries)
     {
+        long matchIndex = prevIndex + entries.Length;
+
         // Lo que cubre el snapshot ya esta comprometido y no se puede verificar: se omite.
         if (prevIndex < _baseIndex)
         {
@@ -56,18 +64,29 @@ public sealed class RaftLog
             _entries.RemoveRange(position, _entries.Count - position);
             for (int j = i; j < entries.Length; j++)
             {
+                Debug.Assert(entries[j].Index is 0 || entries[j].Index == prevIndex + 1 + j);
                 _entries.Add(entries[j] with { Index = prevIndex + 1 + j });
             }
         }
 
-        return LastIndex;
+        return matchIndex;
     }
 
-    public void AppendLeader(RaftEntry entry) => _entries.Add(entry with { Index = LastIndex + 1 });
+    public void AppendLeader(RaftEntry entry)
+    {
+        Debug.Assert(entry.Term >= LastTerm);
+        _entries.Add(entry with { Index = LastIndex + 1 });
+    }
 
+    // Vacio si from ya esta compactado: en ese caso el lider debe enviar el snapshot.
     public void Slice(long from, int max, List<RaftEntry> into)
     {
-        long index = Math.Max(from, FirstIndex);
+        if (from < FirstIndex)
+        {
+            return;
+        }
+
+        long index = from;
         long end = Math.Min(LastIndex, index + max - 1);
         for (; index <= end; index++)
         {
@@ -82,13 +101,25 @@ public sealed class RaftLog
             return;
         }
 
+        Debug.Assert(snapshot.LastIndex > LastIndex || TermAt(snapshot.LastIndex) == snapshot.LastTerm);
         _entries.RemoveRange(0, (int)Math.Min(_entries.Count, snapshot.LastIndex - _baseIndex));
         SetBase(snapshot);
     }
 
-    // Sustituye el log entero; lo usa el seguidor al instalar un snapshot mas nuevo que su log.
+    // Un snapshot no mas nuevo que la base se ignora. Si el log contiene su (indice, termino), se conserva el sufijo posterior; si no, el log se sustituye.
     public void Restore(RaftSnapshot snapshot)
     {
+        if (snapshot.LastIndex <= _baseIndex)
+        {
+            return;
+        }
+
+        if (snapshot.LastIndex <= LastIndex && Matches(snapshot.LastIndex, snapshot.LastTerm))
+        {
+            Compact(snapshot);
+            return;
+        }
+
         _entries.Clear();
         SetBase(snapshot);
     }

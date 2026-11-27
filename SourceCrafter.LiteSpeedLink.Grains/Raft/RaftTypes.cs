@@ -34,7 +34,8 @@ public sealed record RaftMessage
     public long LogTerm { get; set; }
     public long Index { get; set; }
 
-    public RaftEntry[] Entries { get; set; } = [];
+    RaftEntry[] _entries = Array.Empty<RaftEntry>();
+    public RaftEntry[] Entries { get => _entries; set => _entries = value ?? Array.Empty<RaftEntry>(); }
     public long Commit { get; set; }
 
     public bool Reject { get; set; }
