@@ -42,6 +42,9 @@ public sealed class PartitionMachine<TKey, TCodec>
     readonly List<long> _parked = new();
     readonly Dictionary<TKey, Batch> _staged = new();
     readonly List<TKey> _stagedOrder = new();
+
+    // Propose se nego por MaxUncommittedEntries: Advance re-propone hasta vaciar lo preparado.
+    bool _pushedBack;
     readonly Stack<Batch> _batchPool = new();
     readonly List<Admission> _released = new();
 
@@ -227,6 +230,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
             if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
             {
+                _pushedBack = true;
                 break;
             }
 
@@ -236,6 +240,11 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         _stagedOrder.RemoveRange(0, proposed);
+        if (_stagedOrder.Count == 0)
+        {
+            _pushedBack = false;
+        }
+
         Node.Replicate(now);
     }
 
@@ -275,8 +284,8 @@ public sealed class PartitionMachine<TKey, TCodec>
             ExpireParked(now);
         }
 
-        // Una clave que MaxUncommittedEntries dejo preparada no espera a la siguiente peticion: lo aplicado libera sitio.
-        if (_stagedOrder.Count > 0)
+        // Solo lo que MaxUncommittedEntries dejo preparado se re-propone aqui: un lote a medio formar espera a su Flush.
+        if (_pushedBack && _stagedOrder.Count > 0)
         {
             Flush(now);
         }
@@ -483,6 +492,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         _parked.Clear();
         _staged.Clear();
         _stagedOrder.Clear();
+        _pushedBack = false;
         _released.Clear();
         _readyTerm = 0;
     }

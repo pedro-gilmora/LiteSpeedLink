@@ -145,7 +145,8 @@ public class GrainTableTest
         held.Dispose();
         await Task.Delay(20);
 
-        table.EvictIdle().Should().Be(1);
+        // El temporizador de la tabla puede desalojar antes en una maquina cargada: se comprueba el resultado, no quien desaloja.
+        table.EvictIdle();
         table.Count.Should().Be(0);
     }
 
@@ -157,7 +158,8 @@ public class GrainTableTest
         using (var turn = await Enter(table, 1)) first = turn.Grain;
         await Task.Delay(20);
 
-        table.EvictIdle().Should().Be(1);
+        table.EvictIdle();
+        table.Count.Should().Be(0);
 
         await first.Disposal.WaitAsync(Wait);
         first.Disposed.Should().BeTrue();
