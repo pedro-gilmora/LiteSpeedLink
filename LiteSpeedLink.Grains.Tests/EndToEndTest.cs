@@ -119,7 +119,8 @@ public sealed class EndToEndTest
 
             if (add is null)
                 add = link.Counter.AddAsync(5, 1).AsTask();
-            else
+            else if (item < 2)
+                // El ultimo elemento sale con el cuerpo ya terminado: el Add puede completarse antes de comprobarlo.
                 Assert.False(add.IsCompleted, $"Add completed during item {item}");
         }
 
@@ -154,6 +155,33 @@ public sealed class EndToEndTest
 
         Assert.Equal(3, Counter.Disposed);
     }
+
+    [Fact]
+    public async Task StoppingTheHostWaitsForRunningCalls()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddLiteSpeedLink(new CounterHost.Endpoint { Port = port });
+        var app = builder.Build();
+        await app.StartAsync();
+
+        var link = new CounterLink("127.0.0.1", port);
+        var slow = link.Counter.SlowAsync(20, 800).AsTask();
+        Assert.True(SpinWait.SpinUntil(() => Counter.Inside(20), TimeSpan.FromSeconds(5)));
+
+        await app.StopAsync();
+        app.Dispose();
+
+        // La llamada en curso puede fallar en el cliente al cerrarse la conexion; aqui solo importa el orden en el host.
+        await Task.WhenAny(slow, Task.Delay(2000));
+        _ = slow.Exception;
+
+        Assert.Equal(new[] { "slow-end:20", "dispose" }, Counter.Events.ToArray());
+    }
 }
 
 [CollectionDefinition(nameof(GrainsEndToEndCollection), DisableParallelization = true)]
@@ -179,6 +207,7 @@ public sealed class Counter : ICounter, IDisposable
 {
     // Registro estatico: instancias creadas/liberadas, maximo solapamiento visto y claves con un cuerpo en curso.
     internal static int Created, Disposed, MaxOverlap;
+    internal static readonly System.Collections.Concurrent.ConcurrentQueue<string> Events = new();
     static readonly System.Collections.Concurrent.ConcurrentDictionary<long, int> inside = new();
 
     int total, running;
@@ -188,6 +217,7 @@ public sealed class Counter : ICounter, IDisposable
     internal static void Reset()
     {
         Created = Disposed = MaxOverlap = 0;
+        Events.Clear();
         inside.Clear();
     }
 
@@ -233,6 +263,7 @@ public sealed class Counter : ICounter, IDisposable
     {
         using var _ = Enter(id);
         await Task.Delay(ms);
+        Events.Enqueue("slow-end:" + id);
     }
 
     public ValueTask Fail(long id)
@@ -252,7 +283,11 @@ public sealed class Counter : ICounter, IDisposable
         }
     }
 
-    public void Dispose() => Interlocked.Increment(ref Disposed);
+    public void Dispose()
+    {
+        Events.Enqueue("dispose");
+        Interlocked.Increment(ref Disposed);
+    }
 }
 
 public interface INamed : IServiceUnit

@@ -7,6 +7,7 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
     readonly ConcurrentDictionary<TKey, GrainActivation<TGrain>> _activations = new();
     readonly int _idleTimeoutMs, _turnTimeoutMs;
     readonly Timer _timer;
+    int _disposed;
 
     public GrainTable(int idleTimeoutMs, int turnTimeoutMs)
     {
@@ -56,6 +57,8 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
     // Devuelve la activacion de la clave con una referencia tomada; Refs == -1 significa desalojada: se quita y se reintenta.
     GrainActivation<TGrain> Acquire<THost>(TKey key, THost host, Func<THost, TGrain> create)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
         while (true)
         {
             if (!_activations.TryGetValue(key, out var activation))
@@ -63,7 +66,7 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
                 // Nace con la referencia del llamador, asi el desalojo no puede ganarle entre TryAdd y el incremento.
                 var fresh = new GrainActivation<TGrain>(create(host)) { Refs = 1 };
 
-                if (_activations.TryAdd(key, fresh)) return fresh;
+                if (_activations.TryAdd(key, fresh)) return Live(key, fresh);
 
                 // Otro llamador inserto primero: la instancia creada no se publica, se libera.
                 DisposeDetached(fresh.Grain);
@@ -72,10 +75,25 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
 
             for (int refs = Volatile.Read(ref activation.Refs), seen; refs >= 0; refs = seen)
                 if ((seen = Interlocked.CompareExchange(ref activation.Refs, refs + 1, refs)) == refs)
-                    return activation;
+                    return Live(key, activation);
 
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
         }
+    }
+
+    // Segunda comprobacion tras tomar la referencia (los Interlocked de ambos lados ordenan la carrera con DisposeAsync): si la
+    // liberacion ya empezo y pudo no ver esta activacion, se suelta la referencia y el ultimo en soltarla libera la instancia.
+    GrainActivation<TGrain> Live(TKey key, GrainActivation<TGrain> activation)
+    {
+        if (Volatile.Read(ref _disposed) == 0) return activation;
+
+        if (Interlocked.Decrement(ref activation.Refs) == 0 && Interlocked.CompareExchange(ref activation.Refs, -1, 0) == 0)
+        {
+            _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+            DisposeDetached(activation.Grain);
+        }
+
+        throw new ObjectDisposedException(GetType().FullName);
     }
 
     // Comparte camino con el temporizador: nunca lanza. Quien mueve Refs de 0 a -1 es el unico que libera la instancia.
@@ -99,14 +117,25 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
         return evicted;
     }
 
-    // ponytail: una entrada concurrente con DisposeAsync puede crear una activacion que ya no se libera; el host deja de aceptar
-    // llamadas antes de disponer la tabla. Si hiciera falta, marcar la tabla como dispuesta y rechazar EnterAsync.
+    // Rechaza entradas nuevas y deja terminar las llamadas en curso (exclusivas o no) hasta el plazo de turno, contado una vez
+    // para toda la tabla; vencido, libera igualmente.
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
         await _timer.DisposeAsync().ConfigureAwait(false);
+
+        var deadline = Environment.TickCount64 + _turnTimeoutMs;
 
         foreach (var (key, activation) in _activations)
         {
+            // El turno espera sin sondeo a la llamada exclusiva en curso; se devuelve enseguida para no bloquear a las ya encoladas.
+            if (Volatile.Read(ref activation.Refs) > 0 && await activation.Turn.WaitAsync(Remaining(deadline)).ConfigureAwait(false))
+                activation.Turn.Release();
+
+            while (Volatile.Read(ref activation.Refs) > 0 && Remaining(deadline) != 0)
+                await Task.Delay(10).ConfigureAwait(false);
+
             if (Interlocked.Exchange(ref activation.Refs, -1) == -1) continue;
 
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
@@ -122,6 +151,9 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
             }
         }
     }
+
+    int Remaining(long deadline) =>
+        _turnTimeoutMs == Timeout.Infinite ? Timeout.Infinite : (int)Math.Max(0, deadline - Environment.TickCount64);
 
     static void DisposeDetached(TGrain grain)
     {

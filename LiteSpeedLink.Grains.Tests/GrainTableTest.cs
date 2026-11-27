@@ -197,4 +197,37 @@ public class GrainTableTest
 
         sync.Disposed.Should().BeTrue();
     }
+
+    [Fact]
+    public async Task DisposeAsyncWaitsForTheRunningTurn()
+    {
+        var table = Table();
+        var held = await Enter(table, 1);
+        var shared = await Enter(table, 1, exclusive: false);
+
+        var disposal = table.DisposeAsync().AsTask();
+        await Task.Delay(100);
+        disposal.IsCompleted.Should().BeFalse();
+
+        held.Dispose();
+        await Task.Delay(100);
+        disposal.IsCompleted.Should().BeFalse();
+        held.Grain.Disposed.Should().BeFalse();
+
+        shared.Dispose();
+        await disposal.WaitAsync(Wait);
+        held.Grain.Disposed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task EnterAfterDisposeThrows()
+    {
+        var table = Table();
+        await table.DisposeAsync();
+
+        var enter = async () => { using var _ = await Enter(table, 1); };
+
+        await enter.Should().ThrowAsync<ObjectDisposedException>();
+        table.Count.Should().Be(0);
+    }
 }
