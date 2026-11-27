@@ -165,6 +165,138 @@ public class RaftReplicationTest
         cluster.Deliver(oldest);
         leader.MatchIndexOf(follower.Id).Should().Be(match);
         leader.CommitIndex.Should().Be(commit);
+
+        // Un rechazo obsoleto (de un prev que el lider ya no envia) no baja match ni provoca reenvios.
+        int resent = 0;
+        cluster.Drop = m =>
+        {
+            resent += m.From == leader.Id && m.To == follower.Id && m.Type is RaftMessageType.Append or RaftMessageType.Snapshot ? 1 : 0;
+            return false;
+        };
+        var staleReject = new RaftMessage
+        {
+            Type = RaftMessageType.AppendResponse,
+            From = follower.Id,
+            To = leader.Id,
+            Term = leader.Term,
+            Reject = true,
+            Index = oldest.Index,
+            RejectHint = 0,
+        };
+        cluster.Deliver(staleReject);
+        cluster.Deliver(staleReject);
+
+        resent.Should().Be(0);
+        leader.MatchIndexOf(follower.Id).Should().Be(match);
+        leader.CommitIndex.Should().Be(commit);
+    }
+
+    [Fact]
+    public void RestartedPeerStaleMatchIsNotCounted()
+    {
+        var node = new RaftNode(1, new[] { 1, 2, 3, 4, 5 }, new RaftOptions(), new Random(42), default, new RaftLog(), 0);
+        long now = 2000;
+
+        void Respond(int from, long index, long round, bool reject = false, long hint = 0, RaftMessageType type = RaftMessageType.AppendResponse) =>
+            node.Step(new RaftMessage { Type = type, From = from, To = 1, Term = 1, Index = index, Round = round, Reject = reject, RejectHint = hint }, now);
+
+        node.Tick(now);
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVoteResponse, From = 2, To = 1, Term = 1 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVoteResponse, From = 3, To = 1, Term = 1 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 2, To = 1, Term = 1 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 3, To = 1, Term = 1 }, now);
+        node.Role.Should().Be(RaftRole.Leader);
+        long round = Take(node).First(m => m.Type == RaftMessageType.Append).Round;
+
+        Respond(2, 1, round);
+        Respond(3, 1, round);
+        node.CommitIndex.Should().Be(1);
+        node.TakeCommitted(new List<RaftEntry>());
+        for (byte i = 2; i <= 10; i++)
+        {
+            node.Propose(new[] { i }, now);
+        }
+
+        // El par 2 confirma el 10 y cae sin que nadie mas lo tenga.
+        Respond(2, 10, round);
+        node.CommitIndex.Should().Be(1);
+        node.Compact(1, new byte[] { 1 });
+        Take(node);
+
+        // Reinicia vacio: rechaza el prev actual y recibe el snapshot; el append siguiente se pierde.
+        Respond(2, 10, round, reject: true, hint: 0);
+        node.MatchIndexOf(2).Should().Be(0);
+        Take(node).Should().ContainSingle(m => m.To == 2).Which.Type.Should().Be(RaftMessageType.Snapshot);
+        Respond(2, 1, round, type: RaftMessageType.SnapshotResponse);
+        Take(node);
+
+        // Un exito duplicado de antes del reinicio llega tarde, y el par 3 confirma el 10.
+        Respond(2, 10, round);
+        Respond(3, 10, round);
+        node.MatchIndexOf(2).Should().Be(0);
+        node.CommitIndex.Should().Be(1, because: "only the leader and peer 3 hold entry 10");
+
+        // La siguiente ronda llega a la nueva encarnacion del par 2, que se pone al dia.
+        node.Tick(now + 200);
+        var probe = Take(node).Single(m => m.To == 2);
+        Respond(2, probe.Index, probe.Round, reject: true, hint: 1);
+        var append = Take(node).Single(m => m.To == 2);
+        append.Index.Should().Be(1);
+        Respond(2, 10, append.Round);
+
+        node.MatchIndexOf(2).Should().Be(10);
+        node.CommitIndex.Should().Be(10);
+    }
+
+    [Fact]
+    public void RecoveringPeerIsNotCountedUntilCaughtUp()
+    {
+        var cluster = new RaftTestCluster(size: 5);
+        var leader = ElectLeader(cluster);
+        int[] followers = cluster.Nodes.Where(n => n.Id != leader.Id).Select(n => n.Id).ToArray();
+        int b = followers[0], c = followers[1];
+        bool ToB(RaftMessage m) => m.From == leader.Id && m.To == b && m.Type == RaftMessageType.Append;
+        bool ToC(RaftMessage m) => m.From == leader.Id && m.To == c && m.Type is RaftMessageType.Append or RaftMessageType.Snapshot;
+        cluster.Isolated.UnionWith(followers[2..]);
+
+        // Solo C recibe X: el lider y C no son mayoria de 5.
+        cluster.Drop = ToB;
+        leader.Propose(new byte[] { 0x10 }, cluster.Now).Should().BeTrue();
+        long x = leader.Log.LastIndex;
+        cluster.Run(200);
+        leader.MatchIndexOf(c).Should().Be(x);
+        leader.CommitIndex.Should().BeLessThan(x);
+
+        // C reinicia vacio: su primer rechazo llega al lider y la puesta al dia hacia C se pierde.
+        cluster.Restart(c);
+        bool rejected = false;
+        cluster.Drop = m =>
+        {
+            if (ToB(m) || (rejected && ToC(m)))
+            {
+                return true;
+            }
+
+            rejected |= m.From == c && m.Type == RaftMessageType.AppendResponse && m.Reject;
+            return false;
+        };
+        cluster.Run(200);
+        rejected.Should().BeTrue();
+        cluster[c].Recovering.Should().BeTrue();
+
+        // B recibe X: con el match fantasma de C el lider comprometeria X con solo dos copias reales.
+        cluster.Drop = ToC;
+        cluster.Run(200);
+        leader.Role.Should().Be(RaftRole.Leader);
+        leader.MatchIndexOf(b).Should().Be(x);
+        leader.MatchIndexOf(c).Should().BeLessThan(x);
+        leader.CommitIndex.Should().BeLessThan(x);
+
+        cluster.Drop = null;
+        cluster.Run(1000);
+        cluster[c].Recovering.Should().BeFalse();
+        leader.CommitIndex.Should().BeGreaterThanOrEqualTo(x);
+        Payloads(cluster.Committed[c - 1]).Should().Equal(0x10);
     }
 
     [Fact]

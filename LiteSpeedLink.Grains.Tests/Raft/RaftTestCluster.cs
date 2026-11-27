@@ -72,11 +72,11 @@ public sealed class RaftTestCluster
         }
     }
 
-    public void Run(long ms, Action? afterTick = null)
+    public void Run(long ms, Action? afterTick = null, int tickMs = TickMs)
     {
         for (long end = Now + ms; Now < end;)
         {
-            Now += TickMs;
+            Now += tickMs;
             foreach (var node in Nodes)
             {
                 if (Frozen.Contains(node.Id))

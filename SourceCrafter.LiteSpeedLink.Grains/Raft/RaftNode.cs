@@ -18,12 +18,19 @@ public sealed class RaftNode
     // Votos de la ronda en curso por posicion de votante: 0 sin respuesta, 1 concedido, -1 rechazado.
     readonly sbyte[] _votes;
 
-    // Lider: instante de la ultima respuesta de cada par en el termino actual (CheckQuorum).
-    readonly long[] _lastAck;
+    // Lider: mayor ronda que cada par confirmo en el termino actual (CheckQuorum por rondas, no por tiempo).
+    readonly long[] _ackedRound;
 
     // Lider, por posicion de votante: siguiente indice a enviar y mayor indice confirmado.
     readonly long[] _next;
     readonly long[] _match;
+
+    // Lider: tras detectar que un par perdio su log, solo las respuestas de rondas >= este valor pueden subir su match.
+    readonly long[] _matchFloor;
+
+    // Rondas sin confirmacion tras las que el lider se retira: ElectionTimeoutMinMs expresado en latidos. Minimo 2: con 1, la
+    // ronda recien creada nunca esta confirmada y el lider se retiraria en su primer latido.
+    readonly long _quorumRounds;
 
     // Reutilizados: calculo del commit y troceo de entries por envio.
     readonly long[] _matchSorted;
@@ -31,7 +38,6 @@ public sealed class RaftNode
 
     int _votedFor;
     long _electionDeadline;
-    long _lastTick;
 
     // Hasta este instante el nodo sigue a un lider vivo y no concede votos ni pre-votos (stickiness).
     long _leaderContactUntil = long.MinValue;
@@ -80,11 +86,12 @@ public sealed class RaftNode
         _options = options;
         _random = random;
         _votes = new sbyte[_voters.Length];
-        _lastAck = new long[_voters.Length];
+        _ackedRound = new long[_voters.Length];
         _next = new long[_voters.Length];
         _match = new long[_voters.Length];
+        _matchFloor = new long[_voters.Length];
         _matchSorted = new long[_voters.Length];
-        _lastTick = now;
+        _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / Math.Max(1, options.HeartbeatIntervalMs));
         Log = log;
         Term = persisted.CurrentTerm;
         _votedFor = persisted.VotedFor;
@@ -132,25 +139,8 @@ public sealed class RaftNode
 
     public void Tick(long now)
     {
-        long gap = now - _lastTick;
-        _lastTick = now;
         if (Role == RaftRole.Leader)
         {
-            // Un lider pausado no pudo enviar latidos: el tiempo de la pausa no cuenta para CheckQuorum.
-            if (gap > _options.HeartbeatIntervalMs)
-            {
-                for (int i = 0; i < _lastAck.Length; i++)
-                {
-                    _lastAck[i] = Math.Min(now, _lastAck[i] + gap);
-                }
-            }
-
-            if (!HasQuorumContact(now))
-            {
-                BecomeFollower(Term, 0, now);
-                return;
-            }
-
             if (now >= _nextHeartbeat)
             {
                 BroadcastHeartbeat(now);
@@ -256,7 +246,7 @@ public sealed class RaftNode
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
                 if (Role == RaftRole.Leader)
                 {
-                    _lastAck[from] = now;
+                    _ackedRound[from] = Math.Max(_ackedRound[from], message.Round);
                     HandleAppendResponse(from, message);
                 }
 
@@ -477,12 +467,21 @@ public sealed class RaftNode
             }
 
             _next[peer] = Math.Max(1, Math.Min(_next[peer] - 1, message.RejectHint + 1));
+
+            // El par tiene menos de lo que confirmo: perdio su log al reiniciar. Su match deja de contar y solo lo vuelve a subir
+            // una respuesta a una ronda posterior, enviada ya a la nueva encarnacion.
+            if (message.RejectHint < _match[peer])
+            {
+                _match[peer] = 0;
+                _matchFloor[peer] = _round + 1;
+            }
+
             SendAppend(peer);
             return;
         }
 
-        // Una respuesta obsoleta nunca baja match ni next.
-        if (message.Index > _match[peer])
+        // Una respuesta obsoleta nunca baja match ni next; una anterior al suelo solo avanza next.
+        if (message.Index > _match[peer] && message.Round >= _matchFloor[peer])
         {
             _match[peer] = message.Index;
             MaybeCommit();
@@ -568,9 +567,10 @@ public sealed class RaftNode
         Role = RaftRole.Leader;
         Leader = Id;
         _leaderContactUntil = long.MinValue;
-        Array.Fill(_lastAck, now);
+        Array.Fill(_ackedRound, _round);
         Array.Fill(_next, Log.LastIndex + 1);
         Array.Clear(_match);
+        Array.Clear(_matchFloor);
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Noop, default));
         MaybeCommit();
         BroadcastHeartbeat(now);
@@ -596,6 +596,15 @@ public sealed class RaftNode
     void BroadcastHeartbeat(long now)
     {
         _round++;
+
+        // CheckQuorum por rondas: un lider pausado no emite rondas, asi que la pausa no lo depone; un tick grueso solo lo retrasa.
+        if (!HasQuorumContact())
+        {
+            BecomeFollower(Term, 0, now);
+            return;
+        }
+
+        // Tarea 4: aqui se registra el instante de envio t0 de la ronda _round para el lease.
         _nextHeartbeat = now + _options.HeartbeatIntervalMs;
         for (int i = 0; i < _voters.Length; i++)
         {
@@ -641,13 +650,14 @@ public sealed class RaftNode
         });
     }
 
-    // CheckQuorum: el lider (que cuenta como uno) debe haber oido a una mayoria dentro de ElectionTimeoutMinMs.
-    bool HasQuorumContact(long now)
+    // CheckQuorum: el lider (que cuenta como uno) necesita una mayoria que haya confirmado alguna de las ultimas rondas, las
+    // enviadas dentro de ElectionTimeoutMinMs antes de la ronda nueva.
+    bool HasQuorumContact()
     {
         int heard = 1;
         for (int i = 0; i < _voters.Length; i++)
         {
-            if (i != _self && now - _lastAck[i] < _options.ElectionTimeoutMinMs)
+            if (i != _self && _ackedRound[i] > _round - _quorumRounds)
             {
                 heard++;
             }

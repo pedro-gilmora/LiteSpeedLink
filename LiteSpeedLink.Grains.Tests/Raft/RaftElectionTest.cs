@@ -169,6 +169,32 @@ public class RaftElectionTest
     }
 
     [Fact]
+    public void CheckQuorumHoldsWithCoarseTicks()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        long term = leader.Term;
+        var options = cluster.Options;
+        long rounds = options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs;
+        long isolatedAt = cluster.Now;
+        long steppedDownAt = 0;
+
+        // Con ticks de 250 ms cada tick supera HeartbeatIntervalMs: el lider no debe confundirlo con una pausa.
+        cluster.Isolated.Add(leader.Id);
+        cluster.Run(5000, () =>
+        {
+            if (steppedDownAt == 0 && leader.Role != RaftRole.Leader)
+            {
+                steppedDownAt = cluster.Now;
+            }
+        }, tickMs: 250);
+
+        steppedDownAt.Should().BeGreaterThan(isolatedAt + options.ElectionTimeoutMinMs - options.HeartbeatIntervalMs)
+            .And.BeLessThanOrEqualTo(isolatedAt + (rounds + 2) * options.HeartbeatIntervalMs);
+        leader.Term.Should().Be(term);
+    }
+
+    [Fact]
     public void FollowerIgnoresVotesWhileLeaderIsAlive()
     {
         var node = Single();
