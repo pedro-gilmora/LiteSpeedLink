@@ -8,6 +8,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 public static class Placement
 {
     [ThreadStatic] static ArrayBufferWriter<byte>? _keyBuffer;
+    const int MaxRetainedKeyBufferBytes = 4 * 1024;
 
     public static int Partition<TKey, TCodec>(TKey key, int partitions)
         where TCodec : struct, IKeyCodec<TKey>
@@ -17,7 +18,9 @@ public static class Placement
         writer.ResetWrittenCount();
         TCodec.Write(writer, key);
         ulong hash = StableHash.Hash(writer.WrittenSpan);
-        writer.ResetWrittenCount();
+        // Una clave grande deja el buffer crecido: se descarta para no retener memoria en el hilo.
+        if (writer.Capacity > MaxRetainedKeyBufferBytes) _keyBuffer = null;
+        else writer.ResetWrittenCount();
         return (int)(hash % (ulong)partitions);
     }
 

@@ -25,15 +25,23 @@ public static class RaftWire
     public static void ReadBatch(ReadOnlyMemory<byte> data, List<RaftEnvelope> into)
     {
         into.Clear();
-        ReadOnlySpan<byte> source = data.Span;
-        int count = Varint.ReadCount(ref source);
-        for (int i = 0; i < count; i++)
+        try
         {
-            int unit = GrainWire.ReadInt(ref source);
-            int partition = GrainWire.ReadInt(ref source);
-            into.Add(new RaftEnvelope(unit, partition, ReadMessage(ref source)));
+            ReadOnlySpan<byte> source = data.Span;
+            int count = Varint.ReadCount(ref source);
+            for (int i = 0; i < count; i++)
+            {
+                int unit = GrainWire.ReadInt(ref source);
+                int partition = GrainWire.ReadInt(ref source);
+                into.Add(new RaftEnvelope(unit, partition, ReadMessage(ref source)));
+            }
+            if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras el lote.");
         }
-        if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras el lote.");
+        catch
+        {
+            into.Clear();
+            throw;
+        }
     }
 
     public static void WriteMessage(IBufferWriter<byte> writer, RaftMessage message)
@@ -82,7 +90,10 @@ public static class RaftWire
         ulong zigzag = Varint.Read(ref source);
         message.Index = (long)(zigzag >> 1) ^ -(long)(zigzag & 1);
 
-        int count = Varint.ReadCount(ref source);
+        // Cada entrada ocupa al menos 4 bytes (term, index, kind, longitud): se rechaza antes de reservar el array.
+        ulong rawCount = Varint.Read(ref source);
+        if (rawCount > (ulong)source.Length / 4) throw new InvalidDataException("Numero de entradas fuera de rango.");
+        int count = (int)rawCount;
         var entries = count == 0 ? Array.Empty<RaftEntry>() : new RaftEntry[count];
         for (int i = 0; i < count; i++)
         {

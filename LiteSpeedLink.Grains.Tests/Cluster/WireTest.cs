@@ -182,4 +182,102 @@ public class WireTest
         Action replyTrailing = () => GrainWire.ReadResponse(reply.Concat(new byte[] { 0 }).ToArray());
         replyTrailing.Should().Throw<InvalidDataException>();
     }
+
+    [Fact]
+    public void MalformedRequestPrefixThrows()
+    {
+        static byte[] Prefix(ulong seq, ulong delta)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            Varint.WriteFixed64(writer, 7);
+            Varint.Write(writer, seq);
+            Varint.Write(writer, delta);
+            return writer.WrittenSpan.ToArray();
+        }
+
+        static void Read(byte[] bytes)
+        {
+            ReadOnlySpan<byte> source = bytes;
+            GrainWire.ReadRequestPrefix(ref source, out _, out _, out _);
+        }
+
+        Action deltaZero = () => Read(Prefix(5, 0));
+        Action deltaBeyondSeq = () => Read(Prefix(5, 6));
+        Action seqZero = () => Read(Prefix(0, 0));
+        deltaZero.Should().Throw<InvalidDataException>();
+        deltaBeyondSeq.Should().Throw<InvalidDataException>();
+        seqZero.Should().Throw<InvalidDataException>();
+
+        byte[] full = Prefix(12_345, 12_000);
+        for (int cut = 0; cut < full.Length; cut++)
+        {
+            Action truncated = () => Read(full[..cut]);
+            truncated.Should().Throw<InvalidDataException>();
+        }
+    }
+
+    [Fact]
+    public void UnknownEntryKindThrows()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        RaftWire.WriteBatch(writer, [new RaftEnvelope(0, 0, new RaftMessage { Entries = [new RaftEntry(1, 1, (RaftEntryKind)2, default)] })]);
+
+        Action unknownKind = () => RaftWire.ReadBatch(writer.WrittenMemory, new List<RaftEnvelope>());
+        unknownKind.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void BoolByteOfTwoThrows()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(writer, new RaftMessage());
+        byte[] valid = writer.WrittenSpan.ToArray();
+        valid[8].Should().Be(0);
+        valid[^1].Should().Be(0);
+
+        byte[] badReject = valid.ToArray();
+        badReject[8] = 2;
+        byte[] badSnapshotFlag = valid.ToArray();
+        badSnapshotFlag[^1] = 2;
+
+        Action readValid = () => ReadMessage(valid);
+        readValid.Should().NotThrow();
+        Action rejectTwo = () => ReadMessage(badReject);
+        rejectTwo.Should().Throw<InvalidDataException>();
+        Action snapshotTwo = () => ReadMessage(badSnapshotFlag);
+        snapshotTwo.Should().Throw<InvalidDataException>();
+
+        static void ReadMessage(byte[] bytes)
+        {
+            ReadOnlySpan<byte> source = bytes;
+            RaftWire.ReadMessage(ref source);
+        }
+    }
+
+    [Fact]
+    public void IndexRoundTripsAtExtremes()
+    {
+        foreach (long index in new[] { long.MinValue, long.MaxValue })
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            RaftWire.WriteBatch(writer, [new RaftEnvelope(0, 0, new RaftMessage { Type = RaftMessageType.Vote, Index = index })]);
+
+            var decoded = new List<RaftEnvelope>();
+            RaftWire.ReadBatch(writer.WrittenMemory, decoded);
+            decoded[0].Message.Index.Should().Be(index);
+        }
+    }
+
+    [Fact]
+    public void FailedBatchReadLeavesTargetEmpty()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        RaftWire.WriteBatch(writer, [new RaftEnvelope(0, 0, FullMessage()), new RaftEnvelope(1, 1, FullMessage())]);
+        byte[] batch = writer.WrittenSpan.ToArray();
+        var into = new List<RaftEnvelope>();
+
+        Action truncated = () => RaftWire.ReadBatch(batch.AsMemory(0, batch.Length - 1), into);
+        truncated.Should().Throw<InvalidDataException>();
+        into.Should().BeEmpty();
+    }
 }
