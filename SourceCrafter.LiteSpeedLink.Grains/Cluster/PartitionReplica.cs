@@ -63,18 +63,23 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     volatile int _leader;
     volatile bool _recovering;
 
+    // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
-        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null)
+        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
+        ArgumentOutOfRangeException.ThrowIfNegative(incarnation);
         Unit = unit;
         Partition = partition;
         _outbox = outbox;
         _clock = clock ?? (static () => Environment.TickCount64);
         HardState persisted = store.Load(unit, partition);
-        long incarnation = store.NextIncarnation();
+        if (incarnation == 0)
+        {
+            incarnation = store.NextIncarnation();
+        }
         _node = new RaftNode(selfId, voters, raft, new Random(), persisted, new RaftLog(), _clock(), incarnation);
         _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);

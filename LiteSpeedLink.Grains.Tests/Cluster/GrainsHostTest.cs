@@ -73,13 +73,31 @@ public class GrainsHostTest
         int foreign = Enumerable.Range(0, HostTestCluster.Partitions).First(p => !outsider.IsReplica(p));
         IRaftTransport from0 = cluster.Network.Transport(0);
 
-        // Mensaje bien formado para una particion de la que el host 3 no es replica: se descarta sin crear replica.
+        // Mensajes bien formados que el host 3 debe descartar sin crear replica, cada uno por un motivo distinto.
+        int[] VotersOf(int p)
+        {
+            var ranks = new int[3];
+            Placement.Replicas(cluster.Topology, HostTestCluster.Unit, p, ranks);
+            return ranks;
+        }
+
+        int foreignSender = Enumerable.Range(0, HostTestCluster.Partitions).First(p => outsider.IsReplica(p) && !VotersOf(p).Contains(0));
+        int owned = Enumerable.Range(0, HostTestCluster.Partitions).First(p => outsider.IsReplica(p) && VotersOf(p).Contains(0));
+        RaftMessage Append(int from) => new() { Type = RaftMessageType.Append, From = from, To = 4, Term = 1 };
         var writer = new System.Buffers.ArrayBufferWriter<byte>();
-        var message = new RaftMessage { Type = RaftMessageType.Append, From = 1, To = 4, Term = 1 };
-        RaftWire.WriteBatch(writer, [new RaftEnvelope(HostTestCluster.Unit, foreign, message)]);
+        RaftWire.WriteBatch(writer,
+        [
+            new RaftEnvelope(HostTestCluster.Unit, foreign, Append(1)),                       // particion ajena
+            new RaftEnvelope(HostTestCluster.Unit, foreignSender, Append(1)),                 // el remitente no es votante
+            new RaftEnvelope(HostTestCluster.Unit, owned, Append(2)),                         // From suplantado (la trama viene del 0)
+            new RaftEnvelope(99, owned, Append(1)),                                           // unidad desconocida
+            new RaftEnvelope(HostTestCluster.Unit, HostTestCluster.Partitions, Append(1)),    // particion fuera de rango
+        ]);
         await from0.SendAsync(3, writer.WrittenMemory, default);
-        Eventually(() => cluster.Hosts[3].DroppedMessages == 1);
+        Eventually(() => cluster.Hosts[3].DroppedMessages == 5);
         outsider.Replica(foreign).Should().BeNull();
+        outsider.Replica(foreignSender).Should().BeNull();
+        outsider.Replica(owned).Should().BeNull();
 
         // Trama corrupta: se descarta entera y se cuenta; el host sigue vivo.
         await from0.SendAsync(3, new byte[] { 0x05, 0xFF }, default);
@@ -132,7 +150,8 @@ public class GrainsHostTest
         await Task.WhenAll(keys.Select(key => cluster.InvokeUntilOkAsync((ulong)key + 1, key, 2, durable: true, Increment)));
 
         SpyTransport.Checked.Should().BeGreaterThan(100);
-        SpyTransport.Violations.Should().Be(0, "no message may carry a term above its partition's committed term");
+        SpyTransport.VotesChecked.Should().BeGreaterThan(0);
+        SpyTransport.Violations.Should().Be(0, "no message may carry a term (or a granted vote) that is not yet durable");
     }
 
     [Fact]
@@ -179,40 +198,15 @@ public class GrainsHostTest
         await using var cluster = new HostTestCluster();
         const long Key = 42;
         await cluster.InvokeUntilOkAsync(7, Key, 1, durable: true, Increment);
-
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        GrainHandler<long, CounterState> gated = async (call, args, token) =>
-        {
-            entered.TrySetResult();
-            await gate.Task;
-            return default;
-        };
+        var (host, pending) = await StartGatedOnLeaderAsync(cluster, new CallRequest<long>(7, Key, 2, 1, true), gate.Task);
 
-        // Busca al lider: la llamada que entra en el handler queda colgada en el gate.
-        Task<GrainReply>? pending = null;
-        int host = 0;
-        long deadline = Environment.TickCount64 + 10_000;
-        while (pending is null && Environment.TickCount64 < deadline)
-        {
-            Task<GrainReply> call = cluster.Units[host].InvokeAsync(new CallRequest<long>(7, Key, 2, 1, true), gated, default, default).AsTask();
-            if (await Task.WhenAny(call, entered.Task) == entered.Task)
-            {
-                pending = call;
-                break;
-            }
-
-            host = (host + 1) % cluster.Hosts.Length;
-            await Task.Delay(TickIntervalMs);
-        }
-
-        pending.Should().NotBeNull();
         foreach (GrainsHost h in cluster.Hosts)
         {
             await h.DisposeAsync();
         }
 
-        GrainReply reply = await pending!.WaitAsync(TimeSpan.FromSeconds(10));
+        GrainReply reply = await pending.WaitAsync(TimeSpan.FromSeconds(10));
         reply.Status.Should().Be(CallStatus.NotLeader);
         GrainReply after = await cluster.Units[host].InvokeAsync(new CallRequest<long>(7, Key, 3, 2, true), Increment, default, default);
         after.Status.Should().Be(CallStatus.NotLeader);
@@ -224,44 +218,154 @@ public class GrainsHostTest
     [Fact]
     public async Task StoreCommitFailureFaultsTheHost()
     {
-        FailingStore? failing = null;
-        await using var cluster = new HostTestCluster(store: i => i == 0 ? failing = new FailingStore() : new MemoryRaftStateStore());
-        GrainsHost host = cluster.Hosts[0];
+        var stores = new FailingStore[3];
+        await using var cluster = new HostTestCluster(store: i => stores[i] = new FailingStore());
+        const long Key = 5;
+        await cluster.InvokeUntilOkAsync(1, Key, 1, durable: true, Increment);
+
+        // Una llamada queda colgada en el lider; luego su almacen empieza a fallar.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (victim, pending) = await StartGatedOnLeaderAsync(cluster, new CallRequest<long>(1, Key, 2, 1, true), gate.Task);
+        GrainsHost host = cluster.Hosts[victim];
+        var unit = cluster.Units[victim];
         int faults = 0;
         host.Faulted += _ => Interlocked.Increment(ref faults);
-        await cluster.InvokeUntilOkAsync(1, 5, 1, durable: true, Increment);
+        stores[victim].Fail = true;
 
-        // Una particion nueva obliga a una eleccion: el host 0 hace Stage de su termino y el commit del pump falla.
-        failing!.Fail = true;
-        long key = Enumerable.Range(0, 1000).Select(k => (long)k).First(k => cluster.Units[0].Replica(cluster.Units[0].PartitionOf(k)) is null);
+        // Una particion nueva obliga a una eleccion: el host hace Stage de su termino y el commit del pump falla.
+        long key = Enumerable.Range(0, 1000).Select(k => (long)k).First(k => unit.Replica(unit.PartitionOf(k)) is null);
         var (_, ok) = await cluster.InvokeUntilOkAsync(2, key, 1, durable: true, Increment);
         ok.Status.Should().Be(CallStatus.Ok, "the two healthy hosts are a majority");
         Eventually(() => host.Fault is not null);
+        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Status.Should().Be(CallStatus.NotLeader, "the fault completes pending calls");
 
         // Fail-stop: un solo commit fallido (sin reintentos), sin mas tramas ni Tick, y NotLeader(0) para las llamadas.
         long frames = host.FramesSent;
         await cluster.InvokeUntilOkAsync(2, key, 2, durable: true, Increment);
         host.FramesSent.Should().Be(frames);
-        failing.FailedCommits.Should().Be(1);
+        stores[victim].FailedCommits.Should().Be(1);
         Volatile.Read(ref faults).Should().Be(1);
         host.LiveReplicas.Should().Be(0);
-        GrainReply reply = await cluster.Units[0].InvokeAsync(new CallRequest<long>(3, key, 1, 0, true), Increment, default, default);
+        GrainReply reply = await unit.InvokeAsync(new CallRequest<long>(3, key, 1, 0, true), Increment, default, default);
         reply.Should().Be(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
-        cluster.Hosts.Skip(1).Should().OnlyContain(h => h.Fault == null);
+        cluster.Hosts.Where(h => h != host).Should().OnlyContain(h => h.Fault == null);
+        gate.TrySetResult();
     }
 
-    // Almacen espia: guarda el mayor termino durable por particion, actualizado en el mismo cerrojo que el commit.
+    [Fact]
+    public async Task IncarnationTakenOncePerHostRun()
+    {
+        // Sin Start no hay encarnacion: nada se crea y la llamada responde NotLeader(0).
+        var lonelyStore = new FailingStore();
+        var network = new InMemoryNetwork();
+        var topology = new GrainTopology(1, [new("a", null), new("b", null), new("c", null)]);
+        await using (var lonely = new GrainsHost(topology, 0, new GrainsHostOptions(), Raft, lonelyStore, network.Transport(0)))
+        {
+            var lonelyUnit = lonely.AddUnit<long, LongCodec, CounterState, CounterCodec>(HostTestCluster.Unit, new GrainUnitOptions { Partitions = 8 }, new PartitionOptions());
+            GrainReply early = await lonelyUnit.InvokeAsync(new CallRequest<long>(1, 1, 1, 0, true), Increment, default, default);
+            early.Should().Be(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
+            lonelyUnit.LiveReplicas.Should().Be(0);
+            lonelyStore.Incarnations.Should().Be(0);
+            lonely.Start();
+            lonely.Incarnation.Should().Be(1);
+            lonelyStore.Incarnations.Should().Be(1);
+        }
+
+        var stores = new FailingStore[3];
+        await using var cluster = new HostTestCluster(store: i => stores[i] = new FailingStore());
+        long[] keys = Enumerable.Range(0, 8).Select(i => (long)i * 7_919).ToArray();
+        await Task.WhenAll(keys.Select(key => cluster.InvokeUntilOkAsync((ulong)key + 1, key, 1, durable: true, Increment)));
+        int touched = keys.Select(key => cluster.Units[0].PartitionOf(key)).Distinct().Count();
+        Eventually(() => cluster.Hosts.All(host => host.LiveReplicas == touched));
+        stores.Should().OnlyContain(store => store.Incarnations == 1, "replicas created during a host run share its incarnation");
+
+        // Una reconstruccion pide una encarnacion nueva (nunca reutiliza la de la replica caida).
+        var unit = cluster.Units[2];
+        var old = unit.Replica(unit.PartitionOf(keys[0]))!;
+        old.FaultInjection = () => throw new InvalidOperationException("injected");
+        Eventually(() => cluster.Hosts[2].ReplicaRebuilds == 1);
+        stores[2].Incarnations.Should().Be(2);
+        stores[0].Incarnations.Should().Be(1);
+        stores[1].Incarnations.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task RebuildLoopIsBounded()
+    {
+        await using var cluster = new HostTestCluster();
+        const long Key = 77;
+        await cluster.InvokeUntilOkAsync(1, Key, 1, durable: true, Increment);
+        const int Victim = 2;
+        GrainsHost host = cluster.Hosts[Victim];
+        var unit = cluster.Units[Victim];
+        int partition = unit.PartitionOf(Key);
+        Eventually(() => unit.Replica(partition) is not null);
+
+        // Cada replica nueva vuelve a fallar: tras MaxRebuildsPerWindow reconstrucciones la siguiente caida deja la particion muerta.
+        for (int i = 0; i <= GrainUnit<long, LongCodec, CounterState, CounterCodec>.MaxRebuildsPerWindow; i++)
+        {
+            var current = unit.Replica(partition)!;
+            current.FaultInjection = () => throw new InvalidOperationException("injected");
+            Eventually(() => !ReferenceEquals(unit.Replica(partition), current));
+        }
+
+        unit.IsDead(partition).Should().BeTrue();
+        unit.Replica(partition).Should().BeNull();
+        host.ReplicaRebuilds.Should().Be(GrainUnit<long, LongCodec, CounterState, CounterCodec>.MaxRebuildsPerWindow);
+        GrainReply reply = await unit.InvokeAsync(new CallRequest<long>(1, Key, 2, 1, true), Increment, default, default);
+        reply.Should().Be(new GrainReply(CallStatus.Electing, 0, 0, Raft.ElectionTimeoutMinMs, default));
+
+        // Los pares siguen enviando a la particion muerta: se descarta y se cuenta, sin recrearla; los otros dos la sirven.
+        long dropped = host.DroppedMessages;
+        Eventually(() => host.DroppedMessages > dropped);
+        var (_, ok) = await cluster.InvokeUntilOkAsync(1, Key, 2, durable: true, Increment);
+        Decode(ok.Result).Should().Be(2);
+        unit.Replica(partition).Should().BeNull();
+        host.Fault.Should().BeNull();
+    }
+
+    // Prueba cada host hasta que la llamada entra en el handler (lider): queda colgada hasta que el gate se abre.
+    static async Task<(int Host, Task<GrainReply> Pending)> StartGatedOnLeaderAsync(HostTestCluster cluster, CallRequest<long> request, Task gate)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrainHandler<long, CounterState> gated = async (call, args, token) =>
+        {
+            entered.TrySetResult();
+            await gate;
+            return default;
+        };
+
+        int host = 0;
+        long deadline = Environment.TickCount64 + 10_000;
+        while (Environment.TickCount64 < deadline)
+        {
+            Task<GrainReply> call = cluster.Units[host].InvokeAsync(request, gated, default, default).AsTask();
+            if (await Task.WhenAny(call, entered.Task) == entered.Task)
+            {
+                return (host, call);
+            }
+
+            host = (host + 1) % cluster.Hosts.Length;
+            await Task.Delay(TickIntervalMs);
+        }
+
+        throw new TimeoutException("No leader entered the gated handler.");
+    }
+
+    // Almacen espia: guarda el ultimo estado duro durable por particion, actualizado en el mismo cerrojo que el commit.
     sealed class SpyStore : IRaftStateStore
     {
         readonly MemoryRaftStateStore _inner = new();
         readonly object _lock = new();
-        readonly Dictionary<(int, int), long> _staged = new();
-        readonly Dictionary<(int, int), long> _committed = new();
+        readonly Dictionary<(int, int), HardState> _staged = new();
+        readonly Dictionary<(int, int), HardState> _committed = new();
 
-        public long CommittedTerm(int unit, int partition)
+        public HardState Committed(int unit, int partition)
         {
             lock (_lock) return _committed.GetValueOrDefault((unit, partition));
         }
+
+        public long CommittedTerm(int unit, int partition) => Committed(unit, partition).CurrentTerm;
 
         public long NextIncarnation() => _inner.NextIncarnation();
 
@@ -272,7 +376,7 @@ public class GrainsHostTest
             lock (_lock)
             {
                 _inner.Stage(unit, partition, state);
-                _staged[(unit, partition)] = state.CurrentTerm;
+                _staged[(unit, partition)] = state;
             }
         }
 
@@ -283,9 +387,9 @@ public class GrainsHostTest
             lock (_lock)
             {
                 _inner.CommitAsync(token).GetAwaiter().GetResult();
-                foreach (var (key, term) in _staged)
+                foreach (var (key, state) in _staged)
                 {
-                    _committed[key] = Math.Max(_committed.GetValueOrDefault(key), term);
+                    _committed[key] = state;
                 }
 
                 _staged.Clear();
@@ -297,17 +401,24 @@ public class GrainsHostTest
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    // Almacen que, con Fail, falla cada commit (como un fsync roto).
+    // Almacen que cuenta encarnaciones y que, con Fail, falla cada commit (como un fsync roto).
     sealed class FailingStore : IRaftStateStore
     {
         readonly MemoryRaftStateStore _inner = new();
         int _failedCommits;
+        int _incarnations;
 
         public volatile bool Fail;
 
         public int FailedCommits => Volatile.Read(ref _failedCommits);
 
-        public long NextIncarnation() => _inner.NextIncarnation();
+        public int Incarnations => Volatile.Read(ref _incarnations);
+
+        public long NextIncarnation()
+        {
+            Interlocked.Increment(ref _incarnations);
+            return _inner.NextIncarnation();
+        }
 
         public HardState Load(int unit, int partition) => _inner.Load(unit, partition);
 
@@ -330,19 +441,24 @@ public class GrainsHostTest
     }
 
     // Transporte espia: al enviar, cada mensaje que no es PreVote (cuyo termino es el propuesto, no uno adoptado) debe llevar un
-    // termino ya durable en el almacen de su host.
+    // termino ya durable en el almacen de su host, y un voto concedido debe estar durable para ese candidato. Si el durable ya va
+    // por un termino mayor (un Stage posterior entro en el mismo commit), el voto del termino viejo ya no puede repetirse: vale.
     sealed class SpyTransport(IRaftTransport inner, SpyStore store) : IRaftTransport
     {
         static int s_checked;
+        static int s_votesChecked;
         static int s_violations;
 
         public static int Checked => Volatile.Read(ref s_checked);
+
+        public static int VotesChecked => Volatile.Read(ref s_votesChecked);
 
         public static int Violations => Volatile.Read(ref s_violations);
 
         public static void Reset()
         {
             Volatile.Write(ref s_checked, 0);
+            Volatile.Write(ref s_votesChecked, 0);
             Volatile.Write(ref s_violations, 0);
         }
 
@@ -354,13 +470,22 @@ public class GrainsHostTest
             RaftWire.ReadBatch(frame, envelopes);
             foreach (RaftEnvelope envelope in envelopes)
             {
-                if (envelope.Message.Type is RaftMessageType.PreVote or RaftMessageType.PreVoteResponse)
+                RaftMessage message = envelope.Message;
+                if (message.Type is RaftMessageType.PreVote or RaftMessageType.PreVoteResponse)
                 {
                     continue;
                 }
 
                 Interlocked.Increment(ref s_checked);
-                if (envelope.Message.Term > store.CommittedTerm(envelope.Unit, envelope.Partition))
+                HardState committed = store.Committed(envelope.Unit, envelope.Partition);
+                bool bad = message.Term > committed.CurrentTerm;
+                if (message.Type == RaftMessageType.VoteResponse && !message.Reject)
+                {
+                    Interlocked.Increment(ref s_votesChecked);
+                    bad |= message.Term == committed.CurrentTerm && committed.VotedFor != message.To;
+                }
+
+                if (bad)
                 {
                     Interlocked.Increment(ref s_violations);
                 }

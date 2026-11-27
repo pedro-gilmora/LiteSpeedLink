@@ -10,31 +10,43 @@ internal interface IGrainUnitRuntime
 
     int LiveReplicas { get; }
 
-    bool Deliver(int partition, RaftMessage message);
+    bool Deliver(int partition, int fromNodeId, RaftMessage message);
 
     void TickAll();
 
-    ValueTask CloseAsync();
+    // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
+    Task CloseAsync();
 }
 
 /// <summary>
-/// Particiones de una unidad de grains en este host. Las replicas se crean al primer uso (llamada o mensaje Raft), solo en las
-/// particiones de las que este host es replica. Una replica caida se sustituye por otra nueva (encarnacion nueva, log vacio:
-/// vuelve como aprendiz).
+/// Particiones de una unidad de grains en este host. Las replicas se crean al primer uso (llamada o mensaje Raft de un votante),
+/// solo en las particiones de las que este host es replica y solo tras <see cref="GrainsHost.Start"/>. Una replica caida se
+/// sustituye por otra nueva (encarnacion nueva, log vacio: vuelve como aprendiz), con un tope de reconstrucciones por particion.
 /// </summary>
 public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRuntime
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
     where TStateCodec : struct, IStateCodec<TState>
 {
+    // ponytail: tope fijo de reconstrucciones por particion en una ventana deslizante; pasado, la particion queda muerta en este
+    // host hasta reiniciarlo (las otras replicas siguen sirviendola). Mejora: backoff con reintento o un estado de cuarentena.
+    public const int MaxRebuildsPerWindow = 3;
+    public const int RebuildWindowMs = 10_000;
+
     readonly GrainsHost _host;
     readonly GrainUnitOptions _options;
     readonly PartitionOptions _partitionOptions;
-    readonly bool[] _member;
-    readonly PartitionReplica<TKey, TCodec, TState, TStateCodec>?[] _replicas;
 
-    // Creacion, sustitucion y cierre van bajo este cerrojo; la lectura de _replicas no.
+    // Votantes (ids de nodo, orden de rango) de las particiones de las que este host es replica; null en las ajenas.
+    readonly int[]?[] _voters;
+    readonly PartitionReplica<TKey, TCodec, TState, TStateCodec>?[] _replicas;
+    readonly bool[] _dead;
+
+    // Creacion, sustitucion y cierre van bajo este cerrojo; la lectura de _replicas y _dead no.
     readonly object _gate = new();
+    readonly bool[] _everCreated;
+    readonly Dictionary<int, Queue<long>> _rebuildTimes = new();
+    Task? _closeTask;
     volatile bool _closed;
     int _live;
 
@@ -45,12 +57,25 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         _partitionOptions = partitionOptions;
         Unit = unit;
         _replicas = new PartitionReplica<TKey, TCodec, TState, TStateCodec>?[options.Partitions];
-        _member = new bool[options.Partitions];
+        _dead = new bool[options.Partitions];
+        _everCreated = new bool[options.Partitions];
+        _voters = new int[]?[options.Partitions];
         Span<int> ranks = stackalloc int[options.Replicas];
         for (int partition = 0; partition < options.Partitions; partition++)
         {
             Placement.Replicas(host.Topology, unit, partition, ranks);
-            _member[partition] = ranks.Contains(host.SelfIndex);
+            if (!ranks.Contains(host.SelfIndex))
+            {
+                continue;
+            }
+
+            var voters = new int[ranks.Length];
+            for (int i = 0; i < ranks.Length; i++)
+            {
+                voters[i] = ranks[i] + 1;
+            }
+
+            _voters[partition] = voters;
         }
     }
 
@@ -82,19 +107,32 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
     public int PartitionOf(TKey key) => Placement.Partition<TKey, TCodec>(key, _options.Partitions);
 
-    public bool IsReplica(int partition) => _member[partition];
+    public bool IsReplica(int partition) => _voters[partition] is not null;
 
-    // Diagnostico: la replica viva de la particion, o null si no se ha creado (o el host esta cerrado).
+    // Particion muerta en este host por exceso de reconstrucciones.
+    public bool IsDead(int partition) => Volatile.Read(ref _dead[partition]);
+
+    // Diagnostico: la replica viva de la particion, o null si no se ha creado, esta muerta o el host esta cerrado.
     public PartitionReplica<TKey, TCodec, TState, TStateCodec>? Replica(int partition) => Volatile.Read(ref _replicas[partition]);
 
     /// <summary>
-    /// Calcula la particion y entrega la llamada a su replica (creandola si hace falta). Un host que no es replica, o cerrado,
-    /// responde NotLeader(0).
+    /// Calcula la particion y entrega la llamada a su replica (creandola si hace falta). Un host que no es replica, cerrado o sin
+    /// arrancar responde NotLeader(0); una particion muerta, Electing(ElectionTimeoutMinMs).
     /// </summary>
     public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
     {
         int partition = PartitionOf(request.Key);
-        if (!_member[partition] || GetOrCreate(partition) is not { } replica)
+        if (_voters[partition] is null)
+        {
+            return new ValueTask<GrainReply>(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
+        }
+
+        if (Volatile.Read(ref _dead[partition]))
+        {
+            return new ValueTask<GrainReply>(new GrainReply(CallStatus.Electing, 0, 0, _host.Raft.ElectionTimeoutMinMs, default));
+        }
+
+        if (GetOrCreate(partition) is not { } replica)
         {
             return new ValueTask<GrainReply>(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
         }
@@ -102,10 +140,11 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         return replica.InvokeAsync(request, handler, args, token);
     }
 
-    // false: particion fuera de rango o ajena, o host cerrado.
-    bool IGrainUnitRuntime.Deliver(int partition, RaftMessage message)
+    // false: particion fuera de rango, ajena o muerta, remitente que no es votante, o host cerrado o sin arrancar.
+    bool IGrainUnitRuntime.Deliver(int partition, int fromNodeId, RaftMessage message)
     {
-        if ((uint)partition >= (uint)_member.Length || !_member[partition] || GetOrCreate(partition) is not { } replica)
+        if ((uint)partition >= (uint)_voters.Length || _voters[partition] is not { } voters || !voters.AsSpan().Contains(fromNodeId)
+            || Volatile.Read(ref _dead[partition]) || GetOrCreate(partition) is not { } replica)
         {
             return false;
         }
@@ -122,12 +161,17 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
-    async ValueTask IGrainUnitRuntime.CloseAsync()
+    Task IGrainUnitRuntime.CloseAsync()
     {
-        var closing = new List<PartitionReplica<TKey, TCodec, TState, TStateCodec>>();
         lock (_gate)
         {
+            if (_closeTask is not null)
+            {
+                return _closeTask;
+            }
+
             _closed = true;
+            var closing = new List<PartitionReplica<TKey, TCodec, TState, TStateCodec>>();
             for (int i = 0; i < _replicas.Length; i++)
             {
                 if (_replicas[i] is { } replica)
@@ -138,9 +182,13 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
             }
 
             Volatile.Write(ref _live, 0);
+            return _closeTask = DisposeAllAsync(closing);
         }
+    }
 
-        foreach (var replica in closing)
+    static async Task DisposeAllAsync(List<PartitionReplica<TKey, TCodec, TState, TStateCodec>> replicas)
+    {
+        foreach (var replica in replicas)
         {
             await replica.DisposeAsync().ConfigureAwait(false);
         }
@@ -157,7 +205,8 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         PartitionReplica<TKey, TCodec, TState, TStateCodec>? created = null;
         lock (_gate)
         {
-            if (_closed)
+            // Sin Start no hay encarnacion del host: no se crea nada.
+            if (_closed || _dead[partition] || _host.Incarnation == 0)
             {
                 return null;
             }
@@ -188,19 +237,17 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         return created;
     }
 
-    // Llamar con _gate tomado. Votantes = replicas en orden de rango, como id de nodo (indice + 1).
+    // Llamar con _gate tomado.
     PartitionReplica<TKey, TCodec, TState, TStateCodec> Create(int partition)
     {
-        Span<int> ranks = stackalloc int[_options.Replicas];
-        Placement.Replicas(_host.Topology, Unit, partition, ranks);
-        var voters = new int[ranks.Length];
-        for (int i = 0; i < ranks.Length; i++)
-        {
-            voters[i] = ranks[i] + 1;
-        }
-
+        // La primera creacion de la particion en esta ejecucion del host usa la encarnacion del host; cualquier otra (reconstruccion
+        // u otra recreacion futura) pide una nueva. Si una replica nueva reutilizara la encarnacion de la anterior, el lider veria
+        // su eco de encarnacion ya aislado y le devolveria el match del log perdido (bug "ghost match" de P2a).
+        long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
-            Unit, partition, _host.SelfIndex + 1, voters, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock);
+            Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
+            incarnation);
+        _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
         return replica;
     }
@@ -209,6 +256,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     void Rebuild(int partition, PartitionReplica<TKey, TCodec, TState, TStateCodec> faulted)
     {
         Exception? failure = null;
+        bool rebuilt = false;
         lock (_gate)
         {
             if (_closed || !ReferenceEquals(_replicas[partition], faulted))
@@ -216,13 +264,24 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
                 return;
             }
 
-            try
+            if (!TryTakeRebuild(partition))
             {
-                Volatile.Write(ref _replicas[partition], Create(partition));
+                // Bucle de fallos: la particion queda muerta aqui; llamadas Electing, mensajes descartados y contados.
+                Volatile.Write(ref _dead[partition], true);
+                Volatile.Write(ref _replicas[partition], null);
+                Interlocked.Decrement(ref _live);
             }
-            catch (Exception ex)
+            else
             {
-                failure = ex;
+                try
+                {
+                    Volatile.Write(ref _replicas[partition], Create(partition));
+                    rebuilt = true;
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
             }
         }
 
@@ -232,7 +291,34 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
             return;
         }
 
-        _host.CountRebuild();
+        if (rebuilt)
+        {
+            _host.CountRebuild();
+        }
+
         _ = faulted.DisposeAsync();
+    }
+
+    // Llamar con _gate tomado. Ventana deslizante: como mucho MaxRebuildsPerWindow en los ultimos RebuildWindowMs.
+    bool TryTakeRebuild(int partition)
+    {
+        long now = _host.Now();
+        if (!_rebuildTimes.TryGetValue(partition, out Queue<long>? times))
+        {
+            _rebuildTimes.Add(partition, times = new Queue<long>(MaxRebuildsPerWindow));
+        }
+
+        while (times.TryPeek(out long oldest) && now - oldest >= RebuildWindowMs)
+        {
+            times.Dequeue();
+        }
+
+        if (times.Count >= MaxRebuildsPerWindow)
+        {
+            return false;
+        }
+
+        times.Enqueue(now);
+        return true;
     }
 }

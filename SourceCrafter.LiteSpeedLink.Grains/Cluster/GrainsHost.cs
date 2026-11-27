@@ -30,6 +30,7 @@ public sealed class GrainsHost : IAsyncDisposable
     long _malformedFrames;
     long _droppedMessages;
     long _replicaRebuilds;
+    long _incarnation;
 
     public GrainsHost(
         GrainTopology topology, int selfIndex, GrainsHostOptions options, RaftOptions raft, IRaftStateStore store, IRaftTransport transport,
@@ -86,6 +87,9 @@ public sealed class GrainsHost : IAsyncDisposable
 
     public Exception? Fault => Volatile.Read(ref _fault);
 
+    // Encarnacion de esta ejecucion del host (spec 6.4, contador por host), tomada en Start; 0 antes de Start.
+    public long Incarnation => Interlocked.Read(ref _incarnation);
+
     public event Action<Exception>? Faulted;
 
     internal RaftOptions Raft { get; }
@@ -95,6 +99,8 @@ public sealed class GrainsHost : IAsyncDisposable
     internal OutboundPump Pump { get; }
 
     internal Func<long>? Clock { get; }
+
+    internal long Now() => Clock?.Invoke() ?? Environment.TickCount64;
 
     public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(int unitId, GrainUnitOptions options, PartitionOptions partitionOptions)
         where TKey : notnull, IEquatable<TKey>
@@ -134,6 +140,9 @@ public sealed class GrainsHost : IAsyncDisposable
         }
 
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        // Una encarnacion por ejecucion del host, persistida antes de enviar ni aceptar nada; si el almacen falla, Start lanza.
+        Interlocked.Exchange(ref _incarnation, Store.NextIncarnation());
         _transport.Bind(SelfIndex, OnReceive);
         _timer = new Timer(static state => ((GrainsHost)state!).OnTimer(), this, _options.TickIntervalMs, _options.TickIntervalMs);
     }
@@ -152,6 +161,7 @@ public sealed class GrainsHost : IAsyncDisposable
             await timer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // Si el host cayo antes (FailStop), CloseAsync devuelve las mismas tareas de cierre que lanzo y aqui se esperan.
         foreach (IGrainUnitRuntime unit in _unitList)
         {
             await unit.CloseAsync().ConfigureAwait(false);
@@ -173,6 +183,9 @@ public sealed class GrainsHost : IAsyncDisposable
 
         Interlocked.Exchange(ref _closed, 1);
         _timer?.Dispose();
+
+        // Los cierres son idempotentes y devuelven siempre la misma tarea: DisposeAsync espera estas mismas antes de liberar el
+        // almacen, asi que ninguna replica sigue viva cuando se cierra.
         _ = Pump.CloseAsync();
         foreach (IGrainUnitRuntime unit in _unitList)
         {
@@ -235,7 +248,7 @@ public sealed class GrainsHost : IAsyncDisposable
             foreach (RaftEnvelope envelope in envelopes)
             {
                 if (envelope.Message.From != from + 1 || envelope.Message.To != self
-                    || !_units.TryGetValue(envelope.Unit, out IGrainUnitRuntime? unit) || !unit.Deliver(envelope.Partition, envelope.Message))
+                    || !_units.TryGetValue(envelope.Unit, out IGrainUnitRuntime? unit) || !unit.Deliver(envelope.Partition, from + 1, envelope.Message))
                 {
                     Interlocked.Increment(ref _droppedMessages);
                 }
