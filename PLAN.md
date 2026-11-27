@@ -1159,6 +1159,22 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Paquete: el host referencia `SourceCrafter.LiteSpeedLink.Grains` con su propio `PackageReference`; una ProjectReference no lleva los assets `build/` y `analyzers/`.
     - Unidades con factoria asincrona: LSLGR004 en P1.
     - Alcance: un solo host, sin replicacion ni persistencia hasta P2 (spec `docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md`).
+  - Pendiente (revision final de P1, aparcado):
+    - **Orden de liberacion (DI).** El generador de DI libera los liberadores de los complementos (las tablas de granos) al final, despues de los singletons y tras cancelar `__lifetimeCts` (`ServiceProviders.Emitter.cs:409-417`). El drenaje deja terminar las llamadas en curso, pero sus dependencias singleton ya pueden estar liberadas.
+      - Arreglo: en DI, una opcion para que un liberador de complemento corra antes que los servicios, y usarla aqui. Exige publicar DI antes que LSL.
+    - Menores:
+      - `Acquire` reintenta `create(host)` durante la parada (mover la comprobacion dentro del bucle).
+      - La liberacion propia en `Live` no espera un `IAsyncDisposable`.
+      - La parada dura en el peor caso tablas x `TurnTimeoutMs`.
+      - `ReentrantGrainSkipsTheTurnEverywhere` comprueba `", false,"` suelto.
+      - Una unidad sin operaciones genera `GrainTable<, ...>`.
+      - LSLGR005 tiene su propia regla de "va en el cable".
+      - Clientes y temporizadores de las pruebas TCP sin liberar.
+      - `ThrowsAnyAsync<Exception>` en `AThrowingCallDoesNotBlockTheKey`.
+      - Puerto libre con carrera en las pruebas.
+      - Ruta fija del dll del parcial en el csproj.
+      - El paso de pruebas de CI sin `-p:Version`.
+      - El README debe decir que las instancias se liberan aunque haya llamadas en curso al vencer el plazo.
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).
