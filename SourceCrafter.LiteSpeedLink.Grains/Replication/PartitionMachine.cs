@@ -17,7 +17,9 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// filtra por el lease en ese instante.</item>
 /// <item>Peticion: <see cref="Admit"/>. Execute: ejecutar el handler y llamar a <see cref="Record"/>; tras cada Record, drenar
 /// <see cref="TakeReleased"/> y hacer lo mismo con cada admision liberada. Duplicate/Rejected son ya la respuesta; Parked espera.</item>
-/// <item>Al cerrar el lote: <see cref="Flush"/> (propone) y drenar el nodo como tras un Step.</item>
+/// <item>Al cerrar cada lote de peticiones y antes de cada Tick del nodo: <see cref="Flush"/> (propone y replica en una ronda) y
+/// drenar el nodo como tras un Step. <see cref="Advance"/> tambien re-propone lo que quedo preparado; sus mensajes salen con el
+/// siguiente drenaje.</item>
 /// <item>Si <see cref="ActivationEpoch"/> cambia, descartar las activaciones vivas: el estado se reconstruye desde <see cref="State"/>.</item>
 /// </list>
 /// <para>Record guarda sin copiar las memorias de estado y resultado hasta que se proponen y se publican: el llamador no debe
@@ -33,7 +35,7 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Solo lider, solo del termino actual: frontera tentativa (preparada o propuesta) por par y sus tickets abiertos.
     readonly Dictionary<(ulong ClientId, TKey Key), Pair> _pairs = new();
 
-    // [Durable] grabados que esperan su entry aplicado.
+    // [Durable] y fallidos grabados que esperan su entry aplicado.
     readonly Dictionary<(ulong ClientId, TKey Key, long Seq), long> _awaiting = new();
 
     // ponytail: busqueda lineal de aparcados; los huecos son raros (spec 6.5), indice por par si pesa.
@@ -91,11 +93,14 @@ public sealed class PartitionMachine<TKey, TCodec>
                 : Reject(CallStatus.Electing, 0, 0, raft.ElectionTimeoutMinMs);
         }
 
+        // Lider aun sin lectura por lease: el cliente reintenta aqui mismo tras un latido.
         if (!EnsureReady(now))
         {
-            return Reject(CallStatus.Electing, 0, 0, raft.HeartbeatIntervalMs);
+            return Reject(CallStatus.Electing, 0, Node.Id, raft.HeartbeatIntervalMs);
         }
 
+        // Frontera de confianza: una peticion malformada (Seq < 1, ClientAck fuera de [0, Seq)) nunca entra al log; Retry hace que
+        // el cliente repita todo desde su estado.
         if (request.Seq < 1 || request.ClientAck < 0 || request.ClientAck >= request.Seq)
         {
             return Reject(CallStatus.Retry, State.Watermark(request.ClientId, request.Key), 0, 0);
@@ -182,16 +187,16 @@ public sealed class PartitionMachine<TKey, TCodec>
         pair.Executing = 0;
         pair.Uncommitted++;
 
-        if (t.Durable)
+        if (t.Durable || failed)
         {
+            // Un fallo publicado antes del commit podria re-ejecutarse tras un failover con otro desenlace: sale al aplicarse.
             _tickets[ticket] = t with { Phase = TicketPhase.Applying };
             _awaiting.Add((t.ClientId, t.Key, t.Seq), ticket);
         }
         else
         {
             _tickets.Remove(ticket);
-            _held.Add((new Publication(
-                ticket, failed ? CallStatus.Failed : CallStatus.Ok, failed ? result : default, State.Watermark(t.ClientId, t.Key), 0, 0), t.StartTerm));
+            _held.Add((new Publication(ticket, CallStatus.Ok, default, State.Watermark(t.ClientId, t.Key), 0, 0), t.StartTerm));
         }
 
         if (pair.Parked > 0)
@@ -202,7 +207,8 @@ public sealed class PartitionMachine<TKey, TCodec>
         return true;
     }
 
-    // Propone un entry por clave preparada; si Propose se niega (MaxUncommittedEntries) el resto sigue preparado para otro Flush.
+    // Propone un entry por clave preparada y los replica en una sola ronda; si Propose se niega (MaxUncommittedEntries) el resto
+    // sigue preparado y Advance lo vuelve a proponer cuando el commit deja sitio.
     public void Flush(long now)
     {
         SyncLeadership();
@@ -219,7 +225,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
             _writer.ResetWrittenCount();
             KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
-            if (!Node.Propose(_writer.WrittenSpan.ToArray(), now))
+            if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
             {
                 break;
             }
@@ -230,6 +236,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         _stagedOrder.RemoveRange(0, proposed);
+        Node.Replicate(now);
     }
 
     // Pasos 3-5 del drenaje de RaftNode; el llamador ya hizo los pasos 1-2 (estado duro y mensajes).
@@ -267,6 +274,12 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             ExpireParked(now);
         }
+
+        // Una clave que MaxUncommittedEntries dejo preparada no espera a la siguiente peticion: lo aplicado libera sitio.
+        if (_stagedOrder.Count > 0)
+        {
+            Flush(now);
+        }
     }
 
     public void TakeReleased(List<Admission> into)
@@ -287,21 +300,14 @@ public sealed class PartitionMachine<TKey, TCodec>
             return;
         }
 
-        int keep = 0;
-        for (int i = 0; i < _held.Count; i++)
+        // Fence vacia _held al cambiar de termino o rol: todo lo retenido empezo en el termino actual.
+        foreach (var held in _held)
         {
-            var held = _held[i];
-            if (held.StartTerm == Node.Term)
-            {
-                into.Add(held.Publication);
-            }
-            else
-            {
-                _held[keep++] = held;
-            }
+            Debug.Assert(held.StartTerm == Node.Term);
+            into.Add(held.Publication);
         }
 
-        _held.RemoveRange(keep, _held.Count - keep);
+        _held.Clear();
     }
 
     void Apply(ReadOnlyMemory<byte> data)

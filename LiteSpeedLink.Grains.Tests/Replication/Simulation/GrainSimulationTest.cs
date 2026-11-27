@@ -17,13 +17,18 @@ public class GrainSimulationTest(ITestOutputHelper output)
     [InlineData(5)]
     public void GrainSafetyHoldsAcrossSeeds(int voters)
     {
-        var results = RunSeeds(SeedCount(), seed => new GrainSimulationSettings(voters, seed));
+        int seeds = SeedCount();
+        var results = RunSeeds(seeds, seed => new GrainSimulationSettings(voters, seed));
         results.Where(r => r.Failure is not null).Select(r => r.Failure).Take(5).Should().BeEmpty();
 
         // El limite declarado (repeticion mas vieja que DedupRetentionMs) solo puede darse con la retencion corta.
         results.Where((r, k) => r.StatedLimit > 0 && !new GrainSimulationSettings(voters, k + 1).ShortRetention).Should().BeEmpty();
 
-        // La barrida ejercita los caminos que los invariantes vigilan.
+        // La barrida ejercita los caminos que los invariantes vigilan; con pocas semillas (RAFT_SIM_SEEDS) puede no llegar.
+        if (seeds < 300)
+        {
+            return;
+        }
         results.Sum(r => r.Rebaselines).Should().BePositive("expired pairs resume from the ClientAck baseline");
         results.Sum(r => r.Confirms).Should().BePositive();
         results.Sum(r => r.GapRetries).Should().BePositive();

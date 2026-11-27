@@ -115,6 +115,113 @@ public class PartitionMachineTest
     }
 
     [Fact]
+    public void FailedInputPublishesAfterCommit()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var ok = c.Admit(l, 1, 1, 1);
+        var failed = c.Admit(l, 2, 1, 1);
+        c.Record(l, ok.Ticket, state: [1]).Should().BeTrue();
+        c.Record(l, failed.Ticket, result: [0xEE], failed: true).Should().BeTrue();
+
+        // Sin seguidores no hay commit: el Ok del input sale (solo acuse), el fallo espera a su entry aplicado.
+        foreach (var node in c.Raft.Nodes.Where(n => n.Id != l))
+        {
+            c.Raft.Isolated.Add(node.Id);
+        }
+
+        c.Flush(l);
+        c[l].Node.CommitIndex.Should().BeLessThan(c[l].Node.Log.LastIndex);
+        c.PublicationsOf(l, ok.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.Ok);
+        c.PublicationsOf(l, failed.Ticket).Should().BeEmpty();
+
+        c.Raft.Isolated.Clear();
+        c.Run(200);
+        var reply = c.PublicationsOf(l, failed.Ticket).Should().ContainSingle().Subject;
+        reply.Status.Should().Be(CallStatus.Failed);
+        reply.Result.ToArray().Should().Equal(0xEE);
+        reply.Watermark.Should().Be(1);
+    }
+
+    [Fact]
+    public void FlushReplicatesWholeBatchInOneRound()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        for (long key = 1; key <= 3; key++)
+        {
+            c.Record(l, c.Admit(l, 1, key, 1).Ticket, state: [(byte)key]).Should().BeTrue();
+        }
+
+        var appends = new List<RaftMessage>();
+        c.Raft.Drop = m =>
+        {
+            if (m.Type == RaftMessageType.Append && m.Entries.Length > 0)
+            {
+                appends.Add(m);
+            }
+
+            return false;
+        };
+        c.Flush(l);
+
+        foreach (var follower in c.Raft.Nodes.Where(n => n.Id != l))
+        {
+            appends.First(m => m.To == follower.Id).Entries.Should().HaveCount(3);
+        }
+
+        c[l].Node.CommitIndex.Should().Be(c[l].Node.Log.LastIndex);
+    }
+
+    [Fact]
+    public void StagedKeyIsReflushedByAdvance()
+    {
+        var c = new PartitionTestCluster(raftOptions: new RaftOptions { MaxUncommittedEntries = 1 });
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: [1]).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        var durable = c.Admit(l, 1, 2, 1, durable: true);
+        c.Record(l, durable.Ticket, state: [2], result: [7]).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        long staged = c[l].Node.Log.LastIndex;
+
+        // Sin otro Flush: el commit del primer entry deja sitio y Advance propone la clave 2.
+        c.Run(500);
+        c[l].Node.Log.LastIndex.Should().BeGreaterThan(staged);
+        var reply = c.PublicationsOf(l, durable.Ticket).Should().ContainSingle().Subject;
+        reply.Status.Should().Be(CallStatus.Ok);
+        reply.Result.ToArray().Should().Equal(7);
+        foreach (var machine in c.Machines)
+        {
+            machine.State.Watermark(1, 2).Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public void FenceWithKnownLeaderPublishesNotLeaderHint()
+    {
+        var c = new PartitionTestCluster();
+        int a = c.WaitForReadyLeader();
+        var open = c.Admit(a, 1, 1, 1);
+        open.Kind.Should().Be(AdmissionKind.Execute);
+
+        // a ni hace tick ni oye la eleccion: sigue siendo lider hasta que le llega el latido de b, con el lider ya conocido.
+        c.Raft.Frozen.Add(a);
+        c.Raft.Isolated.Add(a);
+        int b = c.WaitForReadyLeader(except: a);
+        c[a].Node.Role.Should().Be(RaftRole.Leader);
+        c.Raft.Isolated.Remove(a);
+        c.Run(200);
+
+        c[a].Node.Leader.Should().Be(b);
+        var fenced = c.PublicationsOf(a, open.Ticket).Should().ContainSingle().Subject;
+        fenced.Status.Should().Be(CallStatus.NotLeader);
+        fenced.LeaderHint.Should().Be(b);
+        fenced.Watermark.Should().Be(0);
+        fenced.RetryAfterMs.Should().Be(0);
+    }
+
+    [Fact]
     public void StagedKeyIsProposedExactlyOnceAfterPushback()
     {
         var c = new PartitionTestCluster(raftOptions: new RaftOptions { MaxUncommittedEntries = 1 });
@@ -137,9 +244,8 @@ public class PartitionMachineTest
         second.Kind.Should().Be(AdmissionKind.Execute);
         c.Record(l, second.Ticket, state: [22], result: [2]).Should().BeTrue();
 
+        // El commit del primer entry deja sitio: Advance propone la clave 2 una sola vez y otro Flush no la repite.
         c.Drain(l);
-        node.CommitIndex.Should().Be(afterFirst);
-        c[l].Flush(c.Now(l));
         node.Log.LastIndex.Should().Be(afterFirst + 1);
         c[l].Flush(c.Now(l));
         node.Log.LastIndex.Should().Be(afterFirst + 1);
@@ -432,6 +538,7 @@ public class PartitionMachineTest
         early.Kind.Should().Be(AdmissionKind.Rejected);
         early.Status.Should().Be(CallStatus.Electing);
         early.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+        early.LeaderHint.Should().Be(b, "el lider pendiente de la lectura por lease se anuncia a si mismo");
 
         c.Raft.Drop = null;
         int ready = c.WaitForReadyLeader(except: a);

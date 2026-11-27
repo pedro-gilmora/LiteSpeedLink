@@ -376,10 +376,10 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
             ulong clientId = _clients[t.Client].Id;
             bool recorded;
-            if (Fails(clientId, t.Seq))
+            if (Fails(clientId, t.Seq, activation.Count))
             {
                 _failedCalls++;
-                recorded = machine.Record(ticket, false, default, ErrorOf(clientId, t.Seq), true, now);
+                recorded = machine.Record(ticket, false, default, ErrorOf(clientId, t.Seq, activation.Count), true, now);
             }
             else
             {
@@ -504,7 +504,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
                 _rebaselines++;
             }
 
-            if (call.Failed != Fails(call.ClientId, call.Seq))
+            if (call.Failed != Fails(call.ClientId, call.Seq, count))
             {
                 _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} recorded failed={call.Failed} at {raft.Index}");
                 return;
@@ -512,7 +512,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
             if (call.Failed)
             {
-                if (!call.Result.Span.SequenceEqual(ErrorOf(call.ClientId, call.Seq)))
+                if (!call.Result.Span.SequenceEqual(ErrorOf(call.ClientId, call.Seq, count)))
                 {
                     _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} recorded a wrong error at {raft.Index}");
                     return;
@@ -809,22 +809,28 @@ public sealed class GrainSimulation : IRaftSimulationApp
         if (reply.Status is CallStatus.Ok or CallStatus.Failed && client.Unreceived.Remove(slot))
         {
             bool failed = reply.Status == CallStatus.Failed;
-            if (failed != Fails(client.Id, reply.Seq))
+            if (!failed && FailsAlways(client.Id, reply.Seq))
             {
                 _sim.Fail($"client {client.Index} key {reply.Key} seq {reply.Seq} received {reply.Status}");
                 return;
             }
 
-            if (client.Durable.Contains(slot))
+            bool durable = client.Durable.Contains(slot);
+            if (durable)
             {
-                // Invariante 5 (resultados estables): un durable responde con el resultado de una ejecucion del flujo: la primera, o la
-                // ultima si una re-ejecucion del limite declarado (ya contada) la sustituyo.
                 _durableReplies++;
+            }
+
+            // Invariante 5 (resultados estables): un durable o un fallo responde con el desenlace de una ejecucion comprometida del
+            // flujo: la primera, o la ultima si una re-ejecucion del limite declarado (ya contada) la sustituyo. El Ok de un input
+            // solo acusa recibo. Los fallos dependen del estado: uno publicado antes del commit no casaria con el flujo.
+            if (durable || failed)
+            {
                 bool found = _records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored);
                 if (!found || (!Same(stored.Failed, stored.Result) && !Same(stored.LastFailed, stored.LastResult)))
                 {
-                    string evidence = $"client {client.Index} key {reply.Key} seq {reply.Seq} received durable {reply.Status} "
-                        + $"{Convert.ToHexString(reply.Result.Span)}, the stream holds "
+                    string evidence = $"client {client.Index} key {reply.Key} seq {reply.Seq} received {(durable ? "durable" : "input")} "
+                        + $"{reply.Status} {Convert.ToHexString(reply.Result.Span)}, the stream holds "
                         + (found ? $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}" : "nothing");
 
                     // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima.
@@ -834,15 +840,10 @@ public sealed class GrainSimulation : IRaftSimulationApp
                         return;
                     }
 
-                    AcceptStatedLimit($"lost durable result: {evidence}" + Expiry(client.Index, reply.Key));
+                    AcceptStatedLimit($"lost result: {evidence}" + Expiry(client.Index, reply.Key));
                 }
 
                 bool Same(bool storedFailed, ReadOnlyMemory<byte> result) => storedFailed == failed && result.Span.SequenceEqual(reply.Result.Span);
-            }
-            else if (failed && !reply.Result.Span.SequenceEqual(ErrorOf(client.Id, reply.Seq)))
-            {
-                _sim.Fail($"client {client.Index} key {reply.Key} seq {reply.Seq} received a wrong error");
-                return;
             }
         }
 
@@ -862,7 +863,13 @@ public sealed class GrainSimulation : IRaftSimulationApp
                 break;
             case CallStatus.Electing:
                 client.BlockedUntil = Math.Max(client.BlockedUntil, now + reply.RetryAfterMs);
-                if (reply.From == client.Target)
+
+                // Con pista, el lider aun sin lectura por lease: se reintenta en el mismo nodo.
+                if (reply.LeaderHint != 0)
+                {
+                    client.Target = reply.LeaderHint - 1;
+                }
+                else if (reply.From == client.Target)
                 {
                     client.Target = (client.Target + 1) % _n;
                 }
@@ -898,16 +905,21 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
     static ulong Fold(ulong hash, ulong clientId, long seq) => (((hash ^ clientId) * FoldPrime) ^ (ulong)seq) * FoldPrime;
 
-    // ~2 % de las llamadas fallan, por hash de (cliente, seq): una repeticion da el mismo resultado.
-    static bool Fails(ulong clientId, long seq)
+    // ~2 % de las llamadas fallan por hash de (cliente, seq) y ~1 % mas por hash de (count, cliente, seq): estos dependen del estado
+    // sobre el que corre el handler, asi que una re-ejecucion tras un failover puede cambiar el desenlace. El error lleva el count.
+    static bool Fails(ulong clientId, long seq, long count) =>
+        FailsAlways(clientId, seq) || Scramble(Scramble(clientId * 0x9E3779B97F4A7C15UL + (ulong)seq) ^ (ulong)count) % 100 == 0;
+
+    static bool FailsAlways(ulong clientId, long seq) => Scramble(clientId * 0x9E3779B97F4A7C15UL + (ulong)seq) % 50 == 0;
+
+    static ulong Scramble(ulong x)
     {
-        ulong x = clientId * 0x9E3779B97F4A7C15UL + (ulong)seq;
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
         x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
-        return (x ^ (x >> 31)) % 50 == 0;
+        return x ^ (x >> 31);
     }
 
-    static byte[] ErrorOf(ulong clientId, long seq) => new byte[] { 0xEE, (byte)clientId, (byte)seq };
+    static byte[] ErrorOf(ulong clientId, long seq, long count) => new byte[] { 0xEE, (byte)clientId, (byte)seq, (byte)count };
 
     static byte[] CountBytes(long count)
     {

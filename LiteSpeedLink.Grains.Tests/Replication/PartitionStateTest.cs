@@ -284,7 +284,7 @@ public class PartitionStateTest
         Varint.Write(badFlags, 1);
         Varint.WriteFixed64(badFlags, 1);
         Varint.Write(badFlags, 1);
-        Varint.Write(badFlags, 0);
+        Varint.Write(badFlags, 1);
         Varint.WriteByte(badFlags, 4);
 
         // Snapshot con un registro cuyo byte de fallo vale 2.
@@ -316,6 +316,42 @@ public class PartitionStateTest
     {
         ReadOnlySpan<byte> span = bytes;
         Varint.Read(ref span);
+    }
+
+    [Theory]
+    [InlineData(3, 0)]
+    [InlineData(3, 4)]
+    [InlineData(0, 1)]
+    public void InvalidAckDeltaThrows(long seq, ulong ackDelta)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        Varint.WriteByte(writer, 1);
+        Varint.Write(writer, 0);
+        LongCodec.Write(writer, 7);
+        Varint.WriteByte(writer, 0);
+        Varint.Write(writer, 1);
+        Varint.WriteFixed64(writer, 1);
+        Varint.Write(writer, (ulong)seq);
+        Varint.Write(writer, ackDelta);
+        Varint.WriteByte(writer, 0);
+
+        var act = () => KeyEntryCodec<long, LongCodec>.Read(writer.WrittenMemory);
+
+        act.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void AckIsWrittenAsDeltaFromSeq()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        KeyEntryCodec<long, LongCodec>.Write(writer, Entry(1, 7, Call(1, 1_000_000, ack: 999_999)));
+        var nearZeroAck = new ArrayBufferWriter<byte>();
+        KeyEntryCodec<long, LongCodec>.Write(nearZeroAck, Entry(1, 7, Call(1, 1_000_000, ack: 1)));
+
+        // Delta 1 cabe en un byte; un ack lejano del seq necesita los mismos bytes que el seq.
+        nearZeroAck.WrittenCount.Should().Be(writer.WrittenCount + 2);
+        var write = () => KeyEntryCodec<long, LongCodec>.Write(new ArrayBufferWriter<byte>(), Entry(1, 7, Call(1, 2, ack: 2)));
+        write.Should().Throw<ArgumentException>();
     }
 
     [Fact]

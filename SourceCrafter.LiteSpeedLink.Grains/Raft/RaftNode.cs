@@ -4,7 +4,7 @@ public enum RaftRole : byte { Follower, PreCandidate, Candidate, Leader }
 
 /// <summary>
 /// Maquina de estados Raft determinista: no lee reloj ni hilos; el tiempo llega en <c>now</c> y el azar del <see cref="System.Random"/> recibido.
-/// <para>Contrato del llamador. Tras cada <see cref="Tick"/>, <see cref="Step"/> o <see cref="Propose"/>, drenar en este orden:</para>
+/// <para>Contrato del llamador. Tras cada <see cref="Tick"/>, <see cref="Step"/>, <see cref="Propose(ReadOnlyMemory{byte}, long)"/> o <see cref="Replicate"/>, drenar en este orden:</para>
 /// <list type="number">
 /// <item>Si <see cref="HardStateChanged"/>, persistir (fsync) <see cref="HardState"/>. Leerlo ANTES de <see cref="TakeMessages"/>, que borra la marca.</item>
 /// <item><see cref="TakeMessages"/> y enviar los mensajes.</item>
@@ -84,6 +84,9 @@ public sealed class RaftNode
     long _round;
 
     RaftSnapshot? _snapshotToInstall;
+
+    // Lider: primer entry propuesto sin enviar (0 = ninguno); un latido lo envia todo y lo limpia.
+    long _unsentFrom;
 
     // Solo para el Debug.Assert de reloj monotono.
     long _lastNow;
@@ -392,7 +395,13 @@ public sealed class RaftNode
     /// Solo el lider. Devuelve false (sin proponer) si no es lider o si ya hay <see cref="RaftOptions.MaxUncommittedEntries"/>
     /// entries sin comprometer.
     /// </summary>
-    public bool Propose(ReadOnlyMemory<byte> data, long now)
+    public bool Propose(ReadOnlyMemory<byte> data, long now) => Propose(data, now, send: true);
+
+    /// <summary>
+    /// Como <see cref="Propose(ReadOnlyMemory{byte}, long)"/>; con <paramref name="send"/> false solo anexa y el envio queda para
+    /// <see cref="Replicate"/>, de modo que un lote de entries sale en un solo Append por par.
+    /// </summary>
+    public bool Propose(ReadOnlyMemory<byte> data, long now, bool send)
     {
         AssertMonotonic(now);
         if (Role != RaftRole.Leader || Log.LastIndex - CommitIndex >= _options.MaxUncommittedEntries)
@@ -402,17 +411,38 @@ public sealed class RaftNode
 
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Normal, data));
         MaybeCommit();
+        if (_unsentFrom == 0)
+        {
+            _unsentFrom = Log.LastIndex;
+        }
 
-        // Solo se envia a los pares sin nada en vuelo; el resto recibe el entry al confirmar el envio anterior.
+        if (send)
+        {
+            Replicate(now);
+        }
+
+        return true;
+    }
+
+    /// <summary>Envia lo propuesto con send false a cada par sin nada en vuelo (su next es el primer entry sin enviar).</summary>
+    public void Replicate(long now)
+    {
+        AssertMonotonic(now);
+        long from = _unsentFrom;
+        _unsentFrom = 0;
+        if (from == 0 || Role != RaftRole.Leader)
+        {
+            return;
+        }
+
+        // El resto de pares recibe los entries al confirmar el envio anterior.
         for (int i = 0; i < _voters.Length; i++)
         {
-            if (i != _self && _next[i] == Log.LastIndex)
+            if (i != _self && _next[i] == from)
             {
                 SendAppend(i, now);
             }
         }
-
-        return true;
     }
 
     /// <summary>
@@ -775,6 +805,7 @@ public sealed class RaftNode
     void BroadcastHeartbeat(long now)
     {
         _round++;
+        _unsentFrom = 0;
 
         // CheckQuorum por rondas: un lider pausado no emite rondas, asi que la pausa no lo depone; un tick grueso solo lo retrasa.
         if (!HasQuorumContact())

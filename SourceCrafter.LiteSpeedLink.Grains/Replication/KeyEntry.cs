@@ -26,7 +26,10 @@ public static class KeyEntryCodec<TKey, TCodec>
         {
             Varint.WriteFixed64(writer, call.ClientId);
             Varint.Write(writer, (ulong)call.Seq);
-            Varint.Write(writer, (ulong)call.ClientAck);
+
+            // ClientAck como delta Seq - ClientAck (>= 1): la admision garantiza 0 <= ClientAck < Seq, y el delta suele caber en un byte.
+            if (call.ClientAck < 0 || call.ClientAck >= call.Seq) throw new ArgumentException("ClientAck fuera de [0, Seq).", nameof(entry));
+            Varint.Write(writer, (ulong)(call.Seq - call.ClientAck));
             Varint.WriteByte(writer, (byte)((call.Durable ? 1 : 0) | (call.Failed ? 2 : 0)));
             if (call.Durable || call.Failed) Varint.WriteBytes(writer, call.Result.Span);
         }
@@ -42,6 +45,9 @@ public static class KeyEntryCodec<TKey, TCodec>
         byte hasStateByte = Varint.ReadByte(ref source);
         if (hasStateByte > 1) throw new InvalidDataException("Byte de estado invalido.");
         bool hasState = hasStateByte == 1;
+
+        // Copias a proposito: el estado y los resultados aplicados viven mas que el entry, y apuntar al buffer del log impediria
+        // liberar los entries compactados.
         ReadOnlyMemory<byte> state = hasState ? Varint.ReadBytes(ref source).ToArray() : default;
 
         int count = Varint.ReadCount(ref source);
@@ -50,7 +56,9 @@ public static class KeyEntryCodec<TKey, TCodec>
         {
             ulong clientId = Varint.ReadFixed64(ref source);
             long seq = (long)Varint.Read(ref source);
-            long clientAck = (long)Varint.Read(ref source);
+            ulong ackDelta = Varint.Read(ref source);
+            if (seq < 1 || ackDelta == 0 || ackDelta > (ulong)seq) throw new InvalidDataException("Seq o delta de ack invalidos.");
+            long clientAck = seq - (long)ackDelta;
             byte flags = Varint.ReadByte(ref source);
             if (flags > 3) throw new InvalidDataException("Flags de llamada invalidos.");
             bool durable = (flags & 1) != 0;
