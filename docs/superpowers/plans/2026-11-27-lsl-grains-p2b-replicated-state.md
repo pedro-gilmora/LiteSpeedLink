@@ -81,6 +81,8 @@ model.
 - **Client ack frontier** (spec 6.5, the "client-received frontier").
   - Each request carries `ClientAck`, the contiguous prefix of its own seqs for that key whose final replies it has received.
   - Stored results with `seq <= ClientAck` are dropped on apply. That is one varint on the wire in P2c.
+  - *Superseded by later rulings:* the ack is `min(received prefix, highest watermark seen)`, never above a committed watermark
+    (Task 3); the entry stores it as the varint delta `Seq - ClientAck` (final review).
 - **Dedup expiry is by entry timestamps,** never local clocks, so every replica and every snapshot agree.
   - A `(client, key)` record whose last touch is older than `DedupRetentionMs` before the applying entry's timestamp is removed.
   - A replay older than that re-executes (or, for a `[Durable]` call, may get its reply without the stored result). This is a
@@ -114,10 +116,11 @@ model.
   - the role is Leader.
 
   Otherwise it is held. On a term change or loss of leadership it becomes `NotLeader(hint)`.
+  *Superseded by later rulings:* `NotLeader(hint)` when the leader is known, `Electing` when it is unknown, both with watermark 0.
 - **Invocation fencing:**
   - `Record` refuses tickets whose start term is no longer current.
   - On leadership loss, `ActivationEpoch` increments (the host discards live activations), every open ticket fails `NotLeader`,
-    and parked calls fail `NotLeader`.
+    and parked calls fail `NotLeader`. *Superseded:* `NotLeader(hint)`, or `Electing` when the leader is unknown.
 - **Snapshots:** every `SnapshotEveryEntries` applied entries, `Advance` calls `node.Compact(applied, state.WriteSnapshot())`.
 - **Out of scope here:**
   - networking, partition mapping and rendezvous, the leader cache, `Failover` event, generator partials, kill-the-leader e2e (P2c);
@@ -281,20 +284,26 @@ model.
   that moment.
 - `Record` semantics:
   - It returns false (and publishes `NotLeader`) if the ticket's start term is not the current term or the node is not Leader.
+    *Superseded:* the fence already closed the ticket and published `NotLeader(hint)`/`Electing`; `Record` only returns false.
   - Otherwise it stages the call into the key's pending batch (coalesced: the last `hasState` wins) and advances the tentative
     frontier.
   - An input (`!Durable`) queues its publication immediately (`Ok`, or `Failed` with the result, plus the current committed
     watermark).
   - A `[Durable]` call publishes once its entry is applied.
-- `Flush` proposes one entry per staged key. A key whose `Propose` returns false stays staged.
+  - *Superseded (final review):* only a successful input publishes at `Record`; any failed call publishes once its entry is
+    applied, with the stored outcome.
+- `Flush` proposes one entry per staged key. A key whose `Propose` returns false stays staged. *Superseded (final review):* it
+  proposes with `send: false` and calls `RaftNode.Replicate` once, so the batch goes out in one round; `Advance` re-flushes
+  staged keys.
 - `Advance`:
   - It applies committed entries and resolves durable publications. For each applied call record with an open ticket, it
     publishes the stored outcome plus the new watermark.
   - It expires parked tickets.
   - It compacts every `SnapshotEveryEntries`.
   - It detects a term or role change: `ActivationEpoch++`, all open, parked and held tickets publish `NotLeader`, and the tentative
-    frontiers reset.
-- Publication gate: see Rulings. Held publications are retried on every `Advance`/`TakePublications`.
+    frontiers reset. *Superseded:* `NotLeader(hint)`, or `Electing` when the leader is unknown.
+- Publication gate: see Rulings. Held publications are retried on every `Advance`/`TakePublications`. *Superseded:* they leave
+  only through `TakePublications(into, now)`; a fence turns them into `NotLeader(hint)`/`Electing`.
 
 - [ ] **Step 1: Write the failing tests** (3 voters, `PartitionTestCluster`, `LongCodec`):
   - `InputRepliesBeforeCommitDurableAfter`:
@@ -350,10 +359,12 @@ model.
     - `Ok`/`Failed` mark the seq received; the received frontier is the contiguous prefix.
     - It drops buffered requests with `seq <= watermark` that are also received. A request is never dropped before it is received
       or covered by the watermark.
-    - `NotLeader`/`Electing`/`Retry`/`Pending` mark the key as needing replay.
+    - `NotLeader`/`Electing`/`Retry`/`Pending` mark the key as needing replay. *Superseded (Task 4):* `Pending` retries only its
+      seq; `NotLeader`/`Electing`/`Retry`/connection loss replay the whole buffer.
   - `bool NeedsReplay(TKey key)`
   - `void TakeReplay(TKey key, List<(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload)> into)`:
     - all buffered requests above the key's watermark that are not yet received, in seq order, with the same ids;
+      *superseded (Task 4):* every buffered request that is not received or is above the watermark;
     - each carries the current `ClientAck`;
     - it clears the replay flag.
   - `int Buffered(TKey key)` (tests)
@@ -363,7 +374,7 @@ model.
   - `AckIsContiguousReceivedPrefix`: replies for 1 and 3 give ack 1, and after 2 the ack is 3.
   - `BufferDropsOnlyReceivedAndCoveredByWatermark`
   - `ReplayIsInOrderWithSameIds`: after `NotLeader`, the replay holds the unreceived requests above the watermark in order with
-    the same seqs.
+    the same seqs. *Superseded (Task 4):* plus the received ones above the watermark and the unreceived covered ones.
   - `NewCallsAfterReplayContinueTheSequence`
 - [ ] **Step 2: Run** them; they fail.
 - [ ] **Step 3: Implement.**
@@ -387,12 +398,14 @@ model.
   - 3 clients on hosts that never crash. Each has a `GrainClientSession<long>` and talks to the node it believes is leader. Client
     messages use the same delay, drop and duplicate model.
   - On a timeout of `2 * ElectionTimeoutMaxMs`, or on `NotLeader`/`Electing`/`Retry`/`Pending`, a client switches to the hint or
-    the next node, and replays before issuing new calls.
+    the next node, and replays before issuing new calls. *Superseded:* `Pending` and `Retry` keep the node; `Electing` with a
+    hint (a leader not yet ready) retries the hinted node.
 - Load: random inputs and durable calls over 8 keys.
 - **Handler:**
   - It is deterministic. The state is `(count, hash)`, where the hash folds `(clientId, seq)`.
   - A durable call returns the new count.
-  - About 2% of calls throw, chosen by a hash of `(clientId, seq)` so a replay doesn't change the outcome.
+  - About 2% of calls throw, chosen by a hash of `(clientId, seq)` so a replay doesn't change the outcome. *Superseded (final
+    review):* about 1% more throw by a hash of `(count, clientId, seq)`, so a failure published before commit would be caught.
   - It runs synchronously at `Admit` time when the result is `Execute`, under the simulation's own per-key turn.
 - **Invariants,** checked after every event, reporting the seed and step:
   1. **Publication safety:** every `Ok`/`Failed` publication is emitted while its node has `HasLease(localNow)`, and its ticket's

@@ -132,12 +132,16 @@ them. `TState` is encoded with its MemoryPack-generated formatter. Activation ta
 
 1. A keyed request reaches `A` with `(clientId, seq)` (6.5).
 2. `A` takes the key's turn, applies the dedup and order rules (6.5), and runs the handler against `TState`.
-3. `A` appends one **log entry per key per batch**: the key, the new serialized `TState` (coalesced over every call in the
-   batch), and the records of every call in that batch (`clientId`, `seq`, and for `[Durable]` calls the result bytes).
+3. `A` appends one **log entry per key per batch**: the key, a log-time timestamp, the new serialized `TState` (coalesced over
+   every call in the batch), and the records of every call in that batch (`clientId`, `seq`, the client's ack, the durable and
+   failed flags, and the result bytes for `[Durable]` calls and for failures). The timestamp continues the log's time base
+   (the last applied entry's), not the leader's own clock, so dedup expiry measures log time across leaders.
    State and dedup metadata are therefore a single atomic cut.
-4. Entries ride the per-follower append batch, which also carries other keys of `p` and other partitions to the same peer.
-5. An input operation replies immediately, before commit; the reply only acknowledges receipt. A `[Durable]` operation replies
-   once its entry is committed (majority).
+4. Entries ride the per-follower append batch, which also carries other keys of `p` and other partitions to the same peer. The
+   entries of one batch go out in a single append round.
+5. An input operation whose handler succeeds replies immediately, before commit; its `Ok` only acknowledges receipt. A `[Durable]`
+   operation, and any call whose handler failed, replies once its entry is committed (majority), with the stored outcome: a
+   failure published before commit could re-execute after failover with another outcome.
 6. Before sending any reply, `A` checks its **leader lease** (6.3). This check is at publication time, not at invocation time, so
    an invocation that paused across the lease expiry never publishes. Its client retries.
 7. **Invocation fencing.** Every invocation records the term in which it started. On losing leadership, the leader discards
@@ -150,8 +154,9 @@ must be deterministic (6.11), and followers apply entries in order (or apply laz
 
 ### 6.2 Snapshots
 
-A partition's log is truncated by snapshots: the serialized states of its keys plus the dedup table. Snapshots are taken
-asynchronously from the bytes already held. A replica that falls behind receives `InstallSnapshot`. Followers keep state as
+A partition's log is truncated by snapshots: the serialized states of its keys plus the dedup table. Snapshots are taken from
+the bytes already held: synchronously at apply in P2b (every `SnapshotEveryEntries` applied entries, O(state) on the apply
+path), asynchronously in P2c (log-bytes trigger, serialization off the apply thread over immutable byte references). A replica that falls behind receives `InstallSnapshot`. Followers keep state as
 serialized bytes and deserialize only when they become leader, and then per key on first use.
 
 ### 6.3 Leader leases (safe definition)
@@ -197,14 +202,15 @@ These are standard Raft leader leases with CheckQuorum:
   plus a varint, on keyed mutations of replicated units only. Reads and subscriptions use a separate, non-sequenced request id, so
   a read served by a follower never leaves a gap in the mutation sequence.
 - **Contiguous frontiers.** The leader applies a client's requests for a key in sequence order:
-  - An early arrival waits briefly for the gap.
+  - An early arrival waits for the gap up to `GapWaitMs`; then it is answered `Retry` and the client replays its whole buffer
+    for the key (6.6).
   - Gaps are rare because requests travel in order over one TCP connection; only reconnects and replay reorder them, and replay
     is sent in order.
 
   The applied, committed (watermark) and client-received frontiers are all contiguous prefixes. Out-of-order acknowledgements
   are tracked sparsely beyond them.
-- **Dedup table**: per `(clientId, key)`, the contiguous applied prefix plus the stored results of `[Durable]` calls the client has
-  not yet acknowledged. It lives in the replicated state cut (6.1 step 3) and survives elections and snapshots.
+- **Dedup table**: per `(clientId, key)`, the contiguous applied prefix plus the stored outcomes the client has not yet
+  acknowledged: results of `[Durable]` calls and handler failures (error bytes) of any call. It lives in the replicated state cut (6.1 step 3) and survives elections and snapshots.
 - **Scope of exactly-once**: effects on the grain's replicated state. The rest is handled as follows:
   - **Calls from a grain to another grain**: the calling grain is itself a client. Its client id is derived from
     `(unit, key)`, and its per-target sequence counters live in its replicated `TState`. A re-execution after failover starts from
@@ -219,7 +225,8 @@ Games already keep unconfirmed inputs for client-side prediction. Here the trust
 for the same reason, availability:
 - **Watermark.** Every keyed response carries it: the contiguous prefix of this `(client, key)`'s sequences committed in the
   partition log. It is a varint of a few bytes. It is a log fact, so it survives leader changes; a new leader computes it from the
-  log, not from fresh counters.
+  log, not from fresh counters. Fence replies (`NotLeader`/`Electing` to invocations cut by a leadership change) carry
+  watermark 0; the client keeps the highest watermark it has seen.
 - **Client buffer.** The client keeps the already-serialized bytes of every request it has not yet seen confirmed (typically one
   batch, sub-millisecond). A request is confirmed once the client has its final reply and the watermark covers it; the client then
   drops it.
@@ -243,13 +250,21 @@ for the same reason, availability:
    - the call times out, or
    - the host answers `NotLeader(hint)`.
 2. It then tries the hinted host, or the partition's replicas in rank order. A host in an election answers
-   `Electing(retryAfterMs)`, so the client waits that long instead of polling.
+   `Electing(retryAfterMs)`, so the client waits that long instead of polling. A new leader that has not yet passed its lease
+   read answers `Electing(HeartbeatIntervalMs)` with hint = itself, so the client retries the same host.
 3. Calls to the partition are queued; the replay (6.6) goes first.
 4. The `Failover` event is raised. Application code awaiting a call just sees it complete, unless the move exceeds that call's
    timeout.
 
-`NotLeader`, `Electing` and `Rewind` are new response statuses. They are known at compile time, sent only on keyed operations,
-and need no handshake.
+Two more statuses steer the replay:
+- `Retry`: the leader dropped the request (gap not filled within `GapWaitMs`, or a malformed seq/ack at the trust boundary).
+- `Pending(retryAfterMs)`: the same seq is already executing or uncommitted on the leader; the client waits and resends.
+
+The client replays its whole buffer for the key (6.6) on `NotLeader`, `Electing`, `Retry` or connection loss, and only that seq
+on `Pending`.
+
+`NotLeader`, `Electing`, `Retry`, `Pending` and `Rewind` are new response statuses. They are known at compile time, sent only on
+keyed operations, and need no handshake.
 
 ### 6.8 Planned handoff
 
@@ -310,9 +325,9 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 | Keyed call on the leader | Activation lookup + turn (G1) + dedup check + lease check at reply + append to the partition batch |
 | Serialization | Once per key per batch (coalesced). `Log` mode: none |
 | `[Durable]` call | + one commit round trip to the nearest majority (in-datacenter, ~50-200 µs) |
-| Wire, keyed requests of replicated units | + 8 B client id + varint sequence; responses + varint watermark |
+| Wire, keyed requests of replicated units | Requests + 8 B client id + varint seq + varint ack delta (`seq - ack`, usually 1 B); responses: status + varint watermark + leader hint, retry-after or result depending on the status |
 | Host-to-host | Batched appends + one coalesced heartbeat per host pair per heartbeat interval (per-partition fields inside; no quiescing of idle partitions yet, 5) |
-| Memory | `R` serialized copies of each key's state (followers hold bytes only); dedup results of unacknowledged durable calls; event window per subscribed key; client buffer of unconfirmed requests |
+| Memory | `R` serialized copies of each key's state (followers hold bytes only); dedup outcomes (durable results and failures) not yet acknowledged; event window per subscribed key; client buffer of unconfirmed requests |
 | Failover time | Election timeout (~1 s) + one round trip; deserialization is lazy, per key |
 
 ## 8. Limits (stated, not hidden)
@@ -372,6 +387,12 @@ The P2a simulation covers the Raft invariants (1 and 2: one leader per term, log
 lease). The P2b simulation adds publication safety (1) and invariants 3-5 over replicated grain state, dedup, watermark and client
 replay; at most once there holds except for the dedup retention limit (8). The kill-the-leader test under load belongs to P2c.
 
+Deferred from P2b to P2c (the P2b API and snapshot path are correct but not yet economic):
+- **State serialization once per batch** (7). P2b's `Record` takes the new state bytes on every call, so the host serializes per
+  call. P2c moves it to the batch: a staged-state callback, or `SetStagedState` per key before `Flush`.
+- **Asynchronous snapshots** (6.2). P2b snapshots synchronously and in O(state) inside `Advance`. P2c triggers them by log bytes
+  and serializes off the apply thread over immutable byte references.
+
 The networked implementation wraps the same state machine.
 
 ## 10. Decisions taken in this draft (my calls, open to change)
@@ -404,7 +425,7 @@ The user delegated these technical decisions ("take the best technical decisions
    - Scope is limited to the standard algorithm, implemented as a pure state machine with the paper's invariants as tests.
 4. **Client id: carried on every keyed mutation of replicated units.**
    - The project rules forbid handshakes and connection prefaces.
-   - It costs 8 bytes plus a varint, and only on those operations.
+   - It costs 8 bytes plus two varints (seq and ack delta), and only on those operations.
 5. **Replica count: odd only (`1`, `3` or `5`), checked at compile time. No witness.**
    - YAGNI: two-host deployments use `Replicas = 1` or add a third host.
    - Section 6.10 is kept as a possible future extension and is out of scope.
