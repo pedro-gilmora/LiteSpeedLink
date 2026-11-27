@@ -1,0 +1,128 @@
+using SourceCrafter.LiteSpeedLink.Raft;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+// Bomba de mensajes sincrona para tests unitarios: entrega todo de inmediato en orden FIFO. No es la simulacion de la Tarea 5.
+public sealed class RaftTestCluster
+{
+    public const int TickMs = 10;
+
+    readonly Queue<RaftMessage> _queue = new();
+    readonly List<RaftMessage> _drain = new();
+
+    public RaftTestCluster(int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null)
+    {
+        Voters = new int[size];
+        for (int i = 0; i < size; i++)
+        {
+            Voters[i] = i + 1;
+        }
+
+        Nodes = new RaftNode[size];
+        Persisted = new HardState[size];
+        Committed = new List<RaftEntry>[size];
+        for (int i = 0; i < size; i++)
+        {
+            int id = i + 1;
+            Persisted[i] = hardState?.Invoke(id) ?? default;
+            Committed[i] = new List<RaftEntry>();
+            Nodes[i] = new RaftNode(id, Voters, Options, Random, Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now);
+        }
+    }
+
+    public RaftOptions Options { get; } = new();
+    public Random Random { get; } = new(42);
+    public int[] Voters { get; }
+    public long Now { get; private set; }
+    public RaftNode[] Nodes { get; }
+    public HardState[] Persisted { get; }
+    public List<RaftEntry>[] Committed { get; }
+
+    // Se descartan los mensajes desde o hacia estos nodos.
+    public HashSet<int> Isolated { get; } = new();
+
+    // No reciben Tick, pero siguen recibiendo mensajes.
+    public HashSet<int> Frozen { get; } = new();
+
+    // Regla de descarte propia de cada test: true descarta el mensaje.
+    public Func<RaftMessage, bool>? Drop { get; set; }
+
+    public RaftNode this[int id] => Nodes[id - 1];
+
+    public RaftNode? Leader
+    {
+        get
+        {
+            RaftNode? leader = null;
+            foreach (var node in Nodes)
+            {
+                if (node.Role == RaftRole.Leader && (leader is null || node.Term > leader.Term))
+                {
+                    leader = node;
+                }
+            }
+
+            return leader;
+        }
+    }
+
+    public void Run(long ms, Action? afterTick = null)
+    {
+        for (long end = Now + ms; Now < end;)
+        {
+            Now += TickMs;
+            foreach (var node in Nodes)
+            {
+                if (Frozen.Contains(node.Id))
+                {
+                    continue;
+                }
+
+                node.Tick(Now);
+                Flush(node);
+                Pump();
+            }
+
+            afterTick?.Invoke();
+        }
+    }
+
+    public void Deliver(RaftMessage message)
+    {
+        _queue.Enqueue(message);
+        Pump();
+    }
+
+    void Pump()
+    {
+        while (_queue.TryDequeue(out var message))
+        {
+            if (Isolated.Contains(message.From) || Isolated.Contains(message.To) || Drop?.Invoke(message) == true)
+            {
+                continue;
+            }
+
+            var target = this[message.To];
+            target.Step(message, Now);
+            Flush(target);
+        }
+    }
+
+    void Flush(RaftNode node)
+    {
+        // El estado duro se persiste antes de enviar los mensajes del mismo drenaje.
+        if (node.HardStateChanged)
+        {
+            Persisted[node.Id - 1] = node.HardState;
+        }
+
+        node.TakeMessages(_drain);
+        foreach (var message in _drain)
+        {
+            _queue.Enqueue(message);
+        }
+
+        _drain.Clear();
+        node.TakeCommitted(Committed[node.Id - 1]);
+    }
+}

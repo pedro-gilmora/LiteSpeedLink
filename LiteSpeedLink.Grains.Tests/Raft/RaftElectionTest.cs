@@ -1,0 +1,209 @@
+using FluentAssertions;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+public class RaftElectionTest
+{
+    static readonly int[] Voters = { 1, 2, 3 };
+
+    static RaftLog LogOf(params long[] terms)
+    {
+        var log = new RaftLog();
+        var entries = new RaftEntry[terms.Length];
+        for (int i = 0; i < terms.Length; i++)
+        {
+            entries[i] = new RaftEntry(terms[i], i + 1, RaftEntryKind.Normal, default);
+        }
+
+        log.Append(0, 0, entries);
+        return log;
+    }
+
+    static RaftNode Single(HardState hardState = default, RaftLog? log = null) =>
+        new(1, Voters, new RaftOptions(), new Random(42), hardState, log ?? new RaftLog(), 0);
+
+    static List<RaftMessage> Take(RaftNode node)
+    {
+        var messages = new List<RaftMessage>();
+        node.TakeMessages(messages);
+        return messages;
+    }
+
+    static RaftNode ElectLeader(RaftTestCluster cluster)
+    {
+        cluster.Run(5000);
+        return cluster.Leader ?? throw new InvalidOperationException("No leader elected");
+    }
+
+    [Fact]
+    public void SingleLeaderIsElected()
+    {
+        var cluster = new RaftTestCluster();
+        var leaders = new Dictionary<long, int>();
+
+        cluster.Run(5000, () =>
+        {
+            foreach (var node in cluster.Nodes)
+            {
+                if (node.Role == RaftRole.Leader && !leaders.TryAdd(node.Term, node.Id))
+                {
+                    leaders[node.Term].Should().Be(node.Id, because: "at most one leader per term");
+                }
+            }
+        });
+
+        cluster.Nodes.Count(n => n.Role == RaftRole.Leader).Should().Be(1);
+        var leader = cluster.Leader!;
+        cluster.Nodes.Should().OnlyContain(n => n.Term == leader.Term && n.Leader == leader.Id);
+        leader.Log.LastTerm.Should().Be(leader.Term, because: "a new leader appends a no-op in its term");
+    }
+
+    [Fact]
+    public void PreVoteDoesNotBumpTermOfIsolatedNode()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        long term = leader.Term;
+        var isolated = cluster.Nodes.First(n => n.Role != RaftRole.Leader);
+        bool campaigned = false;
+
+        cluster.Isolated.Add(isolated.Id);
+        cluster.Run(10_000, () => campaigned |= isolated.Role == RaftRole.PreCandidate);
+
+        campaigned.Should().BeTrue();
+        isolated.Term.Should().Be(term);
+        leader.Role.Should().Be(RaftRole.Leader);
+
+        cluster.Isolated.Clear();
+        cluster.Run(3000);
+
+        cluster.Leader.Should().BeSameAs(leader);
+        leader.Term.Should().Be(term);
+        isolated.Term.Should().Be(term);
+        isolated.Role.Should().Be(RaftRole.Follower);
+        isolated.Leader.Should().Be(leader.Id);
+    }
+
+    [Fact]
+    public void VotesAreBoundToOneCandidatePerTerm()
+    {
+        var node = Single();
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 5 }, 0);
+        Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
+            m => m.Type == RaftMessageType.VoteResponse && m.To == 2 && m.Term == 5 && !m.Reject);
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 3, To = 1, Term = 5 }, 0);
+        Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
+            m => m.Type == RaftMessageType.VoteResponse && m.To == 3 && m.Reject);
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 5 }, 0);
+        Take(node).Should().ContainSingle().Which.Reject.Should().BeFalse(because: "a repeated request from the same candidate is granted again");
+
+        node.HardState.Should().Be(new HardState(5, 2));
+    }
+
+    [Fact]
+    public void StaleLogCandidateLosesElection()
+    {
+        var cluster = new RaftTestCluster(
+            log: id => id == 3 ? LogOf(1) : LogOf(1, 1, 2),
+            hardState: _ => new HardState(2, 0));
+        var stale = cluster[3];
+        bool campaigned = false;
+
+        // Los pre-votos se rechazan dentro del mismo bombeo: se observa el mensaje, no el rol.
+        cluster.Drop = m =>
+        {
+            campaigned |= m.Type == RaftMessageType.PreVote && m.From == stale.Id;
+            return false;
+        };
+        cluster.Frozen.UnionWith(new[] { 1, 2 });
+        cluster.Run(3000, () => stale.Role.Should().NotBe(RaftRole.Candidate).And.NotBe(RaftRole.Leader));
+
+        campaigned.Should().BeTrue();
+        cluster.Nodes.Should().OnlyContain(n => n.Term == 2, because: "rejected pre-votes leave every term untouched");
+
+        cluster.Frozen.Clear();
+        cluster.Run(5000, () => stale.Role.Should().NotBe(RaftRole.Leader));
+
+        var leader = cluster.Leader!;
+        leader.Id.Should().BeOneOf(1, 2);
+        stale.Leader.Should().Be(leader.Id);
+    }
+
+    [Fact]
+    public void LeaderStepsDownWithoutQuorum()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        long term = leader.Term;
+
+        cluster.Isolated.Add(leader.Id);
+        cluster.Run(cluster.Options.ElectionTimeoutMinMs + RaftTestCluster.TickMs);
+
+        leader.Role.Should().Be(RaftRole.Follower);
+        leader.Term.Should().Be(term);
+    }
+
+    [Fact]
+    public void FollowerIgnoresVotesWhileLeaderIsAlive()
+    {
+        var node = Single();
+        node.Step(new RaftMessage { Type = RaftMessageType.Append, From = 2, To = 1, Term = 1 }, 0);
+        Take(node);
+        node.Leader.Should().Be(2);
+
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVote, From = 3, To = 1, Term = 2 }, 500);
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 3, To = 1, Term = 2 }, 999);
+
+        Take(node).Should().BeEmpty();
+        node.Term.Should().Be(1);
+        node.HardState.VotedFor.Should().Be(0);
+        node.HardStateChanged.Should().BeFalse();
+
+        // Pasado ElectionTimeoutMinMs desde el ultimo contacto, el voto se concede.
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 3, To = 1, Term = 2 }, 1000);
+
+        Take(node).Should().ContainSingle().Which.Reject.Should().BeFalse();
+        node.HardState.Should().Be(new HardState(2, 3));
+    }
+
+    [Fact]
+    public void RecoveringNodeDoesNotVote()
+    {
+        var node = Single(new HardState(3, 1));
+        node.Recovering.Should().BeTrue();
+
+        node.Step(new RaftMessage { Type = RaftMessageType.PreVote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, 0);
+        Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
+            m => m.Type == RaftMessageType.PreVoteResponse && m.Reject);
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 4, LogTerm = 3, Index = 10 }, 0);
+        Take(node).Should().ContainSingle().Which.Should().Match<RaftMessage>(
+            m => m.Type == RaftMessageType.VoteResponse && m.Reject);
+        node.HardState.VotedFor.Should().NotBe(2);
+
+        for (long now = RaftTestCluster.TickMs; now <= 10_000; now += RaftTestCluster.TickMs)
+        {
+            node.Tick(now);
+            Take(node).Should().BeEmpty();
+            node.Role.Should().Be(RaftRole.Follower);
+        }
+    }
+
+    [Fact]
+    public void HardStateChangesOnVote()
+    {
+        var node = Single();
+
+        node.Step(new RaftMessage { Type = RaftMessageType.Vote, From = 2, To = 1, Term = 1 }, 0);
+
+        node.HardStateChanged.Should().BeTrue();
+        node.HardState.Should().Be(new HardState(1, 2));
+        Take(node).Should().ContainSingle().Which.Reject.Should().BeFalse();
+        node.HardStateChanged.Should().BeFalse(because: "TakeMessages clears it");
+    }
+}
