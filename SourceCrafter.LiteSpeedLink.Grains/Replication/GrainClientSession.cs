@@ -79,6 +79,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
                 break;
             case CallStatus.Ok:
             case CallStatus.Failed:
+            case CallStatus.Expired:
                 if (IsBuffered(channel, seq))
                 {
                     channel.Buffer[Index(channel, seq)] = channel.Buffer[Index(channel, seq)] with { Received = true, Retry = false };

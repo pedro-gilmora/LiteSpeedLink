@@ -27,7 +27,7 @@ public sealed record GrainSimulationResult(
 /// estado por clave es (count, hash). Comprueba los invariantes 1-5 de la spec §9 tras cada evento.
 /// <para>
 /// Limite declarado (spec §8): una repeticion mas vieja que DedupRetentionMs ya no se deduplica (se re-ejecuta, o un [Durable]
-/// pierde su resultado guardado). Solo se acepta, contada en StatedLimit, si el registro del par expiro despues de la ultima
+/// pierde su resultado guardado y responde Expired). Solo se acepta, contada en StatedLimit, si el registro del par expiro despues de la ultima
 /// ejecucion de ese seq. Cada expiracion de la referencia se valida contra un modelo propio (CheckExpiry) y el tiempo de log que
 /// la mide se comprueba contra el real. Cualquier otro caso es un fallo.
 /// </para>
@@ -806,10 +806,11 @@ public sealed class GrainSimulation : IRaftSimulationApp
         // Primera respuesta final de un seq: la que ve la aplicacion. Las tardias de seqs ya recibidos (p. ej. Ok vacio de un
         // resultado ya retirado por el ack) la sesion las ignora.
         var slot = (reply.Key, reply.Seq);
-        if (reply.Status is CallStatus.Ok or CallStatus.Failed && client.Unreceived.Remove(slot))
+        if (reply.Status is CallStatus.Ok or CallStatus.Failed or CallStatus.Expired && client.Unreceived.Remove(slot))
         {
             bool failed = reply.Status == CallStatus.Failed;
-            if (!failed && FailsAlways(client.Id, reply.Seq))
+            bool expired = reply.Status == CallStatus.Expired;
+            if (!failed && !expired && FailsAlways(client.Id, reply.Seq))
             {
                 _sim.Fail($"client {client.Index} key {reply.Key} seq {reply.Seq} received {reply.Status}");
                 return;
@@ -823,24 +824,25 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
             // Invariante 5 (resultados estables): un durable o un fallo responde con el desenlace de una ejecucion comprometida del
             // flujo: la primera, o la ultima si una re-ejecucion del limite declarado (ya contada) la sustituyo. El Ok de un input
-            // solo acusa recibo. Los fallos dependen del estado: uno publicado antes del commit no casaria con el flujo.
-            if (durable || failed)
+            // solo acusa recibo. Los fallos dependen del estado: uno publicado antes del commit no casaria con el flujo. Expired (un
+            // [Durable] cuyo resultado se perdio) solo cabe en el limite declarado.
+            if (durable || failed || expired)
             {
                 bool found = _records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored);
-                if (!found || (!Same(stored.Failed, stored.Result) && !Same(stored.LastFailed, stored.LastResult)))
+                if (expired || !found || (!Same(stored.Failed, stored.Result) && !Same(stored.LastFailed, stored.LastResult)))
                 {
                     string evidence = $"client {client.Index} key {reply.Key} seq {reply.Seq} received {(durable ? "durable" : "input")} "
                         + $"{reply.Status} {Convert.ToHexString(reply.Result.Span)}, the stream holds "
                         + (found ? $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}" : "nothing");
 
                     // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima.
-                    if (!found || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
+                    if (!found || (expired && !durable) || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
                     {
                         _sim.Fail(evidence);
                         return;
                     }
 
-                    AcceptStatedLimit($"lost result: {evidence}" + Expiry(client.Index, reply.Key));
+                    AcceptStatedLimit($"{(expired ? "expired" : "lost")} result: {evidence}" + Expiry(client.Index, reply.Key));
                 }
 
                 bool Same(bool storedFailed, ReadOnlyMemory<byte> result) => storedFailed == failed && result.Span.SequenceEqual(reply.Result.Span);

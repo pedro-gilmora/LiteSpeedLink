@@ -8,4 +8,8 @@ public sealed class PartitionOptions
     public int DedupRetentionMs { get; init; } = 600_000;
 
     public int SnapshotEveryEntries { get; init; } = 1024;
+
+    // Compacta con entradas o bytes aplicados suficientes, y solo si los bytes aplicados desde el ultimo snapshot igualan su tamano:
+    // el coste de snapshot queda amortizado O(1) por byte del log.
+    public int SnapshotMinBytes { get; init; } = 1_048_576;
 }

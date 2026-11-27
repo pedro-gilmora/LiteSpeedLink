@@ -23,7 +23,8 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// <item>Si <see cref="ActivationEpoch"/> cambia, descartar las activaciones vivas: el estado se reconstruye desde <see cref="State"/>.</item>
 /// </list>
 /// <para>Record guarda sin copiar las memorias de estado y resultado hasta que se proponen y se publican: el llamador no debe
-/// reutilizarlas antes.</para>
+/// reutilizarlas antes. Con <see cref="IStagedStateSource{TKey}"/>, el Record sin bytes marca la clave y Flush la serializa una
+/// vez por lote (la fuente se llama en Flush, tambien en el re-Flush de Advance).</para>
 /// </summary>
 public sealed class PartitionMachine<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
@@ -62,19 +63,27 @@ public sealed class PartitionMachine<TKey, TCodec>
     long _lastStamp;
     long _compactedIndex;
 
+    // Bytes de entries aplicados desde el ultimo snapshot (tomado o instalado) y tamano de ese snapshot.
+    long _bytesSinceSnapshot;
+    long _lastSnapshotBytes;
+
+    readonly IStagedStateSource<TKey>? _stateSource;
+
     // Ultimo indice aplicado por esta maquina (snapshot instalado o entry aplicado); la lectura por lease exige alcanzar el commit.
     long _applied;
 
-    public PartitionMachine(RaftNode node, PartitionOptions options)
+    public PartitionMachine(RaftNode node, PartitionOptions options, IStagedStateSource<TKey>? stateSource = null)
     {
         ArgumentNullException.ThrowIfNull(node);
         ArgumentNullException.ThrowIfNull(options);
         Node = node;
         _options = options;
+        _stateSource = stateSource;
         State = node.Log.Snapshot is { } snapshot
             ? PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, options)
             : new PartitionState<TKey, TCodec>(options);
         _compactedIndex = _applied = node.Log.Snapshot?.LastIndex ?? 0;
+        _lastSnapshotBytes = node.Log.Snapshot?.Data.Length ?? 0;
         _term = node.Term;
     }
 
@@ -113,8 +122,10 @@ public sealed class PartitionMachine<TKey, TCodec>
         if (known && request.Seq <= committed)
         {
             bool stored = State.TryGetOutcome(request.ClientId, request.Key, request.Seq, out bool failed, out ReadOnlyMemory<byte> result);
-            return new Admission(
-                AdmissionKind.Duplicate, 0, 0, 0, stored && failed ? CallStatus.Failed : CallStatus.Ok, stored ? result : default, committed, 0, 0);
+
+            // Un [Durable] sin resultado guardado (retirado o expirado, spec §8) responde Expired, nunca un Ok vacio.
+            CallStatus status = stored ? (failed ? CallStatus.Failed : CallStatus.Ok) : request.Durable ? CallStatus.Expired : CallStatus.Ok;
+            return new Admission(AdmissionKind.Duplicate, 0, 0, 0, status, stored ? result : default, committed, 0, 0);
         }
 
         // Par desconocido (nuevo o expirado): sus fronteras son el ClientAck de la peticion. El ack prueba que <= ack ya se aplico, asi
@@ -154,7 +165,24 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// Graba el resultado de una admision Execute. Devuelve false si el ticket ya se cerro: su termino de inicio dejo de ser el actual
     /// (ya publico NotLeader/Electing) o expiro.
     /// </summary>
-    public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now)
+    public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now) =>
+        Record(ticket, hasState ? StateMode.Bytes : StateMode.None, newState, result, failed, now);
+
+    /// <summary>
+    /// Como el Record explicito, pero el estado de la clave cambio y se serializa con la fuente en el Flush, una vez por clave y lote.
+    /// En una misma clave y lote, entre las dos formas gana la ultima llamada con estado.
+    /// </summary>
+    public bool Record(long ticket, ReadOnlyMemory<byte> result, bool failed, long now)
+    {
+        if (_stateSource is null)
+        {
+            throw new InvalidOperationException("This machine has no state source.");
+        }
+
+        return Record(ticket, StateMode.Source, default, result, failed, now);
+    }
+
+    bool Record(long ticket, StateMode mode, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now)
     {
         SyncLeadership();
         if (!_tickets.TryGetValue(ticket, out Ticket t))
@@ -177,9 +205,10 @@ public sealed class PartitionMachine<TKey, TCodec>
             _stagedOrder.Add(t.Key);
         }
 
-        if (hasState)
+        if (mode != StateMode.None)
         {
             batch!.HasState = true;
+            batch.Serialize = mode == StateMode.Source;
             batch.State = newState;
         }
 
@@ -225,6 +254,14 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             TKey key = _stagedOrder[proposed];
             Batch batch = _staged[key];
+
+            // Una vez por clave marcada: si Propose se niega, los bytes esperan al re-Flush salvo que otro Record la vuelva a marcar.
+            if (batch.Serialize)
+            {
+                batch.State = _stateSource!.Serialize(key);
+                batch.Serialize = false;
+            }
+
             var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
             _writer.ResetWrittenCount();
             KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
@@ -256,6 +293,8 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             State = PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, _options);
             _compactedIndex = _applied = snapshot.LastIndex;
+            _bytesSinceSnapshot = 0;
+            _lastSnapshotBytes = snapshot.Data.Length;
         }
 
         Node.TakeCommitted(_committed);
@@ -267,16 +306,20 @@ public sealed class PartitionMachine<TKey, TCodec>
             }
 
             _applied = entry.Index;
+            _bytesSinceSnapshot += entry.Data.Length;
         }
 
         _committed.Clear();
 
-        if (_applied - _compactedIndex >= _options.SnapshotEveryEntries)
+        if ((_applied - _compactedIndex >= _options.SnapshotEveryEntries || _bytesSinceSnapshot >= _options.SnapshotMinBytes)
+            && _bytesSinceSnapshot >= _lastSnapshotBytes && _applied > _compactedIndex)
         {
             var writer = new ArrayBufferWriter<byte>();
             State.WriteSnapshot(writer);
             Node.Compact(_applied, writer.WrittenMemory);
             _compactedIndex = _applied;
+            _bytesSinceSnapshot = 0;
+            _lastSnapshotBytes = writer.WrittenCount;
         }
 
         if (_parked.Count > 0)
@@ -502,6 +545,8 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     enum TicketPhase : byte { Executing, Parked, Applying }
 
+    enum StateMode : byte { None, Bytes, Source }
+
     readonly record struct Ticket(ulong ClientId, TKey Key, long Seq, long ClientAck, bool Durable, long StartTerm, TicketPhase Phase, long ParkedAt);
 
     struct Pair
@@ -515,12 +560,16 @@ public sealed class PartitionMachine<TKey, TCodec>
     sealed class Batch
     {
         public bool HasState;
+
+        // El estado se pide a la fuente en el Flush.
+        public bool Serialize;
         public ReadOnlyMemory<byte> State;
         public readonly List<CallRecord> Calls = new();
 
         public void Reset()
         {
             HasState = false;
+            Serialize = false;
             State = default;
             Calls.Clear();
         }

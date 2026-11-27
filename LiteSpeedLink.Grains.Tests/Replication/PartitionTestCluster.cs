@@ -6,15 +6,20 @@ namespace LiteSpeedLink.Grains.Tests;
 // RaftTestCluster con una PartitionMachine por nodo: tras cada drenaje llama a Advance y TakePublications con la hora local del nodo.
 public sealed class PartitionTestCluster
 {
-    public PartitionTestCluster(PartitionOptions? options = null, Func<int, long>? clockOffset = null, RaftOptions? raftOptions = null)
+    readonly IStagedStateSource<long>? _source;
+
+    // source: el mismo para todas las maquinas (solo el lider serializa, en Flush).
+    public PartitionTestCluster(
+        PartitionOptions? options = null, Func<int, long>? clockOffset = null, RaftOptions? raftOptions = null, IStagedStateSource<long>? source = null)
     {
         Options = options ?? new();
+        _source = source;
         Raft = new RaftTestCluster(options: raftOptions, clockOffset: clockOffset);
         Machines = new PartitionMachine<long, LongCodec>[Raft.Nodes.Length];
         Publications = new List<Publication>[Raft.Nodes.Length];
         for (int i = 0; i < Machines.Length; i++)
         {
-            Machines[i] = new PartitionMachine<long, LongCodec>(Raft.Nodes[i], Options);
+            Machines[i] = new PartitionMachine<long, LongCodec>(Raft.Nodes[i], Options, source);
             Publications[i] = new List<Publication>();
         }
 
@@ -46,7 +51,7 @@ public sealed class PartitionTestCluster
     public PartitionMachine<long, LongCodec> Restart(int id)
     {
         Publications[id - 1] = new List<Publication>();
-        return Machines[id - 1] = new PartitionMachine<long, LongCodec>(Raft.Restart(id), Options);
+        return Machines[id - 1] = new PartitionMachine<long, LongCodec>(Raft.Restart(id), Options, _source);
     }
 
     // Avanza hasta que un lider (distinto de except) pasa CanServeLeaseRead.

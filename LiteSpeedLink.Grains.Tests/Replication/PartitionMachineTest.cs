@@ -590,9 +590,157 @@ public class PartitionMachineTest
         c.PublicationsOf(a, original.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.Electing);
     }
 
+    sealed class CountingSource : IStagedStateSource<long>
+    {
+        public int Calls;
+        public byte Next = 0xA0;
+
+        public ReadOnlyMemory<byte> Serialize(long key)
+        {
+            Calls++;
+            return new byte[] { (byte)key, Next++ };
+        }
+    }
+
+    [Fact]
+    public void RecordWithSourceSerializesOncePerFlush()
+    {
+        var source = new CountingSource();
+        var c = new PartitionTestCluster(raftOptions: new RaftOptions { MaxUncommittedEntries = 1 }, source: source);
+        int l = c.WaitForReadyLeader();
+        var node = c[l].Node;
+        for (int seq = 1; seq <= 5; seq++)
+        {
+            c[l].Record(c.Admit(l, 1, 1, seq, ack: seq - 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+        }
+
+        source.Calls.Should().Be(0);
+        c[l].Flush(c.Now(l));
+        source.Calls.Should().Be(1);
+        long afterFirst = node.Log.LastIndex;
+
+        // Explicito y luego fuente en la misma clave: gana el ultimo, la fuente.
+        c.Record(l, c.Admit(l, 1, 2, 1).Ticket, state: [9]).Should().BeTrue();
+        c[l].Record(c.Admit(l, 1, 2, 2, ack: 1).Ticket, default, false, c.Now(l)).Should().BeTrue();
+
+        // Propose se niega (un entry sin comprometer): la clave 2 queda serializada y preparada; Advance la propone sin
+        // volver a serializar.
+        c[l].Flush(c.Now(l));
+        source.Calls.Should().Be(2);
+        node.Log.LastIndex.Should().Be(afterFirst);
+        c.Drain(l);
+        node.Log.LastIndex.Should().Be(afterFirst + 1);
+        source.Calls.Should().Be(2);
+
+        c.Run(500);
+        source.Calls.Should().Be(2);
+        foreach (var machine in c.Machines)
+        {
+            machine.State.TryGetState(1, out var state1).Should().BeTrue();
+            state1.ToArray().Should().Equal(1, 0xA0);
+            machine.State.TryGetState(2, out var state2).Should().BeTrue();
+            state2.ToArray().Should().Equal(2, 0xA1);
+            machine.State.Watermark(1, 1).Should().Be(5);
+            machine.State.Watermark(1, 2).Should().Be(2);
+        }
+    }
+
+    [Fact]
+    public void RecordWithoutSourceThrows()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var admission = c.Admit(l, 1, 1, 1);
+        c[l].Invoking(m => m.Record(admission.Ticket, default, false, c.Now(l))).Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void ExpiredDurableDuplicateIsDistinguishable()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { DedupRetentionMs = 1000 });
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1, durable: true).Ticket, state: [1], result: [7]).Should().BeTrue();
+        c.Record(l, c.Admit(l, 2, 2, 1).Ticket, state: [2]).Should().BeTrue();
+        c.Flush(l);
+
+        // Un entry de otro par, pasada la retencion, barre ambos registros.
+        c.Run(1500);
+        c.Record(l, c.Admit(l, 3, 3, 1).Ticket, state: [3]).Should().BeTrue();
+        c.Flush(l);
+        c[l].State.TryGetWatermark(1, 1, out _).Should().BeFalse();
+        c[l].State.TryGetWatermark(2, 2, out _).Should().BeFalse();
+
+        // Una repeticion vieja recrea cada par desde su ack; la del seq 1 ya no tiene resultado guardado.
+        c.Record(l, c.Admit(l, 1, 1, 2, ack: 1, durable: true).Ticket, state: [1], result: [8]).Should().BeTrue();
+        c.Record(l, c.Admit(l, 2, 2, 2, ack: 1).Ticket, state: [2]).Should().BeTrue();
+        c.Flush(l);
+
+        var durable = c.Admit(l, 1, 1, 1, durable: true);
+        durable.Kind.Should().Be(AdmissionKind.Duplicate);
+        durable.Status.Should().Be(CallStatus.Expired);
+        durable.Result.IsEmpty.Should().BeTrue();
+        durable.Watermark.Should().Be(2);
+
+        var input = c.Admit(l, 2, 2, 1);
+        input.Kind.Should().Be(AdmissionKind.Duplicate);
+        input.Status.Should().Be(CallStatus.Ok);
+        input.Result.IsEmpty.Should().BeTrue();
+
+        c.Admit(l, 1, 1, 2, ack: 1, durable: true).Result.ToArray().Should().Equal(8);
+    }
+
+    [Fact]
+    public void SnapshotCostIsAmortizedByBytes()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { SnapshotEveryEntries = 10 });
+        int l = c.WaitForReadyLeader();
+        var node = c[l].Node;
+        var entries = new List<RaftEntry>();
+        long seq = 0;
+
+        // Entrada pequena sobre la clave 2; devuelve los bytes que anadio al log.
+        long Tiny()
+        {
+            long before = node.Log.LastIndex;
+            seq++;
+            c.Record(l, c.Admit(l, 1, 2, seq, ack: seq - 1).Ticket, state: new byte[16]).Should().BeTrue();
+            c[l].Flush(c.Now(l));
+            entries.Clear();
+            node.Log.Slice(before + 1, (int)(node.Log.LastIndex - before), entries);
+            long bytes = 0;
+            foreach (var entry in entries) bytes += entry.Data.Length;
+            c.Drain(l);
+            return bytes;
+        }
+
+        c.Record(l, c.Admit(l, 9, 1, 1).Ticket, state: new byte[64 * 1024]).Should().BeTrue();
+        c.Flush(l);
+        while (node.Log.Snapshot is null) Tiny();
+
+        // Primer snapshot (sin uno previo, por SnapshotEveryEntries): contiene el estado de 64 KB.
+        RaftSnapshot first = node.Log.Snapshot!;
+        first.Data.Length.Should().BeGreaterThan(64 * 1024);
+
+        long since = 0, last = 0;
+        int count = 0;
+        while (node.Log.Snapshot == first)
+        {
+            last = Tiny();
+            since += last;
+            count++;
+        }
+
+        // Compacta en el primer entry que lleva los bytes aplicados a >= el ultimo snapshot, no a las 10 entradas.
+        count.Should().BeGreaterThan(10 * 10);
+        since.Should().BeGreaterThanOrEqualTo(first.Data.Length);
+        (since - last).Should().BeLessThan(first.Data.Length);
+    }
+
     [Fact]
     public void CompactsEverySnapshotInterval()
     {
+        // Regla por bytes: el snapshot (decenas de bytes) es menor que lo que registran 10 entries, asi que SnapshotEveryEntries
+        // sigue marcando cada compactacion; SnapshotCostIsAmortizedByBytes cubre el caso contrario.
         var c = new PartitionTestCluster(new PartitionOptions { SnapshotEveryEntries = 10 });
         int a = c.WaitForReadyLeader();
         int lagging = a % 3 + 1;

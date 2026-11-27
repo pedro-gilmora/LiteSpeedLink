@@ -194,6 +194,20 @@ public class GrainClientSessionTest
     }
 
     [Fact]
+    public void SessionTreatsExpiredAsFinal()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, true, Payload(1));
+        session.Next(1, true, Payload(2));
+
+        session.OnReply(1, 1, CallStatus.Expired, 1);
+
+        session.Buffered(1).Should().Be(1);
+        session.NeedsReplay(1).Should().BeFalse();
+        session.Next(1, true, Payload(3)).ClientAck.Should().Be(1);
+    }
+
+    [Fact]
     public void PendingRetriesOnlyItsSeqElectingReplaysAll()
     {
         var session = new GrainClientSession<long>(Client);
