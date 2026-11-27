@@ -62,10 +62,11 @@ public class PartitionReplicaTest
         };
 
         // 4 clientes x 5 llamadas sobre la clave 1.
+        long term = cluster.MaxTerm();
         await Task.WhenAll(Enumerable.Range(1, 4).Select(c => RunClientAsync(cluster, (ulong)c, 1, 5, tracked)));
         maxInFlight.Should().Be(1);
         var (_, value) = await cluster.InvokeOnLeaderAsync(98, 1, 1, durable: true, ReadValue);
-        Decode(value.Result).Should().Be(20);
+        AssertFinal(Decode(value.Result), 20, cluster.MaxTerm() == term);
 
         // Claves 2 y 3: cada handler espera a que el otro haya entrado; solo terminan si se solapan.
         var entered = new[] { new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
@@ -98,17 +99,26 @@ public class PartitionReplicaTest
         };
 
         // 3 claves x 4 clientes x 5 llamadas: el turno por clave deja a lo sumo una llamada grabada por clave y Flush.
+        long term = cluster.MaxTerm();
         await Task.WhenAll(
             from key in Enumerable.Range(1, 3)
             from client in Enumerable.Range(1, 4)
             select RunClientAsync(cluster, (ulong)client, key, 5, counted));
+        bool stable = cluster.MaxTerm() == term;
 
-        // Un Write por llamada grabada: ni el re-Flush de Advance ni el Flush del Tick vuelven a serializar.
-        CounterCodec.Writes.Should().Be(Volatile.Read(ref executions));
+        // Nunca dos llamadas grabadas en un mismo Flush (cada Write de una activacion sube Value en 1 como mucho) ni Writes de mas,
+        // haya o no eleccion. Sin eleccion, exactamente un Write por llamada: ni el re-Flush de Advance ni el del Tick re-serializan.
+        CounterCodec.MaxStep.Should().BeLessThanOrEqualTo(1);
+        CounterCodec.Writes.Should().BeLessThanOrEqualTo(Volatile.Read(ref executions));
+        if (stable)
+        {
+            CounterCodec.Writes.Should().Be(Volatile.Read(ref executions), "no election happened during the scenario");
+        }
+
         for (int key = 1; key <= 3; key++)
         {
             var (_, value) = await cluster.InvokeOnLeaderAsync(98, key, 1, durable: true, ReadValue);
-            Decode(value.Result).Should().Be(20);
+            AssertFinal(Decode(value.Result), 20, stable && cluster.MaxTerm() == term);
         }
     }
 
@@ -173,6 +183,36 @@ public class PartitionReplicaTest
 
         GrainReply reply = await pending.WaitAsync(Wait);
         reply.Status.Should().BeOneOf(CallStatus.NotLeader, CallStatus.Electing);
+
+        // La mutacion del handler abandonado nunca llega al estado: el nuevo lider lee la clave sin tocar.
+        var (next, read) = await cluster.InvokeOnLeaderAsync(98, 3, 1, durable: true, ReadValue);
+        next.Should().NotBe(leader);
+        Decode(read.Result).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task AdmissionFaultCompletesTheCaller()
+    {
+        await using var cluster = new ReplicaTestCluster<ThrowingKey, ThrowingKeyCodec>();
+        GrainHandler<ThrowingKey, CounterState> increment = (call, args, token) =>
+        {
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            return default;
+        };
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, new ThrowingKey(1), 1, durable: false, increment);
+
+        // GetHashCode lanza dentro de Admit: la llamada aun no estaba en los pendientes y aun asi responde Electing(ElectionTimeoutMinMs).
+        // Se reintenta solo si la respuesta es un rechazo normal (lider sin lease o cambiado), que no llega a hashear la clave.
+        var poisoned = new CallRequest<ThrowingKey>(2, new ThrowingKey(-1), 1, 0, false);
+        GrainReply reply = default;
+        Eventually(() =>
+        {
+            int id = cluster.Leader() is > 0 and var current ? current : leader;
+            reply = cluster[id].InvokeAsync(poisoned, increment, default, default).AsTask().WaitAsync(Wait).GetAwaiter().GetResult();
+            return reply.Status == CallStatus.Electing && reply.RetryAfterMs == Raft.ElectionTimeoutMinMs && cluster.Faults == 1;
+        });
+        cluster.Faults.Should().Be(1);
     }
 
     [Fact]
@@ -192,6 +232,9 @@ public class PartitionReplicaTest
 
         Task<GrainReply> pending = cluster[leader].InvokeAsync(new CallRequest<long>(1, 3, 1, 0, false), slow, default, default).AsTask();
         await entered.Task.WaitAsync(Wait);
+
+        // Un suscriptor que lanza no escapa del executor ni impide avisar a los demas (el contador del cluster va antes).
+        cluster[leader].Faulted += _ => throw new InvalidOperationException("subscriber");
         cluster[leader].FaultInjection = static () => throw new InvalidOperationException("injected");
 
         GrainReply faulted = await pending.WaitAsync(Wait);
@@ -239,11 +282,26 @@ public class PartitionReplicaTest
         // Clave 1 lenta desde dos clientes; claves 20..23 rapidas fuerzan Flush continuos.
         var slow = Enumerable.Range(1, 2).Select(c => RunClientAsync(cluster, (ulong)c, 1, 15, stepwise));
         var fast = Enumerable.Range(20, 4).Select(k => RunClientAsync(cluster, 7, k, 15, Increment));
+        long term = cluster.MaxTerm();
         await Task.WhenAll(slow.Concat(fast));
 
         CounterCodec.Torn.Should().Be(0);
         var (_, value) = await cluster.InvokeOnLeaderAsync(98, 1, 1, durable: true, ReadValue);
-        Decode(value.Result).Should().Be(30);
+        AssertFinal(Decode(value.Result), 30, cluster.MaxTerm() == term);
+    }
+
+    // Sin eleccion durante el escenario el valor es exacto. Con eleccion, un input ya respondido Ok pudo perderse con su lote
+    // (se recupera por replay del cliente, que este test no hace): solo se exige no pasarse.
+    static void AssertFinal(long actual, long expected, bool stable)
+    {
+        if (stable)
+        {
+            actual.Should().Be(expected, "no election happened during the scenario");
+        }
+        else
+        {
+            actual.Should().BeLessThanOrEqualTo(expected, "an election may drop acknowledged inputs that the client does not replay here");
+        }
     }
 
     static async Task RunClientAsync(ReplicaTestCluster cluster, ulong client, long key, int calls, GrainHandler<long, CounterState> handler)

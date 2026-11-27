@@ -203,7 +203,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     {
         // Barrera antes de vaciar: un Deliver posterior o ve 0 y vuelve a encolar el trabajo, o su mensaje se ve en este bucle.
         Interlocked.Exchange(ref _inboxPosted, 0);
-        while (_inbox.TryDequeue(out RaftMessage? message))
+        for (int i = 0; i < SerialExecutor.MaxBatch && _inbox.TryDequeue(out RaftMessage? message); i++)
         {
             if (_faulted || _disposed)
             {
@@ -213,6 +213,12 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             long now = _clock();
             _node.Step(message, now);
             Drain(now);
+        }
+
+        // Tope por trabajo: con la cola llena el resto va en otro trabajo, tras el afterBatch y los ticks ya encolados.
+        if (!_inbox.IsEmpty && Interlocked.Exchange(ref _inboxPosted, 1) == 0)
+        {
+            _executor.Post(_inboxWork);
         }
     }
 
@@ -262,21 +268,31 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             return;
         }
 
-        Admission admission = _machine.Admit(pending.Request, _clock());
-        SyncEpoch();
-        switch (admission.Kind)
+        // Si la admision lanza (maquina, SyncEpoch, Equals/GetHashCode de TKey) la llamada puede no estar en _pending y OnFault no la
+        // veria: se responde aqui antes de propagar el fallo. TrySetResult es idempotente si ya estaba registrada.
+        try
         {
-            case AdmissionKind.Execute:
-                _pending.Add(admission.Ticket, pending);
-                Enqueue(pending, admission);
-                break;
-            case AdmissionKind.Parked:
-                pending.Ticket = admission.Ticket;
-                _pending.Add(admission.Ticket, pending);
-                break;
-            default:
-                pending.Complete(new GrainReply(admission.Status, admission.Watermark, admission.LeaderHint, admission.RetryAfterMs, admission.Result));
-                break;
+            Admission admission = _machine.Admit(pending.Request, _clock());
+            SyncEpoch();
+            switch (admission.Kind)
+            {
+                case AdmissionKind.Execute:
+                    _pending.Add(admission.Ticket, pending);
+                    Enqueue(pending, admission);
+                    break;
+                case AdmissionKind.Parked:
+                    pending.Ticket = admission.Ticket;
+                    _pending.Add(admission.Ticket, pending);
+                    break;
+                default:
+                    pending.Complete(new GrainReply(admission.Status, admission.Watermark, admission.LeaderHint, admission.RetryAfterMs, admission.Result));
+                    break;
+            }
+        }
+        catch
+        {
+            pending.Complete(FaultReply);
+            throw;
         }
     }
 
@@ -409,7 +425,22 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         }
 
         _pending.Clear();
-        Faulted?.Invoke(exception);
+
+        // Un suscriptor que lanza no debe escapar del work item del thread pool (tumbaria el proceso) ni privar a los demas del aviso.
+        if (Faulted is { } faulted)
+        {
+            foreach (Delegate subscriber in faulted.GetInvocationList())
+            {
+                try
+                {
+                    ((Action<Exception>)subscriber)(exception);
+                }
+                catch
+                {
+                    // Ignorado a proposito: la replica ya esta caida y el fallo original ya se entrego.
+                }
+            }
+        }
     }
 
     void OnDispose()

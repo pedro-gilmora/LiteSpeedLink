@@ -5,7 +5,6 @@ using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
 
-using Replica = SourceCrafter.LiteSpeedLink.Grains.Cluster.PartitionReplica<long, LiteSpeedLink.Grains.Tests.LongCodec, LiteSpeedLink.Grains.Tests.CounterState, LiteSpeedLink.Grains.Tests.CounterCodec>;
 
 namespace LiteSpeedLink.Grains.Tests;
 
@@ -47,25 +46,33 @@ public static class ClusterTestKit
 }
 
 // Value y Shadow solo difieren a mitad de un handler: un Write que los ve distintos serializo un estado a medias.
+// LastWritten (solo del test) guarda lo serializado por ultima vez desde esta activacion.
 public sealed class CounterState
 {
     public long Value;
     public long Shadow;
+    public long LastWritten;
 }
 
 public readonly struct CounterCodec : IStateCodec<CounterState>
 {
     static int s_writes;
     static int s_torn;
+    static long s_maxStep;
 
     public static int Writes => Volatile.Read(ref s_writes);
 
     public static int Torn => Volatile.Read(ref s_torn);
 
+    // Mayor salto de Value entre dos Write seguidos de una misma activacion. Con handlers que suman 1, > 1 significa dos llamadas
+    // grabadas en un mismo Flush. Una activacion nueva (cambio de epoch) parte de lo comprometido, asi que vale tambien tras eleccion.
+    public static long MaxStep => Volatile.Read(ref s_maxStep);
+
     public static void Reset()
     {
         Volatile.Write(ref s_writes, 0);
         Volatile.Write(ref s_torn, 0);
+        Volatile.Write(ref s_maxStep, 0);
     }
 
     public static CounterState Create() => new();
@@ -80,22 +87,46 @@ public readonly struct CounterCodec : IStateCodec<CounterState>
             Interlocked.Increment(ref s_torn);
         }
 
+        long step = value - state.LastWritten;
+        state.LastWritten = value;
+        long max;
+        while (step > (max = Volatile.Read(ref s_maxStep)) && Interlocked.CompareExchange(ref s_maxStep, step, max) != max)
+        {
+        }
+
         Span<byte> span = writer.GetSpan(16);
         BinaryPrimitives.WriteInt64LittleEndian(span, value);
         BinaryPrimitives.WriteInt64LittleEndian(span[8..], shadow);
         writer.Advance(16);
     }
 
-    public static CounterState Read(ReadOnlySpan<byte> data) => new()
+    public static CounterState Read(ReadOnlySpan<byte> data)
     {
-        Value = BinaryPrimitives.ReadInt64LittleEndian(data),
-        Shadow = BinaryPrimitives.ReadInt64LittleEndian(data[8..]),
-    };
+        long value = BinaryPrimitives.ReadInt64LittleEndian(data);
+        return new() { Value = value, Shadow = BinaryPrimitives.ReadInt64LittleEndian(data[8..]), LastWritten = value };
+    }
 }
+
+// Clave cuyo GetHashCode lanza con valores negativos: hace fallar la admision dentro del executor.
+public readonly record struct ThrowingKey(long Value)
+{
+    public override int GetHashCode() => Value < 0 ? throw new InvalidOperationException("Poisoned key.") : Value.GetHashCode();
+}
+
+public readonly struct ThrowingKeyCodec : IKeyCodec<ThrowingKey>
+{
+    public static void Write(IBufferWriter<byte> writer, ThrowingKey key) => LongCodec.Write(writer, key.Value);
+
+    public static ThrowingKey Read(ref ReadOnlySpan<byte> source) => new(LongCodec.Read(ref source));
+}
+
+public sealed class ReplicaTestCluster : ReplicaTestCluster<long, LongCodec>;
 
 // Tres replicas de una particion cableadas en memoria: el outbox entrega directo a la cola de la replica destino y un timer de
 // TickIntervalMs hace Tick a todas. Cut(id) aisla un nodo en ambos sentidos.
-public sealed class ReplicaTestCluster : IAsyncDisposable
+public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
 {
     public const int Unit = 0;
     public const int Partition = 5;
@@ -108,17 +139,17 @@ public sealed class ReplicaTestCluster : IAsyncDisposable
     public ReplicaTestCluster()
     {
         Stores = new MemoryRaftStateStore[Voters.Length];
-        Replicas = new Replica[Voters.Length];
+        Replicas = new PartitionReplica<TKey, TCodec, CounterState, CounterCodec>[Voters.Length];
         for (int i = 0; i < Voters.Length; i++)
         {
             Stores[i] = new MemoryRaftStateStore();
-            Replicas[i] = new Replica(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, new PartitionOptions(), Stores[i], new Outbox(this, i + 1));
+            Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, new PartitionOptions(), Stores[i], new Outbox(this, i + 1));
             Replicas[i].Faulted += _ => Interlocked.Increment(ref _faults);
         }
 
         _ticker = new Timer(_ =>
         {
-            foreach (Replica replica in Replicas)
+            foreach (var replica in Replicas)
             {
                 replica.Tick();
             }
@@ -127,20 +158,32 @@ public sealed class ReplicaTestCluster : IAsyncDisposable
 
     public MemoryRaftStateStore[] Stores { get; }
 
-    public Replica[] Replicas { get; }
+    public PartitionReplica<TKey, TCodec, CounterState, CounterCodec>[] Replicas { get; }
 
     public int Faults => Volatile.Read(ref _faults);
 
-    public Replica this[int id] => Replicas[id - 1];
+    public PartitionReplica<TKey, TCodec, CounterState, CounterCodec> this[int id] => Replicas[id - 1];
 
     public void Cut(int id) => Volatile.Write(ref _cut[id], 1);
 
     bool IsCut(int id) => Volatile.Read(ref _cut[id]) != 0;
 
+    // Mayor termino staged o durable entre las replicas: si cambia entre dos lecturas hubo una eleccion entre medias.
+    public long MaxTerm()
+    {
+        long term = 0;
+        foreach (MemoryRaftStateStore store in Stores)
+        {
+            term = Math.Max(term, store.Load(Unit, Partition).CurrentTerm);
+        }
+
+        return term;
+    }
+
     // Lider segun las instantaneas de las replicas no aisladas (0 si ninguno).
     public int Leader()
     {
-        foreach (Replica replica in Replicas)
+        foreach (var replica in Replicas)
         {
             if (replica.IsLeader && !IsCut(replica.SelfId))
             {
@@ -153,7 +196,7 @@ public sealed class ReplicaTestCluster : IAsyncDisposable
 
     /// <summary>Reintenta en el lider hasta una respuesta final (Ok, Failed o Expired), con plazo.</summary>
     public async Task<(int Id, GrainReply Reply)> InvokeOnLeaderAsync(
-        ulong client, long key, long seq, bool durable, GrainHandler<long, CounterState> handler, int timeoutMs = 10_000)
+        ulong client, TKey key, long seq, bool durable, GrainHandler<TKey, CounterState> handler, int timeoutMs = 10_000)
     {
         long deadline = Environment.TickCount64 + timeoutMs;
         int probe = 0;
@@ -165,7 +208,7 @@ public sealed class ReplicaTestCluster : IAsyncDisposable
                 id = probe++ % Replicas.Length + 1;
             }
 
-            GrainReply reply = await this[id].InvokeAsync(new CallRequest<long>(client, key, seq, seq - 1, durable), handler, default, default);
+            GrainReply reply = await this[id].InvokeAsync(new CallRequest<TKey>(client, key, seq, seq - 1, durable), handler, default, default);
             if (reply.Status is CallStatus.Ok or CallStatus.Failed or CallStatus.Expired)
             {
                 return (id, reply);
@@ -180,13 +223,13 @@ public sealed class ReplicaTestCluster : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _ticker.DisposeAsync();
-        foreach (Replica replica in Replicas)
+        foreach (var replica in Replicas)
         {
             await replica.DisposeAsync();
         }
     }
 
-    sealed class Outbox(ReplicaTestCluster cluster, int self) : IReplicaOutbox
+    sealed class Outbox(ReplicaTestCluster<TKey, TCodec> cluster, int self) : IReplicaOutbox
     {
         public void Stage(int unit, int partition, HardState state) => cluster.Stores[self - 1].Stage(unit, partition, state);
 
