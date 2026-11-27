@@ -367,11 +367,12 @@ public interface ICounter : IServiceUnit
 partial class CounterHost;
 ```
 
-- **Registration:** `Transient` is required and the host needs `exportTransients: true`; the table keeps one instance per key, any other lifetime is LSLGR003. Callers keep using `ICounter`.
-- **Keys:** exactly one `[GrainKey]` parameter per operation (LSLGR001), same type across the unit (LSLGR002), travelling on the wire (LSLGR005). Any valid dictionary key type that MemoryPack can serialize works (e.g. `long`, `string`, `Guid`, record struct); tests cover only `long` and `string`.
-- **Turns:** `[Interleave]` on a contract method or `Reentrant = true` on `[Grain]` skips the turn; a stream holds it for its whole enumeration.
+- **Registration:** `Transient` is required and the host needs `exportTransients: true`; the table keeps one instance per key. Any other lifetime, or a Transient the container doesn't expose, is LSLGR003: "must be registered Transient and exposed by the container ([ServiceProvider(exportTransients: true)])". Callers keep using `ICounter`.
+- **Keys:** exactly one `[GrainKey]` parameter per operation (LSLGR001), same type across the unit (LSLGR002), travelling on the wire (LSLGR005). The key type needs value equality (LSLGR007): a value type, `string`, a record, or a class implementing `IEquatable<Self>`; a plain class would create a new instance per call. It must also be serializable by MemoryPack (e.g. `long`, `string`, `Guid`, record struct); tests cover only `long` and `string` end to end.
+- **Turns:** `[Interleave]` on a contract method or `Reentrant = true` on `[Grain]` skips the turn; a stream holds it for its whole enumeration. Calls that skip the turn run truly in parallel on the thread pool (not Orleans' single-threaded interleaving): those members must be thread-safe against each other and against the turn holder.
 - **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) fails on the host. The caller gets `InvalidOperationException("Execution failed on …")` whose message contains "turn not acquired within … ms", not `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
 - **Eviction:** an instance idle for `IdleTimeoutMs` on `[Grain]` (default 15 min) is disposed and its in-memory state is lost.
+- **Shutdown:** disposing the host rejects new grain calls and waits for the running ones (up to `TurnTimeoutMs`) before disposing each instance.
 - **Scope (P1):** single host, no replication or persistence. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md).
 
 ## Benchmarks

@@ -24,7 +24,7 @@ internal sealed class GrainModel
         "Grain unit '{0}' uses different [GrainKey] types across its operations.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor NotTransient = new("LSLGR003", "Grain unit not registered Transient",
-        "Grain unit '{0}' must be registered Transient (one instance per key is kept by the grain table).", Category, DiagnosticSeverity.Error, true);
+        "Grain unit '{0}' must be registered Transient and exposed by the container ([ServiceProvider(exportTransients: true)]).", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor AsyncResolved = new("LSLGR004", "Grain unit resolved asynchronously",
         "Grain unit '{0}' is resolved asynchronously; async factories are not supported for grains yet.", Category, DiagnosticSeverity.Error, true);
@@ -36,8 +36,12 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor BadTimeouts = new("LSLGR006", "Grain unit with non-positive timeouts",
         "Grain unit '{0}' has invalid timeouts: IdleTimeoutMs and TurnTimeoutMs must be positive.", Category, DiagnosticSeverity.Error, true);
 
-    private GrainModel(string unitName, string grainFullName, string memberCall) =>
-        (UnitName, GrainFullName, MemberCall) = (unitName, grainFullName, memberCall);
+    private static readonly DiagnosticDescriptor ReferenceKey = new("LSLGR007", "[GrainKey] type without value equality",
+        "The [GrainKey] type '{1}' of grain unit '{0}' must have value equality: use a value type, string, a record, or a type implementing IEquatable<T>.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private GrainModel(string unitName, string field, string grainFullName, string memberCall) =>
+        (UnitName, Field, GrainFullName, MemberCall) = (unitName, field, grainFullName, memberCall);
 
     /// <summary>El nombre de la unidad: el del contrato sin la <c>I</c> inicial (como <c>UnitDescriptor.Name</c>).</summary>
     public string UnitName { get; }
@@ -63,7 +67,8 @@ internal sealed class GrainModel
 
     public bool IsValid => Diagnostics.Count == 0;
 
-    public string Field => "__grains_" + UnitName;
+    /// <summary>Campo de la tabla: lleva el nombre del miembro del contenedor, unico aunque dos contratos se llamen igual.</summary>
+    public string Field { get; }
 
     /// <summary>Si <paramref name="contract"/> es una unidad de servicio de LSL.</summary>
     public static bool IsUnit(ITypeSymbol contract) => contract.AllInterfaces.Any(i => i.ToDisplayString() == ServiceUnit);
@@ -80,7 +85,8 @@ internal sealed class GrainModel
             return null;
 
         var name = contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
-        GrainModel model = new(name, service.Export.FullName, service.MemberName + (service.MemberIsMethodShaped ? "()" : ""));
+        var field = "__grains_" + new string((service.MemberName ?? name).Select(ch => char.IsLetterOrDigit(ch) ? ch : '_').ToArray());
+        GrainModel model = new(name, field, service.Export.FullName, service.MemberName + (service.MemberIsMethodShaped ? "()" : ""));
         var unitLocation = impl.Locations.FirstOrDefault();
 
         foreach (var arg in grain.NamedArguments)
@@ -131,11 +137,25 @@ internal sealed class GrainModel
         }
 
         if (mixed) model.Diagnostics.Add(Diagnostic.Create(MixedKeys, unitLocation, name));
+        else if (keyType is not null && !HasValueEquality(keyType))
+            model.Diagnostics.Add(Diagnostic.Create(ReferenceKey, unitLocation, name, keyType.ToDisplayString()));
 
         if (keyType is not null) model.KeyFullName = keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
         return model;
     }
+
+    /// <summary>
+    /// La tabla busca por <c>Equals</c>/<c>GetHashCode</c>: con igualdad por referencia cada llamada traeria una clave nueva y crearia
+    /// otra activacion.
+    /// </summary>
+    private static bool HasValueEquality(ITypeSymbol type) =>
+        type.IsValueType
+        || type.SpecialType is SpecialType.System_String
+        || type.IsRecord
+        || type is { TypeKind: TypeKind.Class } && type.AllInterfaces.Any(i =>
+            i.OriginalDefinition.ToDisplayString() == "System.IEquatable<T>"
+            && SymbolEqualityComparer.Default.Equals(i.TypeArguments[0], type));
 
     /// <summary>La misma regla que el host aplica para leer un parametro de la peticion.</summary>
     private static bool OnWire(IParameterSymbol p) =>

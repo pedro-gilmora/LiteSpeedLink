@@ -85,7 +85,7 @@ public sealed class NonEmptySku : IPipeline<string>
 | Streams | `IAsyncEnumerable<T>` / `IEnumerable<T>` result, `[Stream(Batch = 16, MaxDelayMs = 1)]` | Take a `CancellationToken` and mark it `[EnumeratorCancellation]` in the implementation. Breaking out of `await foreach` stops the host producer. |
 | Large messages | `[MaxMessageSize(bytes)]` | Default 4 MB per request, max 16 MB (**SCLSL023**). |
 | Big responses / long streams on QUIC | `[DedicatedStream]` | Own QUIC stream instead of the shared pool. |
-| Keyed grains | `[Grain]` unit (`Transient<IContract, Impl>`, host `ServiceProvider(exportTransients: true)`), `[GrainKey]` on one parameter per operation, `[Interleave]` on a method | One instance per key, one call at a time per key. The **host** project must reference `SourceCrafter.LiteSpeedLink.Grains` itself (same version, next to `...ServerGenerator`): `build/` and `analyzers/` don't flow through a ProjectReference, and without them `[Grain]` is silently ignored. Contracts projects may reference it too (for the attributes). Turn timeout 30 s: the caller gets `InvalidOperationException` ("Execution failed on <remote>", message "turn not acquired within … ms"), not `TimeoutException`. Idle eviction 15 min (state lost). Single host in P1. |
+| Keyed grains | `[Grain]` unit (`Transient<IContract, Impl>`, host `ServiceProvider(exportTransients: true)`), `[GrainKey]` on one parameter per operation, `[Interleave]` on a method | One instance per key, one call at a time per key. The **host** project must reference `SourceCrafter.LiteSpeedLink.Grains` itself (same version, next to `...ServerGenerator`): `build/` and `analyzers/` don't flow through a ProjectReference, and without them `[Grain]` is silently ignored. Contracts projects may reference it too (for the attributes). Turn timeout 30 s: the caller gets `InvalidOperationException` ("Execution failed on <remote>", message "turn not acquired within … ms"), not `TimeoutException`. `[Interleave]` / `Reentrant = true` members skip the turn and run truly in parallel on the thread pool (not Orleans-style single-threaded interleaving): make them thread-safe. Idle eviction 15 min (state lost). Host shutdown waits for running calls (up to the turn timeout) before disposing instances. Single host in P1. |
 
 ## Common mistakes
 
@@ -103,7 +103,8 @@ public sealed class NonEmptySku : IPipeline<string>
 | Validation inside the handler body | Use `[ServerProcessor<T>]` so it runs before the handler (and before any `[ServerCache]` lookup). |
 | **LSLGR001** | A grain operation must have exactly one `[GrainKey]` parameter. |
 | **LSLGR002** | All operations of a grain unit must use the same `[GrainKey]` type. |
-| **LSLGR003** | Register the grain unit `Transient` (`Transient<IContract, Impl>`) and set `[ServiceProvider(exportTransients: true)]` on the host: the grain table keeps one instance per key. |
+| **LSLGR003** | "Grain unit must be registered Transient and exposed by the container": register it `Transient` (`Transient<IContract, Impl>`) and set `[ServiceProvider(exportTransients: true)]` on the host (also reported for a Transient the container doesn't expose). |
 | **LSLGR004** | Grain units registered with an async factory aren't supported yet: use a plain constructor. |
 | **LSLGR005** | The `[GrainKey]` parameter must travel on the wire: not a `CancellationToken`, `[Service]` or `out` parameter. |
 | **LSLGR006** | `IdleTimeoutMs` and `TurnTimeoutMs` on `[Grain]` must be positive. |
+| **LSLGR007** | The `[GrainKey]` type needs value equality: a value type, `string`, a record, or a class implementing `IEquatable<Self>`. A plain class key would create a new instance on every call. |

@@ -165,4 +165,98 @@ public class GeneratorTest
 
     [Fact]
     public void ZeroTimeoutReportsLSLGR006() => Rejected(Source(grain: "[Grain(TurnTimeoutMs = 0)]"), "LSLGR006");
+
+    [Fact]
+    public void ReferenceKeyReportsLSLGR007() => Rejected(Source(
+        contract: """
+            ValueTask Add([GrainKey] Key id, int n);
+            int Get([GrainKey] Key id);
+            """,
+        impl: """
+            public ValueTask Add(Key id, int n) { total += n; return default; }
+            public int Get(Key id) => total;
+            """,
+        extra: "public sealed class Key { public long Id { get; set; } }"), "LSLGR007");
+
+    [Fact]
+    public void ValueEqualityKeysAreAccepted()
+    {
+        foreach (var key in new[] { "RecordKey", "EquatableKey", "System.Guid" })
+            NoErrors(Run(Source(
+                contract: "int Get([GrainKey] " + key + " id);",
+                impl: "public int Get(" + key + " id) => total;",
+                extra: """
+                    public sealed record RecordKey(long Id);
+                    public sealed class EquatableKey : System.IEquatable<EquatableKey>
+                    {
+                        public bool Equals(EquatableKey? other) => other is not null;
+                        public override bool Equals(object? obj) => Equals(obj as EquatableKey);
+                        public override int GetHashCode() => 0;
+                    }
+                    """)));
+    }
+
+    [Fact]
+    public void ReentrantGrainSkipsTheTurnEverywhere()
+    {
+        var r = Run(Source(grain: "[Grain(Reentrant = true)]"));
+
+        NoErrors(r);
+
+        foreach (var op in new[] { "Add", "Get", "Peek" })
+        {
+            var handler = Handler(r.Host, op);
+            Assert.Contains(".EnterAsync(id, this,", handler);
+            Assert.Contains(", false,", handler);
+        }
+    }
+
+    [Fact]
+    public void SameNamedContractsDoNotCollide()
+    {
+        var r = Run("""
+            using SourceCrafter.DependencyInjection.Attributes;
+            using SourceCrafter.LiteSpeedLink;
+
+            namespace A
+            {
+                public interface ICounter : IServiceUnit
+                {
+                    int Get([GrainKey] long id);
+                }
+
+                [Grain]
+                public sealed class Counter : ICounter
+                {
+                    public int Get(long id) => 1;
+                }
+            }
+
+            namespace B
+            {
+                public interface ICounter : IServiceUnit
+                {
+                    int Read([GrainKey] long id);
+                }
+
+                [Grain]
+                public sealed class Counter : ICounter
+                {
+                    public int Read(long id) => 2;
+                }
+            }
+
+            namespace Probe
+            {
+                [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
+                [ServiceProvider(exportTransients: true)]
+                [Transient<A.ICounter, A.Counter>, Transient<B.ICounter, B.Counter>]
+                public partial class Host;
+            }
+            """);
+
+        NoErrors(r);
+        Assert.Contains("EnterAsync", Handler(r.Host, "Get"));
+        Assert.Contains("EnterAsync", Handler(r.Host, "Read"));
+    }
 }

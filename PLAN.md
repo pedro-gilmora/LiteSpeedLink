@@ -1139,16 +1139,19 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
 ### Elementos
 
 - [x] **G1. Instancias por clave en un host** (paquetes nuevos `SourceCrafter.LiteSpeedLink.Grains` + su generador).
-  - Clave: exactamente un parametro `[GrainKey]` por operacion (LSLGR001); mismo tipo en todas (LSLGR002). Viaja como un parametro mas (Orleans la lleva en la referencia).
+  - Clave: exactamente un parametro `[GrainKey]` por operacion (LSLGR001); mismo tipo en todas (LSLGR002). Viaja como un parametro mas (Orleans la lleva en la referencia). Debe tener igualdad por valor (tipo valor, `string`, record o `IEquatable<Self>`; LSLGR007): con igualdad por referencia cada llamada crearia otra activacion.
   - Una llamada a la vez por clave: semaforo por activacion (`WaitAsync`; `Wait` en operaciones sincronas). Un stream conserva el turno hasta terminar (simple y seguro; documentado).
   - Creacion por factoria del contenedor (la instancia, `Transient`, recibe sus dependencias por DI en compilacion); desalojo tras un plazo ocioso (en P1, la propiedad `IdleTimeoutMs` de `[Grain]`, no JSON; un temporizador por tabla), con `Dispose`/`DisposeAsync` de la instancia.
   - Coste por llamada: busqueda en diccionario + semaforo sin contencion.
   - Prueba: N llamadas concurrentes a una clave nunca se solapan; claves distintas en paralelo; desalojo y recreacion.
   - Hecho (P1, `LiteSpeedLink.Grains.Tests`). Pruebas:
-    - `GrainTableTest`: `SameKeyReturnsTheSameInstance`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `NonExclusiveEntryIgnoresTheTurn`, `TurnTimeoutThrows`, `TurnIsReleasedWhenTheBodyThrows`, `CancelledWaitDoesNotPinTheActivation`, `IdleActivationIsEvictedAndDisposed`, `ActiveActivationIsNotEvicted`, `DisposeAsyncDisposesLiveInstances`.
-    - `GeneratorTest`: `GrainOperationsEnterTheTurn`, `NonGrainUnitsAreUntouched`, `NotOptedInIsIdentical`, `MissingKeyReportsLSLGR001`, `MixedKeyTypesReportLSLGR002`, `ScopedRegistrationReportsLSLGR003`, `AsyncFactoryReportsLSLGR004`, `TokenKeyReportsLSLGR005`, `ZeroTimeoutReportsLSLGR006`.
-    - `EndToEndTest` (TCP host): `StatePersistsPerKey`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `InterleavedOperationRunsDuringATurn`, `AThrowingCallDoesNotBlockTheKey`, `StringKeysAreIndependent`, `StreamHoldsTheTurn`, `StoppingTheHostDisposesGrains`.
+    - `GrainTableTest`: `SameKeyReturnsTheSameInstance`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `NonExclusiveEntryIgnoresTheTurn`, `TurnTimeoutThrows`, `TurnIsReleasedWhenTheBodyThrows`, `CancelledWaitDoesNotPinTheActivation`, `IdleActivationIsEvictedAndDisposed`, `ActiveActivationIsNotEvicted`, `DisposeAsyncDisposesLiveInstances`, `DisposeAsyncWaitsForTheRunningTurn`, `EnterAfterDisposeThrows`.
+    - `GeneratorTest`: `GrainOperationsEnterTheTurn`, `NonGrainUnitsAreUntouched`, `NotOptedInIsIdentical`, `MissingKeyReportsLSLGR001`, `MixedKeyTypesReportLSLGR002`, `ScopedRegistrationReportsLSLGR003`, `AsyncFactoryReportsLSLGR004`, `TokenKeyReportsLSLGR005`, `ZeroTimeoutReportsLSLGR006`, `ReferenceKeyReportsLSLGR007`, `ValueEqualityKeysAreAccepted`, `ReentrantGrainSkipsTheTurnEverywhere`, `SameNamedContractsDoNotCollide`.
+    - `EndToEndTest` (TCP host): `StatePersistsPerKey`, `CallsOnOneKeyNeverOverlap`, `DifferentKeysRunInParallel`, `InterleavedOperationRunsDuringATurn`, `AThrowingCallDoesNotBlockTheKey`, `StringKeysAreIndependent`, `StreamHoldsTheTurn`, `StoppingTheHostDisposesGrains`, `StoppingTheHostWaitsForRunningCalls`.
     - Reglas de P1:
+    - Parada: al liberar el host la tabla rechaza entradas nuevas (`ObjectDisposedException`) y espera a las llamadas en curso (el turno de la exclusiva y las referencias de las no exclusivas) hasta `TurnTimeoutMs` en total; despues libera cada instancia.
+    - `[Interleave]` y `Reentrant = true`: sin turno, las llamadas corren de verdad en paralelo en el pool (no el entrelazado de un solo hilo de Orleans); esos miembros deben ser seguros entre hilos.
+    - Campo de la tabla: `__grains_` + nombre del miembro del contenedor, asi dos contratos con el mismo nombre en espacios distintos no chocan.
     - Autollamada: no se detecta. Un grano que se llama a si mismo espera el plazo de turno (30 s); la tabla lanza `TimeoutException` y el llamante remoto recibe `InvalidOperationException` ("Execution failed on ..."). Coste aceptado: espera de 30 s en vez de error inmediato. Sin AsyncLocal, porque en P1 la llamada entre granos viaja por la red.
     - Streams: conservan el turno durante toda la enumeracion; `[Interleave]` en una operacion de stream lo evita. "Las suscripciones no retienen el turno" (spec 6.9) es del modelo replicado de P3.
     - Ajustes: `TurnTimeoutMs` e `IdleTimeoutMs` son propiedades de `[Grain]` (no JSON en P1), leidas por el generador y pasadas como argumentos del constructor de `GrainTable`; no hay politica static-abstract. Se leen al crear o desalojar una instancia, nunca por llamada.
@@ -1176,7 +1179,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
 | Tipo de clave y de instancia, operaciones con clave | Generador del complemento | - | 0 |
 | Activacion por clave | - | Tabla de instancias vivas | 1 busqueda |
 | Turno por clave | - | Semaforo de la activacion | 1 `WaitAsync` sin contencion |
-| Desalojo | - | Plazo (JSON) y temporizador | 0 |
+| Desalojo | - | P1: `[Grain].IdleTimeoutMs`; JSON en una fase posterior. Temporizador por tabla | 0 |
 | Colocacion | Funcion de hash y politica de caida | Lista de direcciones (JSON) | 1 hash + 1 llamada por interfaz |
 
 Ninguna decision que hoy es de compilacion pasa a ejecucion: lo nuevo en ejecucion es lo que por naturaleza es dato de ejecucion (que claves estan vivas, que hosts responden, la lista de direcciones, que ya hoy viene de JSON para un host). Sin reflexion ni genericos abiertos: Native AOT se mantiene.
