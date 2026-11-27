@@ -1,0 +1,550 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
+
+/// <summary>
+/// Replica de una particion: un <see cref="RaftNode"/> y su <see cref="PartitionMachine{TKey, TCodec}"/>, tocados solo desde un
+/// <see cref="SerialExecutor"/> propio. Los handlers corren en el thread pool sobre la activacion viva de su clave y su fin se
+/// devuelve al executor.
+/// <list type="bullet">
+/// <item>Tras cada lote del executor: Flush, drenaje (estado duro a <see cref="IReplicaOutbox.Stage"/> antes de los mensajes,
+/// Advance, publicaciones) y arranque de los handlers listos. Deliver y Tick drenan tambien tras cada Step/Tick del nodo.</item>
+/// <item>Turno por clave: FIFO de admisiones Execute (directas y liberadas), un handler a la vez. El siguiente de una clave solo
+/// arranca tras el Flush que serializo la llamada anterior: Serialize nunca coincide con un handler de esa clave.</item>
+/// <item>Activaciones: se crean de los bytes comprometidos (o <c>Create()</c>) y se descartan al cambiar
+/// <see cref="PartitionMachine{TKey, TCodec}.ActivationEpoch"/>.</item>
+/// <item>Una excepcion en el executor es fatal: <see cref="Faulted"/> salta una vez, lo pendiente responde Electing y la replica
+/// queda inutil (el host la reconstruye como learner).</item>
+/// </list>
+/// </summary>
+public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStagedStateSource<TKey>, IAsyncDisposable
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+    where TStateCodec : struct, IStateCodec<TState>
+{
+    readonly IReplicaOutbox _outbox;
+    readonly Func<long> _clock;
+    readonly SerialExecutor _executor;
+    readonly RaftNode _node;
+    readonly PartitionMachine<TKey, TCodec> _machine;
+
+    // Solo desde el executor.
+    readonly Dictionary<long, Pending> _pending = new();
+    readonly Dictionary<TKey, Turn> _turns = new();
+    readonly Stack<Turn> _turnPool = new();
+    readonly List<TKey> _startable = new();
+
+    // ponytail: las activaciones viven hasta el cambio de epoch; sin desalojo por inactividad (memoria ~ claves tocadas por termino).
+    readonly Dictionary<TKey, TState> _activations = new();
+    readonly List<RaftMessage> _messages = new();
+    readonly List<Publication> _publications = new();
+    readonly List<Admission> _released = new();
+    readonly ArrayBufferWriter<byte> _stateWriter = new();
+    long _epoch;
+    bool _faulted;
+    bool _disposed;
+
+    readonly ConcurrentQueue<RaftMessage> _inbox = new();
+    readonly InboxWork _inboxWork;
+    readonly TickWork _tickWork;
+    readonly CancellationTokenSource _lifetime = new();
+    int _inboxPosted;
+    int _tickPosted;
+    int _disposing;
+
+    // Instantanea del lider para otros hilos: este nodo si lidera, si no el lider conocido (0 = desconocido o replica caida).
+    volatile int _leader;
+
+    public PartitionReplica(
+        int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
+        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(outbox);
+        Unit = unit;
+        Partition = partition;
+        _outbox = outbox;
+        _clock = clock ?? (static () => Environment.TickCount64);
+        HardState persisted = store.Load(unit, partition);
+        long incarnation = store.NextIncarnation();
+        _node = new RaftNode(selfId, voters, raft, new Random(), persisted, new RaftLog(), _clock(), incarnation);
+        _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
+        _inboxWork = new InboxWork(this);
+        _tickWork = new TickWork(this);
+        _executor = new SerialExecutor(AfterBatch, OnFault);
+    }
+
+    public int Unit { get; }
+
+    public int Partition { get; }
+
+    public int SelfId => _node.Id;
+
+    public int Leader => _leader;
+
+    public bool IsLeader => _leader == _node.Id;
+
+    public event Action<Exception>? Faulted;
+
+    // Solo para tests: se invoca en el executor al cerrar cada lote; si lanza, la replica cae como con cualquier fallo interno.
+    public Action? FaultInjection { get; set; }
+
+    /// <summary>
+    /// Admite y, si toca, ejecuta la llamada. Cancelar <paramref name="token"/> solo abandona la espera: la llamada sigue y publica.
+    /// </summary>
+    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        var pending = new Pending(this, request, handler, args);
+        _executor.Post(pending);
+        Task<GrainReply> task = pending.Task;
+        return new ValueTask<GrainReply>(token.CanBeCanceled ? task.WaitAsync(token) : task);
+    }
+
+    public void Deliver(RaftMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        _inbox.Enqueue(message);
+        if (Interlocked.Exchange(ref _inboxPosted, 1) == 0)
+        {
+            _executor.Post(_inboxWork);
+        }
+    }
+
+    // Un solo Tick en cola a la vez: si el executor va atrasado, los ticks se funden.
+    public void Tick()
+    {
+        if (Interlocked.Exchange(ref _tickPosted, 1) == 0)
+        {
+            _executor.Post(_tickWork);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposing, 1) != 0)
+        {
+            return;
+        }
+
+        var work = new DisposeWork(this);
+        _executor.Post(work);
+        await work.Task.ConfigureAwait(false);
+        _lifetime.Cancel();
+    }
+
+    // Llamado por Flush en el executor. Ninguna clave marcada tiene handler en curso (el siguiente espera a este Flush).
+    // El buffer es compartido: Flush propone cada clave justo tras serializarla, y una clave rechazada por Propose queda primera
+    // en el orden, asi que ningun otro Serialize llega antes de proponerla (contrato de vida de IStagedStateSource).
+    ReadOnlyMemory<byte> IStagedStateSource<TKey>.Serialize(TKey key)
+    {
+        SyncEpoch();
+        if (_turns.TryGetValue(key, out Turn? turn))
+        {
+            Debug.Assert(!turn.Running, "Serialize while a handler of the key is running.");
+            if (turn.Dirty)
+            {
+                turn.Dirty = false;
+                _startable.Add(key);
+            }
+        }
+
+        if (_activations.TryGetValue(key, out TState? state))
+        {
+            return Write(state);
+        }
+
+        return _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? committed : Write(TStateCodec.Create());
+    }
+
+    ReadOnlyMemory<byte> Write(TState state)
+    {
+        _stateWriter.ResetWrittenCount();
+        TStateCodec.Write(_stateWriter, state);
+        return _stateWriter.WrittenMemory;
+    }
+
+    void AfterBatch()
+    {
+        if (_faulted || _disposed)
+        {
+            return;
+        }
+
+        FaultInjection?.Invoke();
+        long now = _clock();
+        _machine.Flush(now);
+        Drain(now);
+        StartReady();
+    }
+
+    void OnTick()
+    {
+        Interlocked.Exchange(ref _tickPosted, 0);
+        if (_faulted || _disposed)
+        {
+            return;
+        }
+
+        long now = _clock();
+        _machine.Flush(now);
+        _node.Tick(now);
+        Drain(now);
+    }
+
+    void OnInbox()
+    {
+        // Barrera antes de vaciar: un Deliver posterior o ve 0 y vuelve a encolar el trabajo, o su mensaje se ve en este bucle.
+        Interlocked.Exchange(ref _inboxPosted, 0);
+        while (_inbox.TryDequeue(out RaftMessage? message))
+        {
+            if (_faulted || _disposed)
+            {
+                continue;
+            }
+
+            long now = _clock();
+            _node.Step(message, now);
+            Drain(now);
+        }
+    }
+
+    // Contrato de RaftNode y PartitionMachine: estado duro staged antes de entregar los mensajes, luego Advance y publicaciones.
+    void Drain(long now)
+    {
+        SendMessages();
+        _machine.Advance(now);
+
+        // El re-Flush de Advance pudo replicar: sus mensajes salen ya, con el mismo orden estado duro -> envio.
+        SendMessages();
+        _machine.TakePublications(_publications, now);
+        foreach (Publication publication in _publications)
+        {
+            if (_pending.Remove(publication.Ticket, out Pending? pending))
+            {
+                pending.Complete(new GrainReply(publication.Status, publication.Watermark, publication.LeaderHint, publication.RetryAfterMs, publication.Result));
+            }
+        }
+
+        _publications.Clear();
+        SyncEpoch();
+        _leader = _node.Role == RaftRole.Leader ? _node.Id : _node.Leader;
+    }
+
+    void SendMessages()
+    {
+        if (_node.HardStateChanged)
+        {
+            _outbox.Stage(Unit, Partition, _node.HardState);
+        }
+
+        _node.TakeMessages(_messages);
+        foreach (RaftMessage message in _messages)
+        {
+            _outbox.Send(message.To, Unit, Partition, message);
+        }
+
+        _messages.Clear();
+    }
+
+    void Admit(Pending pending)
+    {
+        if (_faulted || _disposed)
+        {
+            pending.Complete(_faulted ? FaultReply : DisposedReply);
+            return;
+        }
+
+        Admission admission = _machine.Admit(pending.Request, _clock());
+        SyncEpoch();
+        switch (admission.Kind)
+        {
+            case AdmissionKind.Execute:
+                _pending.Add(admission.Ticket, pending);
+                Enqueue(pending, admission);
+                break;
+            case AdmissionKind.Parked:
+                pending.Ticket = admission.Ticket;
+                _pending.Add(admission.Ticket, pending);
+                break;
+            default:
+                pending.Complete(new GrainReply(admission.Status, admission.Watermark, admission.LeaderHint, admission.RetryAfterMs, admission.Result));
+                break;
+        }
+    }
+
+    void Enqueue(Pending pending, in Admission admission)
+    {
+        pending.Ticket = admission.Ticket;
+        pending.Clock = admission.Timestamp;
+        TKey key = pending.Request.Key;
+        ref Turn? turn = ref CollectionsMarshal.GetValueRefOrAddDefault(_turns, key, out bool exists);
+        if (!exists)
+        {
+            turn = _turnPool.TryPop(out Turn? pooled) ? pooled : new Turn();
+        }
+
+        turn!.Queue.Enqueue(pending);
+        _startable.Add(key);
+    }
+
+    // Fin de handler, ya en el executor.
+    void OnHandlerDone(Pending pending)
+    {
+        TKey key = pending.Request.Key;
+        Turn turn = _turns[key];
+        turn.Running = false;
+        _startable.Add(key);
+        if (_faulted || _disposed)
+        {
+            return;
+        }
+
+        SyncEpoch();
+
+        // false: el ticket se cerro (cambio de termino o rol) y ya publico NotLeader/Electing; su activacion ya no existe.
+        if (_machine.Record(pending.Ticket, pending.Result, pending.Failed, _clock()))
+        {
+            Debug.Assert(pending.Epoch == _epoch);
+            _activations[key] = pending.Call!.State;
+            turn.Dirty = true;
+        }
+
+        SyncEpoch();
+        _machine.TakeReleased(_released);
+        foreach (Admission admission in _released)
+        {
+            if (_pending.TryGetValue(admission.Ticket, out Pending? released))
+            {
+                Enqueue(released, admission);
+            }
+        }
+
+        _released.Clear();
+    }
+
+    // Tras el Flush y el drenaje del lote: arranca la cabeza de cada clave sin handler en curso y ya serializada.
+    void StartReady()
+    {
+        foreach (TKey key in _startable)
+        {
+            if (!_turns.TryGetValue(key, out Turn? turn) || turn.Running || turn.Dirty)
+            {
+                continue;
+            }
+
+            while (turn.Queue.TryDequeue(out Pending? pending))
+            {
+                // Ya respondida (p. ej. NotLeader por cambio de termino): su ticket se cerro y no se ejecuta.
+                if (pending.Task.IsCompleted)
+                {
+                    continue;
+                }
+
+                Start(key, pending);
+                turn.Running = true;
+                break;
+            }
+
+            if (!turn.Running && turn.Queue.Count == 0)
+            {
+                _turns.Remove(key);
+                _turnPool.Push(turn);
+            }
+        }
+
+        _startable.Clear();
+    }
+
+    void Start(TKey key, Pending pending)
+    {
+        ref TState? state = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations, key, out bool exists);
+        if (!exists)
+        {
+            state = _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? TStateCodec.Read(committed.Span) : TStateCodec.Create();
+        }
+
+        pending.Epoch = _epoch;
+        pending.Call = new GrainCall<TKey, TState>(key, state!, pending.Clock, pending.Request.ClientId, pending.Request.Seq);
+        ThreadPool.UnsafeQueueUserWorkItem(pending, preferLocal: false);
+    }
+
+    // Un epoch nuevo invalida todas las activaciones: las claves marcadas pierden su lote (Fence) y su turno vuelve a revisarse.
+    void SyncEpoch()
+    {
+        long epoch = _machine.ActivationEpoch;
+        if (epoch == _epoch)
+        {
+            return;
+        }
+
+        _epoch = epoch;
+        _activations.Clear();
+        foreach (var (key, turn) in _turns)
+        {
+            turn.Dirty = false;
+            _startable.Add(key);
+        }
+    }
+
+    void OnFault(Exception exception)
+    {
+        if (_faulted)
+        {
+            return;
+        }
+
+        _faulted = true;
+        _leader = 0;
+        foreach (Pending pending in _pending.Values)
+        {
+            pending.Complete(FaultReply);
+        }
+
+        _pending.Clear();
+        Faulted?.Invoke(exception);
+    }
+
+    void OnDispose()
+    {
+        _disposed = true;
+        _leader = 0;
+        foreach (Pending pending in _pending.Values)
+        {
+            pending.Complete(DisposedReply);
+        }
+
+        _pending.Clear();
+    }
+
+    GrainReply FaultReply => new(CallStatus.Electing, 0, 0, _node.Options.ElectionTimeoutMinMs, default);
+
+    static GrainReply DisposedReply => new(CallStatus.NotLeader, 0, 0, 0, default);
+
+    sealed class Turn
+    {
+        public readonly Queue<Pending> Queue = new();
+
+        // Hay un handler en el thread pool.
+        public bool Running;
+
+        // Grabada con la fuente y aun sin serializar: el siguiente handler espera al Flush.
+        public bool Dirty;
+    }
+
+    // Una llamada: su finalizacion (hereda de TaskCompletionSource, sin objeto aparte), trabajo de executor (admision y fin) y work
+    // item del thread pool (handler).
+    sealed class Pending(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args)
+        : TaskCompletionSource<GrainReply>(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork, IThreadPoolWorkItem
+    {
+        public readonly CallRequest<TKey> Request = request;
+        public long Ticket;
+        public long Clock;
+        public long Epoch;
+        public GrainCall<TKey, TState>? Call;
+        public ReadOnlyMemory<byte> Result;
+        public bool Failed;
+        bool _ran;
+
+        public void Complete(in GrainReply reply) => TrySetResult(reply);
+
+        // Primero admision; tras el handler, su fin. El Post del handler publica _ran y el resultado al executor.
+        public void Run()
+        {
+            if (_ran)
+            {
+                owner.OnHandlerDone(this);
+            }
+            else
+            {
+                owner.Admit(this);
+            }
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            _ran = true;
+            ValueTask<ReadOnlyMemory<byte>> task;
+            try
+            {
+                task = handler(Call!, args, owner._lifetime.Token);
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+                owner._executor.Post(this);
+                return;
+            }
+
+            if (!task.IsCompleted)
+            {
+                _ = AwaitAsync(task);
+                return;
+            }
+
+            try
+            {
+                Result = task.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+            }
+
+            owner._executor.Post(this);
+        }
+
+        async Task AwaitAsync(ValueTask<ReadOnlyMemory<byte>> task)
+        {
+            try
+            {
+                Result = await task.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+            }
+
+            owner._executor.Post(this);
+        }
+
+        void Fail(Exception ex)
+        {
+            Failed = true;
+            Result = Encoding.UTF8.GetBytes(ex.Message);
+        }
+    }
+
+    sealed class InboxWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
+    {
+        public void Run() => owner.OnInbox();
+    }
+
+    sealed class TickWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
+    {
+        public void Run() => owner.OnTick();
+    }
+
+    sealed class DisposeWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner)
+        : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork
+    {
+        public void Run()
+        {
+            try
+            {
+                owner.OnDispose();
+            }
+            finally
+            {
+                TrySetResult();
+            }
+        }
+    }
+}

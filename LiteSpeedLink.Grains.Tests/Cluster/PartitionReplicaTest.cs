@@ -1,0 +1,265 @@
+using System.Text;
+
+using FluentAssertions;
+
+using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+using static LiteSpeedLink.Grains.Tests.ClusterTestKit;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+[Collection("Cluster")]
+public class PartitionReplicaTest
+{
+    static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
+
+    static readonly GrainHandler<long, CounterState> Increment = (call, args, token) =>
+    {
+        call.State.Value++;
+        call.State.Shadow = call.State.Value;
+        return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+    };
+
+    static readonly GrainHandler<long, CounterState> ReadValue = (call, args, token) =>
+        ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+
+    [Fact]
+    public async Task ElectsAndServesInputAndDurable()
+    {
+        await using var cluster = new ReplicaTestCluster();
+
+        // Un input responde Ok al grabarse bajo lease, antes del commit: su watermark aun no cubre su seq.
+        var (leader, input) = await cluster.InvokeOnLeaderAsync(1, 10, 1, durable: false, Increment);
+        input.Status.Should().Be(CallStatus.Ok);
+        input.Watermark.Should().BeLessThan(1);
+        input.Result.IsEmpty.Should().BeTrue();
+
+        // Un [Durable] responde tras aplicarse, con su resultado y watermark >= seq.
+        GrainReply durable = await cluster[leader].InvokeAsync(new CallRequest<long>(1, 10, 2, 1, true), Increment, default, default);
+        durable.Status.Should().Be(CallStatus.Ok);
+        durable.Watermark.Should().BeGreaterThanOrEqualTo(2);
+        Decode(durable.Result).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task CallsOnOneKeyNeverOverlapDifferentKeysDo()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+
+        int inFlight = 0, maxInFlight = 0;
+        GrainHandler<long, CounterState> tracked = async (call, args, token) =>
+        {
+            int now = Interlocked.Increment(ref inFlight);
+            InterlockedMax(ref maxInFlight, now);
+            await Task.Yield();
+            Thread.SpinWait(5_000);
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            Interlocked.Decrement(ref inFlight);
+            return default;
+        };
+
+        // 4 clientes x 5 llamadas sobre la clave 1.
+        await Task.WhenAll(Enumerable.Range(1, 4).Select(c => RunClientAsync(cluster, (ulong)c, 1, 5, tracked)));
+        maxInFlight.Should().Be(1);
+        var (_, value) = await cluster.InvokeOnLeaderAsync(98, 1, 1, durable: true, ReadValue);
+        Decode(value.Result).Should().Be(20);
+
+        // Claves 2 y 3: cada handler espera a que el otro haya entrado; solo terminan si se solapan.
+        var entered = new[] { new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        GrainHandler<long, CounterState> rendezvous = async (call, args, token) =>
+        {
+            int self = (int)call.Key - 2;
+            entered[self].TrySetResult();
+            await entered[1 - self].Task.WaitAsync(Wait);
+            return default;
+        };
+
+        var replies = await Task.WhenAll(
+            cluster.InvokeOnLeaderAsync(50, 2, 1, durable: true, rendezvous),
+            cluster.InvokeOnLeaderAsync(50, 3, 1, durable: true, rendezvous));
+        replies.Should().OnlyContain(r => r.Reply.Status == CallStatus.Ok);
+    }
+
+    [Fact]
+    public async Task StateSerializedOncePerFlush()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+        CounterCodec.Reset();
+
+        int executions = 0;
+        GrainHandler<long, CounterState> counted = (call, args, token) =>
+        {
+            Interlocked.Increment(ref executions);
+            return Increment(call, args, token);
+        };
+
+        // 3 claves x 4 clientes x 5 llamadas: el turno por clave deja a lo sumo una llamada grabada por clave y Flush.
+        await Task.WhenAll(
+            from key in Enumerable.Range(1, 3)
+            from client in Enumerable.Range(1, 4)
+            select RunClientAsync(cluster, (ulong)client, key, 5, counted));
+
+        // Un Write por llamada grabada: ni el re-Flush de Advance ni el Flush del Tick vuelven a serializar.
+        CounterCodec.Writes.Should().Be(Volatile.Read(ref executions));
+        for (int key = 1; key <= 3; key++)
+        {
+            var (_, value) = await cluster.InvokeOnLeaderAsync(98, key, 1, durable: true, ReadValue);
+            Decode(value.Result).Should().Be(20);
+        }
+    }
+
+    [Fact]
+    public async Task HandlerFailureKeepsMutationsAndIsFailed()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        GrainHandler<long, CounterState> failing = (call, args, token) =>
+        {
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            throw new InvalidOperationException("boom");
+        };
+
+        var (_, failed) = await cluster.InvokeOnLeaderAsync(1, 7, 1, durable: false, failing);
+        failed.Status.Should().Be(CallStatus.Failed);
+        Encoding.UTF8.GetString(failed.Result.Span).Should().Be("boom");
+        failed.Watermark.Should().BeGreaterThanOrEqualTo(1);
+
+        var (_, read) = await cluster.InvokeOnLeaderAsync(1, 7, 2, durable: true, ReadValue);
+        read.Status.Should().Be(CallStatus.Ok);
+        Decode(read.Result).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task FollowerAnswersNotLeaderWithHint()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 1, 1, durable: false, Increment);
+        int follower = leader % 3 + 1;
+        Eventually(() => cluster[follower].Leader == leader);
+
+        GrainReply reply = await cluster[follower].InvokeAsync(new CallRequest<long>(2, 1, 1, 0, false), Increment, default, default);
+        reply.Status.Should().Be(CallStatus.NotLeader);
+        reply.LeaderHint.Should().Be(leader);
+    }
+
+    [Fact]
+    public async Task LeadershipLossDuringHandlerNeverPublishesOk()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrainHandler<long, CounterState> slow = async (call, args, token) =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            return default;
+        };
+
+        Task<GrainReply> pending = cluster[leader].InvokeAsync(new CallRequest<long>(1, 3, 1, 0, false), slow, default, default).AsTask();
+        await entered.Task.WaitAsync(Wait);
+
+        // Lider aislado: pierde el lease y se retira mientras el handler sigue en curso; solo entonces termina el handler.
+        cluster.Cut(leader);
+        Eventually(() => !cluster[leader].IsLeader);
+        gate.TrySetResult();
+
+        GrainReply reply = await pending.WaitAsync(Wait);
+        reply.Status.Should().BeOneOf(CallStatus.NotLeader, CallStatus.Electing);
+    }
+
+    [Fact]
+    public async Task ExecutorFaultRaisesFaultedOnce()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrainHandler<long, CounterState> slow = async (call, args, token) =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+            return default;
+        };
+
+        Task<GrainReply> pending = cluster[leader].InvokeAsync(new CallRequest<long>(1, 3, 1, 0, false), slow, default, default).AsTask();
+        await entered.Task.WaitAsync(Wait);
+        cluster[leader].FaultInjection = static () => throw new InvalidOperationException("injected");
+
+        GrainReply faulted = await pending.WaitAsync(Wait);
+        faulted.Status.Should().Be(CallStatus.Electing);
+        faulted.RetryAfterMs.Should().Be(Raft.ElectionTimeoutMinMs);
+
+        // Mas trabajo en el executor tras el fallo (admisiones y el fin del handler): Faulted no vuelve a saltar.
+        for (int seq = 1; seq <= 3; seq++)
+        {
+            GrainReply after = await cluster[leader].InvokeAsync(new CallRequest<long>(2, 4, seq, seq - 1, false), Increment, default, default);
+            after.Status.Should().Be(CallStatus.Electing);
+        }
+
+        gate.TrySetResult();
+        await cluster[leader].InvokeAsync(new CallRequest<long>(3, 4, 1, 0, false), Increment, default, default);
+        cluster.Faults.Should().Be(1);
+
+        // Las otras dos replicas siguen: eligen lider y sirven.
+        var (next, reply) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: false, Increment);
+        next.Should().NotBe(leader);
+        reply.Status.Should().Be(CallStatus.Ok);
+    }
+
+    [Fact]
+    public async Task SerializeNeverRacesARunningHandler()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+        CounterCodec.Reset();
+
+        // Muta en dos pasos con huecos: un Serialize durante el handler veria Value != Shadow.
+        GrainHandler<long, CounterState> stepwise = async (call, args, token) =>
+        {
+            call.State.Value++;
+            for (int i = 0; i < 3; i++)
+            {
+                await Task.Yield();
+                Thread.SpinWait(2_000);
+            }
+
+            call.State.Shadow = call.State.Value;
+            return default;
+        };
+
+        // Clave 1 lenta desde dos clientes; claves 20..23 rapidas fuerzan Flush continuos.
+        var slow = Enumerable.Range(1, 2).Select(c => RunClientAsync(cluster, (ulong)c, 1, 15, stepwise));
+        var fast = Enumerable.Range(20, 4).Select(k => RunClientAsync(cluster, 7, k, 15, Increment));
+        await Task.WhenAll(slow.Concat(fast));
+
+        CounterCodec.Torn.Should().Be(0);
+        var (_, value) = await cluster.InvokeOnLeaderAsync(98, 1, 1, durable: true, ReadValue);
+        Decode(value.Result).Should().Be(30);
+    }
+
+    static async Task RunClientAsync(ReplicaTestCluster cluster, ulong client, long key, int calls, GrainHandler<long, CounterState> handler)
+    {
+        for (long seq = 1; seq <= calls; seq++)
+        {
+            var (_, reply) = await cluster.InvokeOnLeaderAsync(client, key, seq, durable: false, handler);
+            reply.Status.Should().Be(CallStatus.Ok);
+        }
+    }
+
+    static void InterlockedMax(ref int target, int value)
+    {
+        int current;
+        while ((current = Volatile.Read(ref target)) < value && Interlocked.CompareExchange(ref target, value, current) != current)
+        {
+        }
+    }
+}
