@@ -61,6 +61,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     // Instantanea del lider para otros hilos: este nodo si lidera, si no el lider conocido (0 = desconocido o replica caida).
     volatile int _leader;
+    volatile bool _recovering;
 
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
@@ -75,6 +76,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         HardState persisted = store.Load(unit, partition);
         long incarnation = store.NextIncarnation();
         _node = new RaftNode(selfId, voters, raft, new Random(), persisted, new RaftLog(), _clock(), incarnation);
+        _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
         _inboxWork = new InboxWork(this);
         _tickWork = new TickWork(this);
@@ -90,6 +92,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     public int Leader => _leader;
 
     public bool IsLeader => _leader == _node.Id;
+
+    // Instantanea de RaftNode.Recovering (aprendiz que no vota hasta ponerse al dia); solo diagnostico.
+    public bool Recovering => _recovering;
 
     public event Action<Exception>? Faulted;
 
@@ -242,6 +247,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _publications.Clear();
         SyncEpoch();
         _leader = _node.Role == RaftRole.Leader ? _node.Id : _node.Leader;
+        _recovering = _node.Recovering;
     }
 
     void SendMessages()
