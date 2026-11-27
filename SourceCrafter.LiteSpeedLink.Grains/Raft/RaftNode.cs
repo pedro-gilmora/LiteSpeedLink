@@ -63,6 +63,9 @@ public sealed class RaftNode
 
     RaftSnapshot? _snapshotToInstall;
 
+    // Solo para el Debug.Assert de reloj monotono.
+    long _lastNow;
+
     /// <param name="random">
     /// Uno propio por nodo, con semilla distinta (p. ej. la semilla de la simulacion combinada con el id): semillas iguales
     /// producen timeouts identicos y votos divididos sin fin.
@@ -72,6 +75,11 @@ public sealed class RaftNode
     /// contador persistido): asi el lider distingue respuestas de la encarnacion anterior. No se sortea de
     /// <paramref name="random"/> porque su semilla suele repetirse por id y repetiria la encarnacion.
     /// </param>
+    /// <param name="options">
+    /// Todos los votantes deben usar el mismo ElectionTimeoutMinMs y MaxDrift: el lease de un lider se apoya en la stickiness de
+    /// los demas.
+    /// </param>
+    /// <param name="now">Reloj monotono del nodo; Tick/Step/Propose nunca reciben un valor menor.</param>
     public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation)
     {
         ArgumentNullException.ThrowIfNull(voters);
@@ -121,6 +129,7 @@ public sealed class RaftNode
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / Math.Max(1, options.HeartbeatIntervalMs));
         _roundSentAt = new (long, long)[_quorumRounds];
         _leaseSpan = options.ElectionTimeoutMinMs * (1 - options.MaxDrift) / (1 + options.MaxDrift) - options.LeaseMarginMs;
+        _lastNow = now;
         Log = log;
         Term = persisted.CurrentTerm;
         _votedFor = persisted.VotedFor;
@@ -162,8 +171,15 @@ public sealed class RaftNode
     /// </summary>
     public long LeaseEnd => _leaseEnd;
 
-    /// <summary>Solo el lider, y solo antes de <see cref="LeaseEnd"/>: protege lecturas y respuestas publicadas en <paramref name="now"/>.</summary>
+    /// <summary>
+    /// Solo el lider, y solo antes de <see cref="LeaseEnd"/>: protege respuestas publicadas en <paramref name="now"/>. Una lectura
+    /// necesita ademas term(CommitIndex) == Term y AppliedIndex >= CommitIndex: ver <see cref="CanServeLeaseRead"/>.
+    /// </summary>
     public bool HasLease(long now) => Role == RaftRole.Leader && now < _leaseEnd;
+
+    /// <summary>Lectura por lease: lease valido, commit del termino actual (no-op comprometido) y todo lo comprometido aplicado.</summary>
+    public bool CanServeLeaseRead(long now) =>
+        HasLease(now) && Log.TryTerm(CommitIndex, out long term) && term == Term && AppliedIndex >= CommitIndex;
 
     // Lider: mayor indice que el votante confirma tener (el propio LastIndex para si mismo).
     public long MatchIndexOf(int id)
@@ -179,6 +195,7 @@ public sealed class RaftNode
 
     public void Tick(long now)
     {
+        AssertMonotonic(now);
         if (Role == RaftRole.Leader)
         {
             if (now >= _nextHeartbeat)
@@ -205,6 +222,7 @@ public sealed class RaftNode
 
     public void Step(RaftMessage message, long now)
     {
+        AssertMonotonic(now);
         int from = IndexOf(message.From);
         if (from < 0 || from == _self || message.To != Id)
         {
@@ -235,14 +253,16 @@ public sealed class RaftNode
             switch (message.Type)
             {
                 case RaftMessageType.Append or RaftMessageType.Snapshot:
-                    // El lider obsoleto descubre el termino nuevo y se retira.
+                    // El lider obsoleto descubre el termino nuevo y se retira. Sin ronda ni prev: la ronda es de otra encarnacion
+                    // o termino y, con el termino actual, contaria como confirmacion para un lider nuevo de este termino.
                     Send(new RaftMessage
                     {
                         Type = message.Type == RaftMessageType.Append ? RaftMessageType.AppendResponse : RaftMessageType.SnapshotResponse,
                         To = message.From,
                         Term = Term,
                         Reject = true,
-                        Round = message.Round,
+                        Round = 0,
+                        Index = -1,
                     });
                     break;
                 case RaftMessageType.PreVote:
@@ -284,7 +304,8 @@ public sealed class RaftNode
                 HandleSnapshot(message);
                 break;
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
-                if (Role == RaftRole.Leader)
+                // Toda respuesta real de este liderazgo lleva una ronda enviada tras la eleccion (> relleno) y no posterior a la actual.
+                if (Role == RaftRole.Leader && message.Round > _leaseFromRound && message.Round <= _round)
                 {
                     if (message.Round > _ackedRound[from])
                     {
@@ -301,6 +322,7 @@ public sealed class RaftNode
 
     public bool Propose(ReadOnlyMemory<byte> data, long now)
     {
+        AssertMonotonic(now);
         if (Role != RaftRole.Leader)
         {
             return false;
@@ -760,6 +782,14 @@ public sealed class RaftNode
     }
 
     bool InLease(long now) => Role == RaftRole.Leader || now < _leaderContactUntil;
+
+    // El lease y los plazos suponen un reloj monotono por nodo.
+    [System.Diagnostics.Conditional("DEBUG")]
+    void AssertMonotonic(long now)
+    {
+        System.Diagnostics.Debug.Assert(now >= _lastNow, "RaftNode clock went backwards.");
+        _lastNow = now;
+    }
 
     void ResetElectionDeadline(long now) =>
         _electionDeadline = now + _random.Next(_options.ElectionTimeoutMinMs, _options.ElectionTimeoutMaxMs);

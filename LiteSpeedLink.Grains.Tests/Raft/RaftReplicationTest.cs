@@ -75,13 +75,13 @@ public class RaftReplicationTest
         node.Step(new RaftMessage { Type = RaftMessageType.VoteResponse, From = 2, To = 1, Term = 3 }, now);
         node.Role.Should().Be(RaftRole.Leader);
         node.Log.LastIndex.Should().Be(3, because: "the new leader appends its no-op");
-        Take(node);
+        long round = Take(node).First(m => m.Type == RaftMessageType.Append).Round;
 
         // El nodo 2 confirma el indice 2: una mayoria lo tiene, pero es de un termino anterior.
-        node.Step(new RaftMessage { Type = RaftMessageType.AppendResponse, From = 2, To = 1, Term = 3, Index = 2 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.AppendResponse, From = 2, To = 1, Term = 3, Index = 2, Round = round }, now);
         node.CommitIndex.Should().Be(0);
 
-        node.Step(new RaftMessage { Type = RaftMessageType.AppendResponse, From = 2, To = 1, Term = 3, Index = 3 }, now);
+        node.Step(new RaftMessage { Type = RaftMessageType.AppendResponse, From = 2, To = 1, Term = 3, Index = 3, Round = round }, now);
         node.CommitIndex.Should().Be(3, because: "committing the current-term no-op commits the earlier entries too");
 
         var committed = new List<RaftEntry>();
@@ -182,6 +182,7 @@ public class RaftReplicationTest
             Reject = true,
             Index = oldest.Index,
             RejectHint = 0,
+            Round = oldest.Round,
         };
         cluster.Deliver(staleReject);
         cluster.Deliver(staleReject);
@@ -237,7 +238,8 @@ public class RaftReplicationTest
         node.CommitIndex.Should().Be(1, because: "only the leader and peer 3 hold entry 10");
 
         // La siguiente ronda llega a la nueva encarnacion del par 2, que se pone al dia.
-        node.Tick(now + 200);
+        now += 200;
+        node.Tick(now);
         var probe = Take(node).Single(m => m.To == 2);
         Respond(2, probe.Index, probe.Round, reject: true, hint: 1);
         var append = Take(node).Single(m => m.To == 2);
