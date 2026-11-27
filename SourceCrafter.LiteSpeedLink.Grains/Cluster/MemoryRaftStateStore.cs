@@ -17,11 +17,16 @@ public sealed class MemoryRaftStateStore : IRaftStateStore
 
     public HardState Load(int unit, int partition)
     {
-        lock (_lock) return _durable.TryGetValue((unit, partition), out var state) ? state : default;
+        lock (_lock)
+        {
+            if (_staged.TryGetValue((unit, partition), out var staged)) return staged;
+            return _durable.TryGetValue((unit, partition), out var state) ? state : default;
+        }
     }
 
     public void Stage(int unit, int partition, HardState state)
     {
+        RaftStateValidation.Validate(unit, partition, state);
         lock (_lock) _staged[(unit, partition)] = state;
     }
 

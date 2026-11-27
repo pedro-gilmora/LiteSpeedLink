@@ -1,13 +1,18 @@
 using System.Buffers;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Numerics;
+using System.Runtime.InteropServices;
 
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
 
 namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 
-// Registros append-only; cada commit escribe los estados staged y hace Flush(true). Al abrir se compacta a un registro por particion
-// (mas la encarnacion maxima), con fichero temporal y File.Move, asi que el fichero no crece sin limite entre reaperturas.
-public sealed class FileRaftStateStore : IRaftStateStore
+// Fichero de frames: cada escritura es [len varint][crc32c LE][registros]. Los registros son append-only y cada commit
+// es un solo frame, asi que se aplica entero o no se aplica. Al abrir se compacta a un frame con un registro por particion
+// (mas la encarnacion maxima), con temporal, fsync y renombrado durable.
+public sealed partial class FileRaftStateStore : IRaftStateStore
 {
     const byte HardStateKind = 1;
     const byte IncarnationKind = 2;
@@ -21,7 +26,8 @@ public sealed class FileRaftStateStore : IRaftStateStore
     long _flushedSeq;
     // Guardado por _ioGate: escrituras, fsync y el lote del commit en curso.
     readonly SemaphoreSlim _ioGate = new(1, 1);
-    readonly ArrayBufferWriter<byte> _writer = new();
+    readonly ArrayBufferWriter<byte> _payload = new();
+    readonly ArrayBufferWriter<byte> _header = new();
     readonly Dictionary<(int Unit, int Partition), HardState> _batch = new();
     readonly FileStream _file;
     long _incarnation;
@@ -30,27 +36,29 @@ public sealed class FileRaftStateStore : IRaftStateStore
 
     public FileRaftStateStore(string path)
     {
-        _path = path;
-        if (File.Exists(path)) Replay(File.ReadAllBytes(path));
+        _path = Path.GetFullPath(path);
+        if (File.Exists(_path)) Replay(File.ReadAllBytes(_path));
         Compact();
-        _file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        _file = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 0);
     }
 
     // Flushes que han escrito datos (los commits sin nada staged no cuentan).
     public int CommitCount => Volatile.Read(ref _commitCount);
 
+    // Lo staged, si existe; si no, lo durable. Un voto staged sin commit ya es visible para una replica reconstruida.
     public HardState Load(int unit, int partition)
     {
-        lock (_lock) return _durable.TryGetValue((unit, partition), out var state) ? state : default;
+        lock (_lock)
+        {
+            if (_staged.TryGetValue((unit, partition), out var staged)) return staged;
+            return _durable.TryGetValue((unit, partition), out var state) ? state : default;
+        }
     }
 
     public void Stage(int unit, int partition, HardState state)
     {
-        // Los registros codifican sin signo; un valor negativo rompería la relectura y se tomaría por corte.
-        ArgumentOutOfRangeException.ThrowIfNegative(unit);
-        ArgumentOutOfRangeException.ThrowIfNegative(partition);
-        ArgumentOutOfRangeException.ThrowIfNegative(state.CurrentTerm);
-        ArgumentOutOfRangeException.ThrowIfNegative(state.VotedFor);
+        // Los registros codifican sin signo: un negativo produciria un frame con CRC bueno que el open rechazaria.
+        RaftStateValidation.Validate(unit, partition, state);
         lock (_lock)
         {
             _staged[(unit, partition)] = state;
@@ -88,8 +96,8 @@ public sealed class FileRaftStateStore : IRaftStateStore
 
             if (_batch.Count > 0)
             {
-                _writer.Clear();
-                foreach (var entry in _batch) AppendHardState(_writer, entry.Key, entry.Value);
+                _payload.Clear();
+                foreach (var entry in _batch) AppendHardState(_payload, entry.Key, entry.Value);
                 Persist();
                 Interlocked.Increment(ref _commitCount);
             }
@@ -117,8 +125,8 @@ public sealed class FileRaftStateStore : IRaftStateStore
         try
         {
             ThrowIfFaulted();
-            _writer.Clear();
-            AppendIncarnation(_writer, _incarnation + 1);
+            _payload.Clear();
+            AppendIncarnation(_payload, _incarnation + 1);
             Persist();
             return ++_incarnation;
         }
@@ -133,7 +141,14 @@ public sealed class FileRaftStateStore : IRaftStateStore
         await _ioGate.WaitAsync();
         try
         {
-            await _file.DisposeAsync();
+            // Tras un fallo no hay nada que vaciar: el error de cierre no aporta y ocultaria el original.
+            try
+            {
+                await _file.DisposeAsync();
+            }
+            catch (Exception) when (_fault is not null)
+            {
+            }
         }
         finally
         {
@@ -141,60 +156,90 @@ public sealed class FileRaftStateStore : IRaftStateStore
         }
     }
 
-    // Lee registros completos; el primero que no se puede decodificar (corte a mitad de escritura) descarta el resto.
-    void Replay(ReadOnlySpan<byte> source)
+    // Recorre frames completos. El primero corto o con CRC malo (corte, tail a ceros) para la lectura y el resto se descarta;
+    // compactar al abrir reescribe solo el estado aplicado, asi que el tail desaparece del fichero.
+    void Replay(ReadOnlySpan<byte> file)
     {
+        ReadOnlySpan<byte> source = file;
         while (!source.IsEmpty)
         {
-            ReadOnlySpan<byte> record = source;
-            try
+            if (!TryReadFrame(ref source, out ReadOnlySpan<byte> payload)) return;
+            ApplyFrame(payload);
+        }
+    }
+
+    static bool TryReadFrame(ref ReadOnlySpan<byte> source, out ReadOnlySpan<byte> payload)
+    {
+        payload = default;
+        ReadOnlySpan<byte> rest = source;
+        ulong length;
+        try
+        {
+            length = Varint.Read(ref rest);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+        // Un frame vacio no lo escribe nadie; un tail a ceros (len 0, crc 0) no debe pasar por valido.
+        if (length == 0 || rest.Length < 4 || length > (ulong)(rest.Length - 4)) return false;
+
+        uint crc = BinaryPrimitives.ReadUInt32LittleEndian(rest);
+        rest = rest[4..];
+        payload = rest[..(int)length];
+        if (Crc32C(payload) != crc) return false;
+
+        source = rest[(int)length..];
+        return true;
+    }
+
+    // Un frame con CRC bueno pero registros invalidos es corrupcion real: el constructor falla y no aplica nada a medias.
+    void ApplyFrame(ReadOnlySpan<byte> payload)
+    {
+        while (!payload.IsEmpty)
+        {
+            switch (Varint.ReadByte(ref payload))
             {
-                switch (Varint.ReadByte(ref record))
-                {
-                    case HardStateKind:
-                        int unit = ReadInt(ref record);
-                        int partition = ReadInt(ref record);
-                        long term = (long)Varint.Read(ref record);
-                        int votedFor = ReadInt(ref record);
-                        _durable[(unit, partition)] = new HardState(term, votedFor);
-                        break;
-                    case IncarnationKind:
-                        _incarnation = Math.Max(_incarnation, (long)Varint.Read(ref record));
-                        break;
-                    default:
-                        return;
-                }
+                case HardStateKind:
+                    int unit = ReadInt(ref payload);
+                    int partition = ReadInt(ref payload);
+                    long term = ReadLong(ref payload);
+                    int votedFor = ReadInt(ref payload);
+                    if (_durable.TryGetValue((unit, partition), out var previous) && term < previous.CurrentTerm)
+                        throw new InvalidDataException("El termino de una particion retrocede: corrupcion.");
+                    _durable[(unit, partition)] = new HardState(term, votedFor);
+                    break;
+                case IncarnationKind:
+                    _incarnation = Math.Max(_incarnation, ReadLong(ref payload));
+                    break;
+                default:
+                    throw new InvalidDataException("Tipo de registro desconocido.");
             }
-            catch (InvalidDataException)
-            {
-                return;
-            }
-            source = record;
         }
     }
 
     void Compact()
     {
-        _writer.Clear();
-        if (_incarnation > 0) AppendIncarnation(_writer, _incarnation);
-        foreach (var entry in _durable) AppendHardState(_writer, entry.Key, entry.Value);
+        _payload.Clear();
+        if (_incarnation > 0) AppendIncarnation(_payload, _incarnation);
+        foreach (var entry in _durable) AppendHardState(_payload, entry.Key, entry.Value);
 
         string temp = _path + ".compact";
-        using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 0))
         {
-            file.Write(_writer.WrittenSpan);
+            WriteFrame(file);
             file.Flush(true);
         }
-        File.Move(temp, _path, overwrite: true);
+        DurableMove(temp, _path);
     }
 
-    // Llamar con _ioGate tomado. Un fallo deja el almacen inutilizable: un registro a medias seguido de mas escrituras
+    // Llamar con _ioGate tomado. Un fallo deja el almacen inutilizable: un frame a medias seguido de mas escrituras
     // se perderia al releer, asi que no se reintenta.
     void Persist()
     {
         try
         {
-            _file.Write(_writer.WrittenSpan);
+            WriteFrame(_file);
             _file.Flush(true);
         }
         catch (Exception ex)
@@ -202,6 +247,18 @@ public sealed class FileRaftStateStore : IRaftStateStore
             _fault = ex;
             throw;
         }
+    }
+
+    // Escribe [len][crc][registros] de _payload; no hace flush.
+    void WriteFrame(FileStream file)
+    {
+        if (_payload.WrittenCount == 0) return;
+        _header.Clear();
+        Varint.Write(_header, (ulong)_payload.WrittenCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(_header.GetSpan(4), Crc32C(_payload.WrittenSpan));
+        _header.Advance(4);
+        file.Write(_header.WrittenSpan);
+        file.Write(_payload.WrittenSpan);
     }
 
     void ThrowIfFaulted()
@@ -230,4 +287,69 @@ public sealed class FileRaftStateStore : IRaftStateStore
         if (value > int.MaxValue) throw new InvalidDataException("Valor fuera de rango.");
         return (int)value;
     }
+
+    static long ReadLong(ref ReadOnlySpan<byte> source)
+    {
+        ulong value = Varint.Read(ref source);
+        if (value > long.MaxValue) throw new InvalidDataException("Valor fuera de rango.");
+        return (long)value;
+    }
+
+    // CRC-32C estandar: semilla y xor final de 0xFFFFFFFF; el instruccion CRC32 procesa bytes en orden little-endian.
+    static uint Crc32C(ReadOnlySpan<byte> data)
+    {
+        uint crc = 0xFFFFFFFF;
+        int i = 0;
+        for (; i + 8 <= data.Length; i += 8) crc = BitOperations.Crc32C(crc, BinaryPrimitives.ReadUInt64LittleEndian(data[i..]));
+        for (; i < data.Length; i++) crc = BitOperations.Crc32C(crc, data[i]);
+        return ~crc;
+    }
+}
+
+public sealed partial class FileRaftStateStore
+{
+    const uint MoveFileReplaceExisting = 0x1;
+    const uint MoveFileWriteThrough = 0x8;
+
+    // Renombrado que sobrevive a un corte: en Windows MOVEFILE_WRITE_THROUGH; en Unix, fsync del directorio tras el rename.
+    static void DurableMove(string source, string destination)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (!MoveFileExW(source, destination, MoveFileReplaceExisting | MoveFileWriteThrough))
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            return;
+        }
+
+        File.Move(source, destination, overwrite: true);
+        SyncDirectory(Path.GetDirectoryName(destination)!);
+    }
+
+    static void SyncDirectory(string directory)
+    {
+        const int OReadOnly = 0;
+        int fd = OpenDirectory(directory, OReadOnly);
+        if (fd < 0) throw new IOException($"No se pudo abrir el directorio {directory} (errno {Marshal.GetLastPInvokeError()}).");
+        try
+        {
+            if (FSync(fd) != 0) throw new IOException($"fsync del directorio {directory} fallo (errno {Marshal.GetLastPInvokeError()}).");
+        }
+        finally
+        {
+            Close(fd);
+        }
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "MoveFileExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool MoveFileExW(string existingFileName, string newFileName, uint flags);
+
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int OpenDirectory(string path, int flags);
+
+    [LibraryImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static partial int FSync(int fd);
+
+    [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static partial int Close(int fd);
 }
