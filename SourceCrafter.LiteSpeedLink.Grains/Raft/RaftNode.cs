@@ -21,8 +21,17 @@ public sealed class RaftNode
     // Lider: instante de la ultima respuesta de cada par en el termino actual (CheckQuorum).
     readonly long[] _lastAck;
 
+    // Lider, por posicion de votante: siguiente indice a enviar y mayor indice confirmado.
+    readonly long[] _next;
+    readonly long[] _match;
+
+    // Reutilizados: calculo del commit y troceo de entries por envio.
+    readonly long[] _matchSorted;
+    readonly List<RaftEntry> _slice = new();
+
     int _votedFor;
     long _electionDeadline;
+    long _lastTick;
 
     // Hasta este instante el nodo sigue a un lider vivo y no concede votos ni pre-votos (stickiness).
     long _leaderContactUntil = long.MinValue;
@@ -72,6 +81,10 @@ public sealed class RaftNode
         _random = random;
         _votes = new sbyte[_voters.Length];
         _lastAck = new long[_voters.Length];
+        _next = new long[_voters.Length];
+        _match = new long[_voters.Length];
+        _matchSorted = new long[_voters.Length];
+        _lastTick = now;
         Log = log;
         Term = persisted.CurrentTerm;
         _votedFor = persisted.VotedFor;
@@ -105,10 +118,33 @@ public sealed class RaftNode
     public long CommitIndex { get; private set; }
     public long AppliedIndex { get; private set; }
 
+    // Lider: mayor indice que el votante confirma tener (el propio LastIndex para si mismo).
+    public long MatchIndexOf(int id)
+    {
+        int i = IndexOf(id);
+        if (i < 0)
+        {
+            throw new ArgumentException("Unknown voter.", nameof(id));
+        }
+
+        return i == _self ? Log.LastIndex : _match[i];
+    }
+
     public void Tick(long now)
     {
+        long gap = now - _lastTick;
+        _lastTick = now;
         if (Role == RaftRole.Leader)
         {
+            // Un lider pausado no pudo enviar latidos: el tiempo de la pausa no cuenta para CheckQuorum.
+            if (gap > _options.HeartbeatIntervalMs)
+            {
+                for (int i = 0; i < _lastAck.Length; i++)
+                {
+                    _lastAck[i] = Math.Min(now, _lastAck[i] + gap);
+                }
+            }
+
             if (!HasQuorumContact(now))
             {
                 BecomeFollower(Term, 0, now);
@@ -215,11 +251,13 @@ public sealed class RaftNode
                 break;
             case RaftMessageType.Snapshot:
                 ContactLeader(message.From, now);
+                HandleSnapshot(message);
                 break;
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
                 if (Role == RaftRole.Leader)
                 {
                     _lastAck[from] = now;
+                    HandleAppendResponse(from, message);
                 }
 
                 break;
@@ -234,7 +272,31 @@ public sealed class RaftNode
         }
 
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Normal, data));
+        MaybeCommit();
+
+        // Solo se envia a los pares sin nada en vuelo; el resto recibe el entry al confirmar el envio anterior.
+        for (int i = 0; i < _voters.Length; i++)
+        {
+            if (i != _self && _next[i] == Log.LastIndex)
+            {
+                SendAppend(i);
+            }
+        }
+
         return true;
+    }
+
+    /// <summary>Compacta el log hasta <paramref name="index"/> (ya aplicado) con el estado serializado del llamador.</summary>
+    public void Compact(long index, ReadOnlyMemory<byte> snapshotData)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(index, AppliedIndex);
+        if (index < Log.FirstIndex)
+        {
+            return;
+        }
+
+        Log.TryTerm(index, out long term);
+        Log.Compact(new RaftSnapshot(index, term, snapshotData));
     }
 
     public void TakeMessages(List<RaftMessage> into)
@@ -256,6 +318,7 @@ public sealed class RaftNode
         AppliedIndex += into.Count - before;
     }
 
+    // Debe drenarse antes de TakeCommitted: los entries comprometidos siguientes parten del snapshot.
     public RaftSnapshot? TakeSnapshotToInstall()
     {
         var snapshot = _snapshotToInstall;
@@ -347,6 +410,13 @@ public sealed class RaftNode
     void HandleAppend(RaftMessage message)
     {
         long match = Log.Append(message.Index, message.LogTerm, message.Entries);
+        if (match >= 0)
+        {
+            // Solo se compromete lo verificado contra el lider (match), nunca un sufijo no verificado.
+            CommitIndex = Math.Max(CommitIndex, Math.Min(message.Commit, match));
+            EndRecovery(message.Commit);
+        }
+
         Send(new RaftMessage
         {
             Type = RaftMessageType.AppendResponse,
@@ -354,9 +424,96 @@ public sealed class RaftNode
             Term = Term,
             Reject = match < 0,
             RejectHint = Log.LastIndex,
-            Index = match < 0 ? 0 : match,
+            // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
+            Index = match < 0 ? message.Index : match,
             Round = message.Round,
         });
+    }
+
+    void HandleSnapshot(RaftMessage message)
+    {
+        if (message.Snapshot is not { } snapshot)
+        {
+            return;
+        }
+
+        // Lo ya comprometido coincide con el lider; solo un snapshot posterior sustituye estado.
+        if (snapshot.LastIndex > CommitIndex)
+        {
+            Log.Restore(snapshot);
+            _snapshotToInstall = snapshot;
+            CommitIndex = AppliedIndex = snapshot.LastIndex;
+        }
+
+        EndRecovery(message.Commit);
+        Send(new RaftMessage
+        {
+            Type = RaftMessageType.SnapshotResponse,
+            To = message.From,
+            Term = Term,
+            Index = snapshot.LastIndex,
+            Round = message.Round,
+        });
+    }
+
+    // El aprendiz termina al alcanzar el commit del lider actual, siempre que ese commit sea de su termino: asi incluye todo lo
+    // comprometido antes de la eleccion.
+    void EndRecovery(long leaderCommit)
+    {
+        if (Recovering && CommitIndex >= leaderCommit && Log.TryTerm(leaderCommit, out long term) && term == Term)
+        {
+            Recovering = false;
+        }
+    }
+
+    void HandleAppendResponse(int peer, RaftMessage message)
+    {
+        if (message.Reject)
+        {
+            // Solo cuenta el rechazo del prev que se enviaria ahora; uno obsoleto o duplicado se ignora.
+            if (message.Index != _next[peer] - 1)
+            {
+                return;
+            }
+
+            _next[peer] = Math.Max(1, Math.Min(_next[peer] - 1, message.RejectHint + 1));
+            SendAppend(peer);
+            return;
+        }
+
+        // Una respuesta obsoleta nunca baja match ni next.
+        if (message.Index > _match[peer])
+        {
+            _match[peer] = message.Index;
+            MaybeCommit();
+        }
+
+        if (message.Index >= _next[peer])
+        {
+            _next[peer] = message.Index + 1;
+            if (_next[peer] <= Log.LastIndex)
+            {
+                SendAppend(peer);
+            }
+        }
+    }
+
+    // Avanza al mayor N que una mayoria (el lider incluido) tiene y cuyo termino es el actual.
+    // Un par en Recovering cuenta desde que su match alcanza el commit que tenia el lider al contactarlo; como solo se evalua
+    // N > CommitIndex, cualquier match >= N ya lo cumple y no hace falta estado aparte.
+    void MaybeCommit()
+    {
+        for (int i = 0; i < _voters.Length; i++)
+        {
+            _matchSorted[i] = i == _self ? Log.LastIndex : _match[i];
+        }
+
+        Array.Sort(_matchSorted);
+        long n = _matchSorted[_voters.Length - _quorum];
+        if (n > CommitIndex && Log.TryTerm(n, out long term) && term == Term)
+        {
+            CommitIndex = n;
+        }
     }
 
     void BecomeFollower(long term, int leader, long now)
@@ -412,7 +569,10 @@ public sealed class RaftNode
         Leader = Id;
         _leaderContactUntil = long.MinValue;
         Array.Fill(_lastAck, now);
+        Array.Fill(_next, Log.LastIndex + 1);
+        Array.Clear(_match);
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Noop, default));
+        MaybeCommit();
         BroadcastHeartbeat(now);
     }
 
@@ -446,9 +606,40 @@ public sealed class RaftNode
         }
     }
 
-    // Latido: Append sin entries con prev (0, 0), que siempre coincide.
-    void SendAppend(int peer) =>
-        Send(new RaftMessage { Type = RaftMessageType.Append, To = _voters[peer], Term = Term, Round = _round });
+    // Append desde next del par (vacio si esta al dia, asi el latido reenvia lo perdido); Snapshot si next ya esta compactado.
+    // Commit lleva el CommitIndex completo: el seguidor solo compromete min(Commit, match) y el aprendiz lo usa para salir de Recovering.
+    void SendAppend(int peer)
+    {
+        long next = _next[peer];
+        if (next < Log.FirstIndex)
+        {
+            Send(new RaftMessage
+            {
+                Type = RaftMessageType.Snapshot,
+                To = _voters[peer],
+                Term = Term,
+                Snapshot = Log.Snapshot,
+                Commit = CommitIndex,
+                Round = _round,
+            });
+            return;
+        }
+
+        Log.TryTerm(next - 1, out long prevTerm);
+        _slice.Clear();
+        Log.Slice(next, _options.MaxEntriesPerAppend, _slice);
+        Send(new RaftMessage
+        {
+            Type = RaftMessageType.Append,
+            To = _voters[peer],
+            Term = Term,
+            LogTerm = prevTerm,
+            Index = next - 1,
+            Entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray(),
+            Commit = CommitIndex,
+            Round = _round,
+        });
+    }
 
     // CheckQuorum: el lider (que cuenta como uno) debe haber oido a una mayoria dentro de ElectionTimeoutMinMs.
     bool HasQuorumContact(long now)

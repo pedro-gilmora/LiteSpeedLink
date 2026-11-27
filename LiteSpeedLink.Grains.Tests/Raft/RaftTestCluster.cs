@@ -21,11 +21,13 @@ public sealed class RaftTestCluster
         Nodes = new RaftNode[size];
         Persisted = new HardState[size];
         Committed = new List<RaftEntry>[size];
+        Installed = new List<RaftSnapshot>[size];
         for (int i = 0; i < size; i++)
         {
             int id = i + 1;
             Persisted[i] = hardState?.Invoke(id) ?? default;
             Committed[i] = new List<RaftEntry>();
+            Installed[i] = new List<RaftSnapshot>();
             Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), Now);
         }
     }
@@ -38,6 +40,9 @@ public sealed class RaftTestCluster
     public RaftNode[] Nodes { get; }
     public HardState[] Persisted { get; }
     public List<RaftEntry>[] Committed { get; }
+
+    // Snapshots que cada nodo pidio instalar (TakeSnapshotToInstall), en orden.
+    public List<RaftSnapshot>[] Installed { get; }
 
     // Se descartan los mensajes desde o hacia estos nodos.
     public HashSet<int> Isolated { get; } = new();
@@ -88,6 +93,14 @@ public sealed class RaftTestCluster
         }
     }
 
+    // Reinicio con perdida de memoria: conserva el estado duro persistido; log, snapshot y estado aplicado se pierden.
+    public RaftNode Restart(int id)
+    {
+        Committed[id - 1] = new List<RaftEntry>();
+        Installed[id - 1] = new List<RaftSnapshot>();
+        return Nodes[id - 1] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[id - 1], new RaftLog(), Now);
+    }
+
     public void Deliver(RaftMessage message)
     {
         _queue.Enqueue(message);
@@ -124,6 +137,13 @@ public sealed class RaftTestCluster
         }
 
         _drain.Clear();
+
+        // El snapshot se instala antes de aplicar los entries que le siguen.
+        if (node.TakeSnapshotToInstall() is { } snapshot)
+        {
+            Installed[node.Id - 1].Add(snapshot);
+        }
+
         node.TakeCommitted(Committed[node.Id - 1]);
     }
 }
