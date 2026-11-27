@@ -480,10 +480,77 @@ public class RaftReplicationTest
         cluster.Run(2000);
 
         sentAt.Should().HaveCount(2);
-        (sentAt[1] - sentAt[0]).Should().BeGreaterThanOrEqualTo(cluster.Options.ElectionTimeoutMinMs);
+        (sentAt[1] - sentAt[0]).Should().BeInRange(
+            cluster.Options.ElectionTimeoutMinMs, cluster.Options.ElectionTimeoutMinMs + cluster.Options.HeartbeatIntervalMs);
         cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.LastIndex.Should().Be(40);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
         cluster.Committed[lagging.Id - 1][^1].Index.Should().Be(leader.CommitIndex);
+    }
+
+    [Fact]
+    public void InstalledSnapshotWithLostResponseResumesWithoutResend()
+    {
+        var cluster = new RaftTestCluster();
+        var (leader, lagging) = LagBehindCompaction(cluster);
+        int snapshots = 0;
+        long sentAt = 0, caughtUpAt = 0;
+        cluster.Drop = m =>
+        {
+            if (m.Type == RaftMessageType.Snapshot && m.To == lagging.Id && ++snapshots == 1)
+            {
+                sentAt = cluster.Now;
+            }
+
+            return m.Type == RaftMessageType.SnapshotResponse && m.From == lagging.Id;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(2000, () =>
+        {
+            if (caughtUpAt == 0 && snapshots > 0 && lagging.CommitIndex == leader.CommitIndex)
+            {
+                caughtUpAt = cluster.Now;
+            }
+        });
+
+        snapshots.Should().Be(1);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.LastIndex.Should().Be(40);
+        caughtUpAt.Should().BePositive();
+        (caughtUpAt - sentAt).Should().BeLessThan(cluster.Options.ElectionTimeoutMinMs);
+        leader.MatchIndexOf(lagging.Id).Should().BeGreaterThanOrEqualTo(40);
+        lagging.CommitIndex.Should().Be(leader.CommitIndex);
+    }
+
+    [Fact]
+    public void NoopBypassesUncommittedLimit()
+    {
+        var cluster = new RaftTestCluster(options: new RaftOptions { MaxUncommittedEntries = 8 });
+        var a = ElectLeader(cluster);
+
+        // B y C reciben 8 entries de A, pero A nunca oye sus acks: quedan sin comprometer en sus logs.
+        cluster.Drop = m => m.Type == RaftMessageType.AppendResponse && m.To == a.Id;
+        for (byte i = 1; i <= 8; i++)
+        {
+            a.Propose(new[] { i }, cluster.Now).Should().BeTrue();
+        }
+
+        cluster.Run(200);
+        foreach (var node in cluster.Nodes.Where(n => n.Id != a.Id))
+        {
+            (node.Log.LastIndex - node.CommitIndex).Should().BeGreaterThanOrEqualTo(8);
+        }
+
+        cluster.Drop = null;
+        cluster.Isolated.Add(a.Id);
+        cluster.Run(5000);
+
+        var b = cluster.Leader!;
+        b.Should().NotBeSameAs(a);
+        var last = Entries(b.Log)[^1];
+        last.Kind.Should().Be(RaftEntryKind.Noop);
+        last.Term.Should().Be(b.Term);
+        b.CommitIndex.Should().Be(last.Index);
+        Payloads(cluster.Committed[b.Id - 1]).Should().Equal(1, 2, 3, 4, 5, 6, 7, 8);
+        b.Propose(new byte[] { 9 }, cluster.Now).Should().BeTrue();
     }
 
     [Fact]

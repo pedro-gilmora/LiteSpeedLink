@@ -618,6 +618,9 @@ public sealed class RaftNode
         {
             _fencedIncarnation[peer] = message.Incarnation;
             FenceMatch(peer);
+
+            // El snapshot en vuelo iba a la encarnacion anterior: la nueva puede recibir uno ya.
+            _snapshotSentAt[peer] = long.MinValue;
         }
 
         // El snapshot en vuelo ya respondio (aceptado o rechazado): el siguiente envio puede volver a ser un Snapshot.
@@ -657,6 +660,14 @@ public sealed class RaftNode
         if (message.Index >= _next[peer])
         {
             _next[peer] = message.Index + 1;
+
+            // Ya al dia respecto a la compactacion (p. ej. snapshot instalado con la respuesta perdida): una compactacion
+            // posterior puede enviarle otro snapshot sin esperar la ventana.
+            if (_next[peer] >= Log.FirstIndex)
+            {
+                _snapshotSentAt[peer] = long.MinValue;
+            }
+
             if (_next[peer] <= Log.LastIndex)
             {
                 SendAppend(peer, now);
