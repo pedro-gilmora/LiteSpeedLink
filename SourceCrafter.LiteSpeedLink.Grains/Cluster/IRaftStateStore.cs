@@ -11,6 +11,7 @@ public interface IRaftStateStore : IAsyncDisposable
 
     HardState Load(int unit, int partition);
 
+    // Lanza InvalidOperationException si rompe la invariante Raft frente a lo staged o durable (ver RaftStateValidation).
     void Stage(int unit, int partition, HardState state);
 
     bool HasStaged { get; }
@@ -28,5 +29,14 @@ internal static class RaftStateValidation
         ArgumentOutOfRangeException.ThrowIfNegative(partition);
         ArgumentOutOfRangeException.ThrowIfNegative(state.CurrentTerm);
         ArgumentOutOfRangeException.ThrowIfNegative(state.VotedFor);
+    }
+
+    // Invariante Raft: el termino no retrocede y, dentro de un termino, un voto emitido no cambia. Llamar con el cerrojo del almacen tomado.
+    public static void CheckSuccessor(Dictionary<(int Unit, int Partition), HardState> staged, Dictionary<(int Unit, int Partition), HardState> durable, int unit, int partition, HardState next)
+    {
+        if (!staged.TryGetValue((unit, partition), out var prev) && !durable.TryGetValue((unit, partition), out prev)) return;
+        if (next.CurrentTerm < prev.CurrentTerm) throw new InvalidOperationException("El termino de Raft no puede retroceder.");
+        if (next.CurrentTerm == prev.CurrentTerm && prev.VotedFor != 0 && next.VotedFor != prev.VotedFor)
+            throw new InvalidOperationException("El voto de un termino ya emitido no puede cambiar.");
     }
 }

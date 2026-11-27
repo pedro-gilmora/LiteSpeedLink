@@ -36,10 +36,10 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
 
     public FileRaftStateStore(string path)
     {
-        _path = Path.GetFullPath(path);
+        _path = LongPathSafe(Path.GetFullPath(path));
         if (File.Exists(_path)) Replay(File.ReadAllBytes(_path));
         Compact();
-        _file = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 0);
+        _file = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.None, bufferSize: 0);
     }
 
     // Flushes que han escrito datos (los commits sin nada staged no cuentan).
@@ -61,6 +61,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
         RaftStateValidation.Validate(unit, partition, state);
         lock (_lock)
         {
+            RaftStateValidation.CheckSuccessor(_staged, _durable, unit, partition, state);
             _staged[(unit, partition)] = state;
             _stageSeq++;
         }
@@ -156,16 +157,32 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
         }
     }
 
-    // Recorre frames completos. El primero corto o con CRC malo (corte, tail a ceros) para la lectura y el resto se descarta;
-    // compactar al abrir reescribe solo el estado aplicado, asi que el tail desaparece del fichero.
+    // Recorre frames completos. Un frame corto o con CRC malo corta la lectura: si tras el hay algun frame valido es corrupcion
+    // en mitad del fichero (un corte no la produce) y se falla; si no, es un tail roto y se descarta al compactar.
     void Replay(ReadOnlySpan<byte> file)
     {
         ReadOnlySpan<byte> source = file;
         while (!source.IsEmpty)
         {
-            if (!TryReadFrame(ref source, out ReadOnlySpan<byte> payload)) return;
+            if (!TryReadFrame(ref source, out ReadOnlySpan<byte> payload))
+            {
+                if (HasFrameAfter(source)) throw new InvalidDataException("Corrupcion en mitad del fichero de estado Raft.");
+                return;
+            }
             ApplyFrame(payload);
         }
+    }
+
+    // ponytail: solo corre al fallar un frame y cuesta un CRC por offset, O(bytes x tamaño de frame) en el open. Tope: un
+    // fichero de decenas de MB con corrupcion temprana tarda segundos. Mejora: CRC de cabecera para rechazar la longitud sin leer el payload.
+    static bool HasFrameAfter(ReadOnlySpan<byte> failed)
+    {
+        for (int i = 1; i < failed.Length; i++)
+        {
+            ReadOnlySpan<byte> candidate = failed[i..];
+            if (TryReadFrame(ref candidate, out _)) return true;
+        }
+        return false;
     }
 
     static bool TryReadFrame(ref ReadOnlySpan<byte> source, out ReadOnlySpan<byte> payload)
@@ -310,6 +327,13 @@ public sealed partial class FileRaftStateStore
 {
     const uint MoveFileReplaceExisting = 0x1;
     const uint MoveFileWriteThrough = 0x8;
+
+    // Windows: sin prefijo, las rutas de mas de 260 caracteres fallan; el margen de 240 deja sitio al temporal ".compact".
+    static string LongPathSafe(string fullPath)
+    {
+        if (!OperatingSystem.IsWindows() || fullPath.Length <= 240 || fullPath.StartsWith(@"\\?\", StringComparison.Ordinal)) return fullPath;
+        return fullPath.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + fullPath[2..] : @"\\?\" + fullPath;
+    }
 
     // Renombrado que sobrevive a un corte: en Windows MOVEFILE_WRITE_THROUGH; en Unix, fsync del directorio tras el rename.
     static void DurableMove(string source, string destination)

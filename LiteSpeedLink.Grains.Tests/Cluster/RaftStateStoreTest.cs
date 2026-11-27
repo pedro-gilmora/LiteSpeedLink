@@ -149,7 +149,11 @@ public class RaftStateStoreTest
             })));
             Task committers = Task.WhenAll(Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
             {
-                while (!stagers.IsCompleted) await store.CommitAsync(CancellationToken.None);
+                while (!stagers.IsCompleted)
+                {
+                    await store.CommitAsync(CancellationToken.None);
+                    await Task.Yield();
+                }
             })));
             await Task.WhenAll(stagers, committers);
 
@@ -209,7 +213,7 @@ public class RaftStateStoreTest
     }
 
     [Fact]
-    public async Task CorruptMiddleFrameStopsReplay()
+    public async Task CorruptMiddleFrameFailsStop()
     {
         using var dir = new TestDirectory();
         long afterFirst;
@@ -224,20 +228,91 @@ public class RaftStateStoreTest
             await store.CommitAsync(CancellationToken.None);
         }
 
-        // Un byte del segundo frame, tras su cabecera (longitud 1 + CRC 4).
+        // Un byte del segundo frame, tras su cabecera (longitud 1 + CRC 4): el tercer frame sigue siendo valido.
         byte[] bytes = File.ReadAllBytes(dir.File);
         bytes[afterFirst + 5] ^= 0xFF;
+        File.WriteAllBytes(dir.File, bytes);
+
+        Action reopen = () => new FileRaftStateStore(dir.File);
+        reopen.Should().Throw<InvalidDataException>();
+
+        // Fallar no toca el fichero: no se compacta ni se descarta nada.
+        new FileInfo(dir.File).Length.Should().Be(bytes.Length);
+    }
+
+    [Fact]
+    public async Task OnlyLastFrameBadOpensAndTruncates()
+    {
+        using var dir = new TestDirectory();
+        await using (var store = new FileRaftStateStore(dir.File))
+        {
+            store.Stage(1, 0, new HardState(1, 1));
+            await store.CommitAsync(CancellationToken.None);
+            store.Stage(1, 1, new HardState(2, 1));
+            await store.CommitAsync(CancellationToken.None);
+            store.Stage(1, 2, new HardState(3, 1));
+            await store.CommitAsync(CancellationToken.None);
+        }
+
+        // El ultimo byte pertenece al ultimo frame: es un tail roto, no corrupcion en mitad del fichero.
+        byte[] bytes = File.ReadAllBytes(dir.File);
+        bytes[^1] ^= 0xFF;
         File.WriteAllBytes(dir.File, bytes);
 
         await using (var reopened = new FileRaftStateStore(dir.File))
         {
             reopened.Load(1, 0).Should().Be(new HardState(1, 1));
-            reopened.Load(1, 1).Should().Be(default(HardState));
+            reopened.Load(1, 1).Should().Be(new HardState(2, 1));
             reopened.Load(1, 2).Should().Be(default(HardState));
         }
 
-        // Compactado desde lo aplicado: un frame con un estado (longitud 1 + CRC 4 + 5 bytes); el tercer frame ya no esta.
-        new FileInfo(dir.File).Length.Should().Be(10);
+        // Compactado: un frame con dos estados (longitud 1 + CRC 4 + 10 bytes).
+        new FileInfo(dir.File).Length.Should().Be(15);
+    }
+
+    [Fact]
+    public async Task StageRejectsTermRegressionAndVoteChange()
+    {
+        var memory = new MemoryRaftStateStore();
+        memory.Stage(1, 0, new HardState(5, 2));
+        Action regress = () => memory.Stage(1, 0, new HardState(4, 2));
+        regress.Should().Throw<InvalidOperationException>();
+        Action changeVote = () => memory.Stage(1, 0, new HardState(5, 3));
+        changeVote.Should().Throw<InvalidOperationException>();
+        // Un voto aun no emitido (0) en el mismo termino si puede fijarse, y un termino mayor puede cambiar el voto.
+        memory.Stage(1, 1, new HardState(5, 0));
+        memory.Stage(1, 1, new HardState(5, 4));
+        memory.Stage(1, 0, new HardState(6, 3));
+        memory.Load(1, 0).Should().Be(new HardState(6, 3));
+
+        using var dir = new TestDirectory();
+        await using var store = new FileRaftStateStore(dir.File);
+        store.Stage(1, 0, new HardState(5, 2));
+        await store.CommitAsync(CancellationToken.None);
+        // Se compara con lo durable cuando no hay nada staged.
+        Action fileRegress = () => store.Stage(1, 0, new HardState(4, 2));
+        fileRegress.Should().Throw<InvalidOperationException>();
+        Action fileChangeVote = () => store.Stage(1, 0, new HardState(5, 3));
+        fileChangeVote.Should().Throw<InvalidOperationException>();
+        store.HasStaged.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task LongPathOpensAndPersists()
+    {
+        using var dir = new TestDirectory();
+        string deep = Path.Combine(dir.Root, new string('d', 120), new string('e', 120));
+        Directory.CreateDirectory(deep);
+        string path = Path.Combine(deep, "raft.state");
+        path.Length.Should().BeGreaterThan(240);
+
+        await using (var store = new FileRaftStateStore(path))
+        {
+            store.Stage(3, 3, new HardState(9, 2));
+            await store.CommitAsync(CancellationToken.None);
+        }
+        await using var reopened = new FileRaftStateStore(path);
+        reopened.Load(3, 3).Should().Be(new HardState(9, 2));
     }
 
     [Fact]

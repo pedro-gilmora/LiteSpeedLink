@@ -27,7 +27,11 @@ public sealed class MemoryRaftStateStore : IRaftStateStore
     public void Stage(int unit, int partition, HardState state)
     {
         RaftStateValidation.Validate(unit, partition, state);
-        lock (_lock) _staged[(unit, partition)] = state;
+        lock (_lock)
+        {
+            RaftStateValidation.CheckSuccessor(_staged, _durable, unit, partition, state);
+            _staged[(unit, partition)] = state;
+        }
     }
 
     public bool HasStaged
