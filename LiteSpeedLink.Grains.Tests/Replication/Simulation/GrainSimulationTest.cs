@@ -42,6 +42,7 @@ public class GrainSimulationTest(ITestOutputHelper output)
         var results = RunSeeds(50, seed => new GrainSimulationSettings(voters, seed, DurationMs: 60_000, FaultsUntilMs: 40_000, LoadUntilMs: 45_000));
         results.Where(r => r.Failure is not null).Select(r => r.Failure).Take(5).Should().BeEmpty();
         results.Where(r => r.LivenessFailure is not null).Select(r => r.LivenessFailure).Take(5).Should().BeEmpty();
+        results.Where((r, k) => r.StatedLimit > 0 && !new GrainSimulationSettings(voters, k + 1).ShortRetention).Should().BeEmpty();
     }
 
     [Fact]

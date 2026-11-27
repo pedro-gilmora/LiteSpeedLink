@@ -335,10 +335,13 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 - **Idle keys**: eviction drops the live object on the leader. The serialized state stays in the partition, so nothing is lost.
   To remove a key's state, an explicit `[Deactivate]` operation does it, or G3 moves it to the store.
 - **Leader and issuing client lost together**: that client's uncommitted inputs are lost.
-- **Dedup retention**: a `(client, key)` dedup record expires after `DedupRetentionMs` of log time without a new entry (default
-  10 min). Log time is the leaders' entry timestamps, not wall clocks. A replay older than that is no longer deduplicated: it is
-  applied again, and a `[Durable]` replay can get its reply without the stored result. The confirmation rule (6.6) keeps a live
-  client clear of it, unless the client is cut off from every ready leader for longer than the retention.
+- **Dedup retention**: a `(client, key)` dedup record expires once `DedupRetentionMs` of log time pass without a new call record for
+  that pair (default 10 min). Log time is the leaders' entry timestamps, not wall clocks. Expiry happens at the next sweep, and sweeps
+  run every `DedupRetentionMs / 4` of log time, so a record lives up to about `1.25 × DedupRetentionMs`. A replay older than that is
+  no longer deduplicated: it is applied again, or a `[Durable]` replay gets its reply without the stored result. The confirmation
+  rule (6.6) keeps a live client clear of it, unless the client is cut off from every ready leader for longer than the retention.
+  Before the generated client (P2c) deserializes a `[Durable]` result, that case needs a distinguishable signal: a `stored` flag on
+  the admission or a dedicated status.
 - **Clocks**: lease safety assumes monotonic clock rates drift by less than `MaxDrift` (for example 1%). Wall-clock
   synchronization is not required.
 - **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).

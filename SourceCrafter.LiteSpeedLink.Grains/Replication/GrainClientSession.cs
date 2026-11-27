@@ -115,14 +115,9 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     // Hay entries sin confirmar: sin respuesta propia, o recibidos por encima del watermark. El host debe repetirlos
     // (RequestConfirm) dentro de DedupRetentionMs/4 de inactividad de la clave: el servidor responde Duplicate con el resultado
     // guardado y el watermark. Si no, la expiracion del dedup re-baselinea por el ack y re-aplica esos seqs.
-    public bool HasUnconfirmed(TKey key)
-    {
-        if (!_channels.TryGetValue(key, out KeyChannel? channel)) return false;
-
-        foreach (Entry entry in channel.Buffer)
-            if (!entry.Received || entry.Request.Seq > channel.Watermark) return true;
-        return false;
-    }
+    // Equivale a un buffer no vacio: tras cada OnReply se descarta el prefijo recibido y cubierto, asi que el primer entry nunca
+    // esta recibido y cubierto a la vez, y Next solo anade entries sin respuesta.
+    public bool HasUnconfirmed(TKey key) => Buffered(key) > 0;
 
     // Añade a `into` los entries que hay que repetir, en orden de seq, con el ack actual: todos si hay repeticion completa,
     // si no solo los marcados por Pending. Un entry se repite si no esta recibido o su seq supera el watermark.

@@ -27,8 +27,9 @@ public sealed record GrainSimulationResult(
 /// estado por clave es (count, hash). Comprueba los invariantes 1-5 de la spec §9 tras cada evento.
 /// <para>
 /// Limite declarado (spec §8): una repeticion mas vieja que DedupRetentionMs ya no se deduplica (se re-ejecuta, o un [Durable]
-/// pierde su resultado guardado). Solo se acepta, contada en StatedLimit, si el registro del par expiro despues de aplicarse ese
-/// seq; el tiempo de log que mide la expiracion se comprueba contra el real. Cualquier otro caso es un fallo.
+/// pierde su resultado guardado). Solo se acepta, contada en StatedLimit, si el registro del par expiro despues de la ultima
+/// ejecucion de ese seq. Cada expiracion de la referencia se valida contra un modelo propio (CheckExpiry) y el tiempo de log que
+/// la mide se comprueba contra el real. Cualquier otro caso es un fallo.
 /// </para>
 /// </summary>
 public sealed class GrainSimulation : IRaftSimulationApp
@@ -62,8 +63,10 @@ public sealed class GrainSimulation : IRaftSimulationApp
     readonly long[,] _frontier = new long[Clients, Keys];
     readonly PartitionState<long, LongCodec> _reference;
 
-    // Por (cliente, clave): tiempo real de la ultima expiracion del registro en la referencia.
+    // Por (cliente, clave): tiempo real de la ultima expiracion del registro en la referencia, y sello del entry del ultimo registro
+    // del par (modelo independiente de LastTouched).
     readonly long[,] _expiredAt = new long[Clients, Keys];
+    readonly long[,] _lastTouchTs = new long[Clients, Keys];
 
     // Tiempo de log frente a tiempo real: minimo de ts - FirstSent * (1 + MaxDrift) sobre el flujo (ver Observe).
     double _logClockFloor = double.MaxValue;
@@ -334,6 +337,11 @@ public sealed class GrainSimulation : IRaftSimulationApp
                     _pendings++;
                 }
 
+                if (!WatermarkCommitted(request.Client, call.Key, admission.Watermark, i + 1))
+                {
+                    return;
+                }
+
                 _sim.Transmit(new Reply(
                     request.Client, i, call.Key, call.Seq, admission.Status, admission.Result, admission.Watermark,
                     admission.LeaderHint, admission.RetryAfterMs));
@@ -417,10 +425,28 @@ public sealed class GrainSimulation : IRaftSimulationApp
                 return;
             }
 
+            if (!WatermarkCommitted(t.Client, t.Key, p.Watermark, node.Id))
+            {
+                return;
+            }
+
             _sim.Mix(p.Ticket);
             _sim.Mix((long)p.Status);
             _sim.Transmit(new Reply(t.Client, i, t.Key, t.Seq, p.Status, p.Result, p.Watermark, p.LeaderHint, p.RetryAfterMs));
         }
+    }
+
+    // Invariante 4 al enviar (la recepcion lo vuelve a comprobar): ningun watermark cubre lo que el flujo canonico no tiene.
+    bool WatermarkCommitted(int client, long key, long watermark, int node)
+    {
+        if (watermark <= _frontier[client, key])
+        {
+            return true;
+        }
+
+        _sim.Fail($"watermark safety: node {node} sent client {client} key {key} watermark {watermark}, committed frontier "
+            + $"{_frontier[client, key]}");
+        return false;
     }
 
     // Un entry nuevo del flujo canonico: invariante 3 (como mucho una vez y pliegue) y sin huecos por (cliente, clave).
@@ -455,10 +481,13 @@ public sealed class GrainSimulation : IRaftSimulationApp
             if (again)
             {
                 string evidence = $"client {c} key {entry.Key} seq {call.Seq} applied at {first.Index} and again at {raft.Index}, "
-                    + $"{entry.Timestamp - first.Timestamp} ms of log time later";
-                if (!ExpiredSince(c, entry.Key, first.AppliedAt))
+                    + $"{entry.Timestamp - first.Timestamp} ms of log time after its first application";
+
+                // Desde la ultima ejecucion: una tercera necesita otra expiracion, no basta la que justifico la segunda.
+                if (!ExpiredSince(c, entry.Key, first.LastAppliedAt))
                 {
-                    _sim.Fail($"at most once: {evidence}" + (known ? $", dedup record holds {watermark}" : "") + ", no expiry in between");
+                    _sim.Fail($"at most once: {evidence}" + (known ? $", dedup record holds {watermark}" : "")
+                        + ", no expiry since its last execution");
                     return;
                 }
 
@@ -504,9 +533,15 @@ public sealed class GrainSimulation : IRaftSimulationApp
             }
 
             stampFloor = Math.Max(stampFloor, _clients[c].FirstSent[(entry.Key, call.Seq)]);
-            if (!again)
+            _lastTouchTs[c, entry.Key] = entry.Timestamp;
+            if (again)
             {
-                _records.Add((c, entry.Key, call.Seq), new Outcome(raft.Index, entry.Timestamp, _sim.Now, call.Failed, call.Result));
+                _records[(c, entry.Key, call.Seq)] = first with { LastAppliedAt = _sim.Now, LastFailed = call.Failed, LastResult = call.Result };
+            }
+            else
+            {
+                _records.Add(
+                    (c, entry.Key, call.Seq), new Outcome(raft.Index, entry.Timestamp, _sim.Now, call.Failed, call.Result, call.Failed, call.Result));
                 _frontier[c, entry.Key] = Math.Max(_frontier[c, entry.Key], call.Seq);
             }
         }
@@ -537,16 +572,47 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
         int before = KnownPairs();
         _reference.Apply(in entry);
-        int expired = before & ~KnownPairs();
-        for (int bit = 0; expired != 0; bit++, expired >>= 1)
+        int after = KnownPairs();
+        if (!CheckExpiry(raft.Index, entry.Timestamp, before, after))
         {
-            if ((expired & 1) != 0)
-            {
-                _expiredAt[bit / Keys, bit % Keys] = _sim.Now;
-            }
+            return;
         }
 
         _observed++;
+    }
+
+    // Modelo de expiracion independiente de PartitionState: el ultimo toque de un par es el sello del entry de su ultimo registro.
+    // Un par expira solo si entry.Timestamp - toque > R (R = DedupRetentionMs); y como el barrido corre en el primer entry con
+    // ts - ultimoBarrido >= R/4 (sellos no decrecientes), un par con entry.Timestamp - toque > R + R/4 ya tiene que haber caido.
+    // Con la retencion por defecto (600 s) nada puede expirar en 60 s.
+    bool CheckExpiry(long index, long timestamp, int before, int after)
+    {
+        long retention = _options.DedupRetentionMs;
+        for (int bit = 0; bit < Clients * Keys; bit++)
+        {
+            int c = bit / Keys, key = bit % Keys;
+            bool was = (before & (1 << bit)) != 0, still = (after & (1 << bit)) != 0;
+            long idle = timestamp - _lastTouchTs[c, key];
+            if (was && !still)
+            {
+                if (!_s.ShortRetention || idle <= retention)
+                {
+                    _sim.Fail($"premature expiry: entry {index} (ts {timestamp}) dropped client {c} key {key}, last touched at "
+                        + $"{_lastTouchTs[c, key]} ({idle} ms of log time, retention {retention} ms)");
+                    return false;
+                }
+
+                _expiredAt[c, key] = _sim.Now;
+            }
+            else if (still && idle > retention + retention / 4)
+            {
+                _sim.Fail($"late expiry: entry {index} (ts {timestamp}) kept client {c} key {key}, last touched at "
+                    + $"{_lastTouchTs[c, key]} ({idle} ms of log time, retention {retention} ms)");
+                return false;
+            }
+        }
+
+        return true;
     }
 
     int KnownPairs()
@@ -566,9 +632,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
         return mask;
     }
 
-    // Limite declarado (spec §8): el registro del par expiro despues de aplicarse el seq, asi que la repeticion es mas vieja que
-    // DedupRetentionMs de tiempo de log (y la comprobacion del reloj de log impide que ese tiempo adelante al real).
-    bool ExpiredSince(int c, long key, long appliedAt) => _expiredAt[c, key] >= appliedAt;
+    // Limite declarado (spec §8): el registro del par expiro (comprobado contra el modelo de CheckExpiry) despues de la ultima
+    // ejecucion del seq, asi que la repeticion es mas vieja que DedupRetentionMs de tiempo de log, que no adelanta al real.
+    bool ExpiredSince(int c, long key, long lastAppliedAt) => _expiredAt[c, key] >= lastAppliedAt;
 
     string Expiry(int c, long key) =>
         $", pair expired at t={_expiredAt[c, key]}ms (retention {_options.DedupRetentionMs} ms)";
@@ -751,15 +817,18 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
             if (client.Durable.Contains(slot))
             {
-                // Invariante 5 (resultados estables): un durable solo responde desde el entry comprometido.
+                // Invariante 5 (resultados estables): un durable responde con el resultado de una ejecucion del flujo: la primera, o la
+                // ultima si una re-ejecucion del limite declarado (ya contada) la sustituyo.
                 _durableReplies++;
-                if (!_records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored)
-                    || stored.Failed != failed || !stored.Result.Span.SequenceEqual(reply.Result.Span))
+                bool found = _records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored);
+                if (!found || (!Same(stored.Failed, stored.Result) && !Same(stored.LastFailed, stored.LastResult)))
                 {
                     string evidence = $"client {client.Index} key {reply.Key} seq {reply.Seq} received durable {reply.Status} "
                         + $"{Convert.ToHexString(reply.Result.Span)}, the stream holds "
-                        + (stored.Index == 0 ? "nothing" : $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}");
-                    if (stored.Index == 0 || !ExpiredSince(client.Index, reply.Key, stored.AppliedAt))
+                        + (found ? $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}" : "nothing");
+
+                    // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima.
+                    if (!found || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
                     {
                         _sim.Fail(evidence);
                         return;
@@ -767,6 +836,8 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
                     AcceptStatedLimit($"lost durable result: {evidence}" + Expiry(client.Index, reply.Key));
                 }
+
+                bool Same(bool storedFailed, ReadOnlyMemory<byte> result) => storedFailed == failed && result.Span.SequenceEqual(reply.Result.Span);
             }
             else if (failed && !reply.Result.Span.SequenceEqual(ErrorOf(client.Id, reply.Seq)))
             {
@@ -858,8 +929,10 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
     readonly record struct HostTicket(int Client, long Key, long Seq, bool Durable, long StartTerm);
 
-    // AppliedAt: tiempo real de la primera aplicacion en el flujo canonico.
-    readonly record struct Outcome(long Index, long Timestamp, long AppliedAt, bool Failed, ReadOnlyMemory<byte> Result);
+    // Primera ejecucion en el flujo canonico (Index, Timestamp, Failed, Result) y la ultima, que puede ser una re-ejecucion del
+    // limite declarado (LastAppliedAt en tiempo real, LastFailed, LastResult).
+    readonly record struct Outcome(
+        long Index, long Timestamp, long LastAppliedAt, bool Failed, ReadOnlyMemory<byte> Result, bool LastFailed, ReadOnlyMemory<byte> LastResult);
 
     sealed record Pump(int Client);
 

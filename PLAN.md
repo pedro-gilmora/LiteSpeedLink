@@ -1194,13 +1194,13 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
   - Simulacion (`Replication/Simulation/GrainSimulation`): compone `RaftSimulation` mediante `IRaftSimulationApp` (carga, pasos 3-5 del drenaje, eventos propios y vivacidad); P2a no cambia (mismos hashes de traza en 160 ejecuciones antes y despues). Una `PartitionMachine` por nodo conducida segun su contrato; 3 clientes en hosts que no caen, con la misma red (retardo, perdida, duplicados); 8 claves, ~30 % durables; handler determinista con estado (count, hash) y ~2 % de fallos por hash(cliente, seq); relojes con origenes hasta 1e9 ms aparte; en una de cada tres semillas `DedupRetentionMs = 5000` y huecos de inactividad mas largos. Invariantes tras cada evento:
     1. publicacion: Ok/Failed solo con `HasLease(now)` del `now` de la publicacion y en el termino de inicio, mas los cinco de P2a;
     2. flujo canonico de `KeyEntry` prefijo-consistente entre nodos;
-    3. como mucho una vez por (cliente, clave, seq), sin huecos por par, (count, hash) de cada replica igual al pliegue del flujo, dedup de la replica en cabeza igual a un `PartitionState` de referencia (tambien tras instalar snapshot) y tiempo de log nunca por delante del real (detecta un error de base de tiempo en el primer cambio de lider);
+    3. como mucho una vez por (cliente, clave, seq), sin huecos por par, (count, hash) de cada replica igual al pliegue del flujo, dedup de la replica en cabeza igual a un `PartitionState` de referencia (tambien tras instalar snapshot), cada expiracion de la referencia validada contra un modelo propio (expira solo con mas de `R` de tiempo de log sin registro del par y siempre antes de `1,25 R`; con la retencion por defecto, nunca) y tiempo de log nunca por delante del real (detecta un error de base de tiempo en el primer cambio de lider);
     4. todo watermark recibido <= frontera comprometida;
     5. vivacidad: todo seq emitido aplicado, buffers vacios y resultados durables iguales a los guardados.
-    - `GrainSafetyHoldsAcrossSeeds` (3 y 5 votantes, 60 s simulados): 300 semillas por defecto; 3000 una vez sin fallos (27 s y 38 s).
+    - `GrainSafetyHoldsAcrossSeeds` (3 y 5 votantes, 60 s simulados): 300 semillas por defecto; 3000 una vez sin fallos (27 s y 37 s).
     - `GrainLivenessAfterHealing` (semillas 1-50, 3 y 5 votantes): fallos hasta 40 s, carga hasta 45 s, comprobacion a 60 s.
     - `GrainSeedsAreReproducible`. Ejecucion por defecto de P2a + P2b: ~11 s (todo Grains.Tests ~19 s).
-  - Limite declarado (spec §8): una repeticion mas vieja que `DedupRetentionMs` ya no se deduplica (se re-ejecuta, o un durable responde sin su resultado). La simulacion solo lo acepta si el registro del par expiro despues de aplicarse ese seq, lo cuenta (`StatedLimit`) y comprueba que solo ocurre con la retencion corta: en 3000 semillas, 16 (5 votantes) y 51 (3 votantes), siempre con un cliente sin lider listo alcanzable mas de 5 s.
+  - Limite declarado (spec §8): una repeticion mas vieja que `DedupRetentionMs` ya no se deduplica (se re-ejecuta, o un durable responde sin su resultado). La simulacion solo lo acepta si el registro del par expiro (expiracion validada contra el modelo propio) despues de la ultima ejecucion de ese seq, lo cuenta (`StatedLimit`) y comprueba que solo ocurre con la retencion corta: en 3000 semillas, 377 eventos en 51 semillas (3 votantes) y 62 en 16 (5 votantes). En los ejemplos trazados (3v/5, 3v/1274, 5v/2465) el cliente no alcanzo ningun lider listo durante mas de 5 s.
   - Defectos hallados por la simulacion, corregidos con prueba unitaria:
     - Confirmacion del cliente: `HasUncovered` no incluia los entries sin respuesta (perdida) que el watermark ya cubria, que caducaban antes del siguiente intento (semillas 2 y 20). Ahora `HasUnconfirmed`.
     - Frontera de dedup: tras expirar, una repeticion vieja recreaba el registro por debajo del ack del cliente y el par quedaba bloqueado en Parked/Retry/Pending (semillas 95 y 2474). Ahora la frontera es max(tentativa, ClientAck) en la admision y `Apply` exige `Seq == max(Applied, ClientAck) + 1`.
@@ -1208,7 +1208,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
   - Aplazado:
     - P2c: un cliente que nunca hace ack hace crecer su lista de resultados hasta expirar (frontera de confianza).
     - P2c: los canales por clave de `GrainClientSession` nunca se borran (continuidad de seq); acotarlos.
-    - P2c: un durable repetido tras expirar su registro responde Ok sin resultado; valorar un estado explicito.
+    - P2c: un durable repetido tras expirar su registro responde Ok sin resultado; antes de que el cliente generado deserialice el resultado hace falta una senal distinguible (indicador `stored` en la admision o un estado propio).
     - Aparcados: busqueda lineal, y `ParkedAt` no se reinicia (tras grabar el predecesor, un hueco posterior puede expirar enseguida).
     - Los dos borrados de `_snapshotSentAt` (encarnacion nueva y puesta al dia) no tienen prueba propia (solo afectan a la latencia).
     - `InvalidFlagBytesThrow`: el caso `badHasState` no aisla la comprobacion.
