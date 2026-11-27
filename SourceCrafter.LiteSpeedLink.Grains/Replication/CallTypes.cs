@@ -1,6 +1,6 @@
 namespace SourceCrafter.LiteSpeedLink.Replication;
 
-public enum CallStatus : byte { Ok, Failed, NotLeader, Electing, Retry, Pending }
+public enum CallStatus : byte { Ok, Failed, NotLeader, Electing, Retry, Pending, Expired }
 
 public enum AdmissionKind : byte { Execute, Duplicate, Parked, Rejected }
 
