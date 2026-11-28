@@ -19,6 +19,8 @@
 		<Compile Include="..\LiteSpeedLink.Benchmarks\HarnessConfig.cs" Link="HarnessConfig.cs" />
 		<!-- Certificados del cluster replicado (TLS mutuo), creados en ejecucion como en Grains.Tests. -->
 		<Compile Include="..\LiteSpeedLink.Tests\TestCertificates.cs" Link="TestCertificates.cs" />
+		<!-- Scripts oficiales de Orleans v10.4.2 (src/AdoNet) para su almacen ADO.NET en PostgreSQL; el banco los aplica si faltan. -->
+		<EmbeddedResource Include="sql\*.sql" LogicalName="%(Filename)%(Extension)" />
 	</ItemGroup>
 
 	<!-- Grains replicados (ReplicatedComparisonBenchmarks): el parcial de grains se activa como haria el props de su paquete. -->
@@ -30,6 +32,8 @@
 		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Network\SourceCrafter.LiteSpeedLink.Grains.Network.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 	</ItemGroup>
 
@@ -38,6 +42,11 @@
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
 		<PackageReference Include="Microsoft.Orleans.Server" Version="10.4.2" />
 		<PackageReference Include="Microsoft.Orleans.Client" Version="10.4.2" />
+		<!-- Paridad (A-F): TLS mutuo y almacenes oficiales de Orleans; Npgsql la misma que el almacen Postgres de LSL. -->
+		<PackageReference Include="Microsoft.Orleans.Connections.Security" Version="10.4.2" />
+		<PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
+		<PackageReference Include="Microsoft.Orleans.Persistence.AdoNet" Version="10.4.2" />
+		<PackageReference Include="Npgsql" Version="10.0.3" />
 		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 	</ItemGroup>

@@ -16,7 +16,7 @@ namespace LiteSpeedLink.Benchmarks.Orleans;
 /// (<see cref="OrleansSilos.Tune"/>: <c>ProbeTimeout</c> 1 s, <c>NumMissedProbesLimit</c> 2), para no comparar solo valores por defecto.</item>
 /// </list>
 /// </summary>
-public static class FailoverScenario
+public static partial class FailoverScenario
 {
     public static async Task RunAsync(int runs, bool lslOnly = false)
     {
@@ -61,7 +61,7 @@ public static class FailoverScenario
             + $"Orleans tuned {Median(tuned):F0} ms [{string.Join(", ", tuned.Select(v => v.ToString("F0")))}]");
     }
 
-    static double Median(List<double> values)
+    internal static double Median(List<double> values)
     {
         var sorted = values.Order().ToList();
         return sorted.Count % 2 == 1 ? sorted[sorted.Count / 2] : (sorted[sorted.Count / 2 - 1] + sorted[sorted.Count / 2]) / 2;
@@ -136,7 +136,7 @@ public static class FailoverScenario
 
     // Carga ligera: un bucle secuencial sobre 7 claves distintas de la sondeada (sus fallos se ignoran). Tras 500 ms se mata el host y se
     // repite la llamada a la clave sondeada hasta el primer Ok; el tiempo cuenta desde el inicio de la muerte.
-    static async Task<double> MeasureAsync(Func<long, Task> light, Func<Task> kill, Func<Task> call)
+    internal static async Task<double> MeasureAsync(Func<long, Task> light, Func<Task> kill, Func<Task> call)
     {
         using var stop = new CancellationTokenSource();
         Task load = Task.Run(async () =>

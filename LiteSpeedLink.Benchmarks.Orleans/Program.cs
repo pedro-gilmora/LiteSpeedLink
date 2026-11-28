@@ -6,9 +6,18 @@ using LiteSpeedLink.Benchmarks.Orleans;
 // --failover [runs] [lsl]: tiempo de failover LSL replicado frente a Orleans de 2 silos, por defecto y afinado (mediana; 5 por defecto;
 // lsl: solo LSL). --silo: proceso hijo de --failover.
 // --probe [rounds]: filas LSL replicadas fuera de BDN (us y B por llamada, mediana; 9 por defecto) para medir antes y despues de un cambio.
+// --parity-failover [runs] [series...]: failover de la paridad A-F (FailoverScenario.Parity.cs); --parity-silo, --parity-lsl-host y
+// --parity-replicated-host: sus procesos hijos. --check-parity: como --check, solo la paridad.
 // El resto va a BenchmarkDotNet.
-if (args.Contains("--check"))
+if (args.Contains("--check") || args.Contains("--check-parity"))
 {
+    foreach (ParityBenchmarks p in new ParityBenchmarks[] { new ParityA_OneHost(), new ParityB_OneHostMtls(), new ParityD_ThreeHostsMtls(), new ParityE_Redis(), new ParityE_Postgres() })
+    {
+        await p.CheckAsync();
+        Console.WriteLine($"OK: {p.GetType().Name}");
+    }
+
+    if (args.Contains("--check-parity")) return 0;
     var b = new OrleansComparisonBenchmarks();
     await b.Setup();
     await b.Cleanup();
@@ -25,6 +34,22 @@ if (args is ["--silo", var siloPort, var gatewayPort, var primaryPort, ..])
     return 0;
 }
 
+switch (args.FirstOrDefault())
+{
+    case "--parity-silo":
+        await OrleansParityCluster.RunSiloAsync(args);
+        return 0;
+    case "--parity-lsl-host":
+        await LslParityCluster.RunHostAsync(args);
+        return 0;
+    case "--parity-replicated-host":
+        await FailoverScenario.RunReplicatedHostAsync(args);
+        return 0;
+    case "--parity-failover":
+        await FailoverScenario.RunParityAsync(args.Length > 1 && int.TryParse(args[1], out int runs) ? runs : 5, [.. args.Skip(1).Where(a => !int.TryParse(a, out _))]);
+        return 0;
+}
+
 if (args.Length > 0 && args[0] == "--probe")
 {
     await Probe.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 9);
@@ -38,6 +63,7 @@ if (args.Length > 0 && args[0] == "--failover")
 }
 
 var rest = args.Where(a => a != "--fast").ToArray();
-BenchmarkSwitcher.FromTypes([typeof(OrleansComparisonBenchmarks), typeof(ReplicatedComparisonBenchmarks)])
+BenchmarkSwitcher.FromTypes([typeof(OrleansComparisonBenchmarks), typeof(ReplicatedComparisonBenchmarks), typeof(ParityA_OneHost), typeof(ParityB_OneHostMtls),
+        typeof(ParityD_ThreeHostsMtls), typeof(ParityE_Redis), typeof(ParityE_Postgres)])
     .Run(rest.Length == 0 ? ["--filter", "*"] : rest, args.Contains("--fast") ? HarnessConfig.Fast : HarnessConfig.Instance);
 return 0;
