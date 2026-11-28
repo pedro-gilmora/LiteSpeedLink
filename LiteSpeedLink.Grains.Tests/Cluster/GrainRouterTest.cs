@@ -222,6 +222,32 @@ public class GrainRouterTest
     }
 
     [Fact]
+    public async Task StaleHintToALostHostIsNotFollowed()
+    {
+        // Tras matar al lider, los seguidores siguen apuntandolo hasta que vence su timeout de eleccion. Seguir esa pista reconectaba con
+        // el host caido (en Windows un connect rechazado tarda ~2 s; un host sin RST, hasta el plazo del intento).
+        int dead = Ranks[0], next = Ranks[1];
+        int down = 0, stale = 0;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            if (Volatile.Read(ref down) == 0) return host == dead ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: dead + 1);
+            if (host == dead) throw new IOException("host down");
+            // Cuatro respuestas con la pista vieja; despues next gana la eleccion.
+            if (Interlocked.Increment(ref stale) <= 4) return Reply(CallStatus.NotLeader, hint: dead + 1);
+            return host == next ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: next + 1);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector);
+
+        await router.CallAsync(1, false, Encode(1), default);
+        Volatile.Write(ref down, 1);
+        Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Where(s => s.Seq == 2).Count(s => s.Host == dead).Should().Be(1, "a host lost moments ago is not retried on a stale leader hint");
+        router.CachedLeader(0).Should().Be(next);
+    }
+
+    [Fact]
     public async Task SingleTimeoutReplaysOnlyThatKey()
     {
         const int partitions = 16;

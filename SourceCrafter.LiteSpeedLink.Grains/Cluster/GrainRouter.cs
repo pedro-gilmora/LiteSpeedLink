@@ -336,7 +336,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     state.Misses = 0;
                     // Hint = el propio host: lider recien elegido aun sin lease; se espera y se repite en el mismo host.
                     int electingHint = HostOf(reply.LeaderHint);
-                    if (electingHint >= 0) partition.Leader = electingHint;
+                    if (electingHint >= 0 && !Suspect(electingHint)) partition.Leader = electingHint;
                     else Forget(partition, host);
                     holdMs = Hold(state, retryAfterMs);
                     countReplay = true;
@@ -344,7 +344,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.NotLeader when current:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     int hint = HostOf(reply.LeaderHint);
-                    if (hint >= 0 && hint != host) partition.Leader = hint;
+                    // Una pista hacia un host recien perdido es vieja (el que responde aun no supo de su caida): no se sigue mientras
+                    // es sospechoso, como hace TargetOf; reconectar con un host caido cuesta hasta el plazo del intento.
+                    if (hint >= 0 && hint != host && !Suspect(hint)) partition.Leader = hint;
                     else Forget(partition, host);
                     holdMs = Redirect(state, countFailover: true);
                     countReplay = true;
@@ -591,6 +593,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
 
     // Hint de nodo Raft (indice + 1, 0 = desconocido) a indice de host, o -1.
     int HostOf(int hint) => hint > 0 && hint <= _topology.Count ? hint - 1 : -1;
+
+    // Perdida de conexion hace menos de AttemptTimeoutMs y sin respuesta suya desde entonces. Bajo _gate.
+    bool Suspect(int host) => _suspectUntil[host] > Now;
 
     // Un evento por cambio de lider conocido a otro conocido, con lo repetido desde que se perdio el anterior.
     static GrainFailover? CheckFailover(PartitionState partition)
