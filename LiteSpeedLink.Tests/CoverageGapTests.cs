@@ -473,28 +473,116 @@ public partial class ServersTest
         await serving.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    /// <summary>
+    /// Respuestas de handlers asincronos (fuera del lote del lector): las que terminan mientras sale un envio esperan en la cola y salen
+    /// juntas en el siguiente, no con un envio cada una. Tramas integras (tamanos de 1, 2 y 4 bytes de longitud, algunas de mas de 32 KB).
+    /// </summary>
+    [Fact]
+    public async Task TestHostBatchesAsyncResponses()
+    {
+        const int Count = 200;
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new SyncSendStream();
+        var serving = Server.ServePipeAsync(input.Reader, System.IO.Pipelines.PipeWriter.Create(wire), new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            int id = ctx.Get<int>();
+            await Task.Yield();
+            return await ctx.ReturnAsync(AsyncPayload(id));
+        }), default);
+
+        await input.Writer.WriteAsync(Enumerable.Range(1, Count).SelectMany(id => TestFrames.Request(id, 0, MemoryPack.MemoryPackSerializer.Serialize(id))).ToArray());
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (wire.Frames < Count && DateTime.UtcNow < deadline) await Task.Delay(5);
+
+        var buffer = new ReadOnlySequence<byte>(wire.Sent());
+        var seen = new HashSet<int>();
+        while (Framing.TryReadFrame(ref buffer, out int id, out var content))
+        {
+            Framing.ReadStatus(content).Should().Be(ResponseStatus.Success);
+            MemoryPack.MemoryPackSerializer.Deserialize<string>(content.Slice(Framing.StatusSize).ToArray()).Should().Be(AsyncPayload(id));
+            seen.Add(id).Should().BeTrue();
+        }
+
+        buffer.Length.Should().Be(0);
+        seen.Should().BeEquivalentTo(Enumerable.Range(1, Count));
+        // Cada flush escribe un segmento por write (~4 KB): se cuentan los flushes.
+        wire.Flushes.Should().BeLessThan(Count / 4);
+
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private static string AsyncPayload(int id) => new string((char)('a' + id % 26), id % 25 == 0 ? 40_000 : id * 37 % 300) + id;
+
+    /// <summary>El cliente cierra con respuestas aun en curso (en cola o con el flush diferido): salen todas antes de cerrar.</summary>
+    [Fact]
+    public async Task TestHostSendsPendingResponsesBeforeClosing()
+    {
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new SyncSendStream();
+        var serving = Server.ServePipeAsync(input.Reader, System.IO.Pipelines.PipeWriter.Create(wire), new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            await Task.Delay(20);
+            return await ctx.ReturnAsync(1);
+        }), default);
+
+        await input.Writer.WriteAsync(Enumerable.Range(1, 50).SelectMany(id => TestFrames.Request(id, 0, [])).ToArray());
+        await input.Writer.CompleteAsync();
+
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+        wire.Frames.Should().Be(50);
+    }
+
+    /// <summary>Conexion caida con respuestas asincronas pendientes: se descartan, el servicio termina sin excepcion y sin handlers colgados.</summary>
+    [Fact]
+    public async Task TestHostDropsPendingResponsesOnBrokenConnection()
+    {
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new SyncSendStream { Broken = true };
+        var serving = Server.ServePipeAsync(input.Reader, System.IO.Pipelines.PipeWriter.Create(wire), new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            await Task.Yield();
+            return await ctx.ReturnAsync(1);
+        }), default);
+
+        await input.Writer.WriteAsync(Enumerable.Range(1, 100).SelectMany(id => TestFrames.Request(id, 0, [])).ToArray());
+        await input.Writer.CompleteAsync();
+
+        // Lo pendiente del writer vuelve a fallar al completarlo: IOException, la senal de conexion caida que ya atrapan los transportes.
+        try { await serving.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (IOException) { }
+
+        serving.IsCompleted.Should().BeTrue();
+        wire.Frames.Should().Be(0);
+    }
+
     /// <summary>Envio que termina en linea y tarda (~1 ms), como un send de socket: sin el, todo flush seria asincrono y ya agruparia.</summary>
     private sealed class SyncSendStream : Stream
     {
         private readonly MemoryStream _sent = new();
-        public int Writes;
+        public int Writes, Flushes;
+        public bool Broken;
+
+        public byte[] Sent()
+        {
+            lock (_sent) return _sent.ToArray();
+        }
 
         public int Frames
         {
             get
             {
-                lock (_sent)
-                {
-                    var buffer = new ReadOnlySequence<byte>(_sent.ToArray());
-                    int frames = 0;
-                    while (Framing.TryReadFrame(ref buffer, out _)) frames++;
-                    return frames;
-                }
+                var buffer = new ReadOnlySequence<byte>(Sent());
+                int frames = 0;
+                while (Framing.TryReadFrame(ref buffer, out _)) frames++;
+                return frames;
             }
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (Broken) return ValueTask.FromException(new IOException("Connection reset."));
             Thread.Sleep(1);
             lock (_sent) _sent.Write(buffer.Span);
             Interlocked.Increment(ref Writes);
@@ -502,7 +590,11 @@ public partial class ServersTest
         }
 
         public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
-        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Flushes);
+            return Task.CompletedTask;
+        }
         public override void Flush() { }
         public override bool CanRead => false;
         public override bool CanSeek => false;

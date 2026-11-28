@@ -54,7 +54,8 @@ public class OrleansComparisonBenchmarks
         await CleanupOrleans();
     }
 
-    [GlobalSetup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline)])]
+    [GlobalSetup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline),
+        nameof(Lsl_UnaryAsync), nameof(Lsl_UnaryAsync_x100)])]
     public async Task SetupLsl()
     {
         _lslHost = LslBenchHost.Start(0);
@@ -72,6 +73,8 @@ public class OrleansComparisonBenchmarks
         await Lsl_Unary_x100();
         await Lsl_Unary_x100_PerRead();
         await Lsl_Unary_x100_Inline().ConfigureAwait(ConfigureAwaitOptions.ForceYielding);   // fuera del lector de la conexion Inline
+        await Lsl_UnaryAsync();
+        await Lsl_UnaryAsync_x100();
     }
 
     [GlobalSetup(Targets = [nameof(Orleans_Unary), nameof(Orleans_Stream), nameof(Orleans_Unary_x100)])]
@@ -101,7 +104,8 @@ public class OrleansComparisonBenchmarks
         await Orleans_Unary_x100();
     }
 
-    [GlobalCleanup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline)])]
+    [GlobalCleanup(Targets = [nameof(Lsl_Unary), nameof(Lsl_Stream), nameof(Lsl_Unary_x100), nameof(Lsl_Unary_x100_PerRead), nameof(Lsl_Unary_x100_Inline),
+        nameof(Lsl_UnaryAsync), nameof(Lsl_UnaryAsync_x100)])]
     public async Task CleanupLsl()
     {
         await _lslClient.DisposeAsync();
@@ -165,6 +169,18 @@ public class OrleansComparisonBenchmarks
         return All(await Task.WhenAll(calls));
     }
 
+    /// <summary>Handler que termina asincrono (como uno con BD/HTTP): su respuesta sale fuera del bucle de lectura del host.</summary>
+    [Benchmark, BenchmarkCategory("UnaryAsync")]
+    public async Task<int> Lsl_UnaryAsync() => Sum(await _lsl.AddLaterAsync(1, 2));
+
+    [Benchmark, BenchmarkCategory("UnaryAsync_x100")]
+    public async Task<int> Lsl_UnaryAsync_x100()
+    {
+        var calls = new Task<int>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lsl.AddLaterAsync(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
     [Benchmark, BenchmarkCategory("Unary_x100")]
     public async Task<int> Orleans_Unary_x100()
     {
@@ -198,12 +214,20 @@ public class OrleansComparisonBenchmarks
 public interface IBench : IServiceUnit
 {
     int Add(int a, int b);
+    ValueTask<int> AddLater(int a, int b);
     IAsyncEnumerable<int> Range(int count);
 }
 
 public sealed class BenchHandler : IBench
 {
     public int Add(int a, int b) => a + b;
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<int> AddLater(int a, int b)
+    {
+        await Task.Yield();
+        return a + b;
+    }
 
     public async IAsyncEnumerable<int> Range(int count)
     {
