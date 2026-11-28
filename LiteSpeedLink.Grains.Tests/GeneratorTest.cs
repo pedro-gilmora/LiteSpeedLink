@@ -81,6 +81,10 @@ public class GeneratorTest
         var peek = Handler(r.Host, "Peek");
         Assert.Contains(".EnterAsync(id, this,", peek);
         Assert.Contains("false,", peek);
+
+        // Sin Storage: ni activacion persistente ni archivo .persistence.
+        Assert.DoesNotContain("_Activate", r.Host);
+        Assert.DoesNotContain(r.Sources.Keys, k => k.Contains(".persistence", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -652,4 +656,122 @@ public class GeneratorTest
         NoErrors(r);
         AssertStartAnchors(r.Host);
     }
+
+    // ---- Persistentes (Orleans parity): Replicas = 1 con [Grain(Storage)] e IPersistentGrain<TState>. ----
+
+    const string PackableState = """
+        // Sin el generador de MemoryPack en el arnes: la implementacion que el emitiria, a mano.
+        [MemoryPackable]
+        public partial class CounterState : IMemoryPackable<CounterState>
+        {
+            public long Value;
+
+            static void IMemoryPackFormatterRegister.RegisterFormatter() { }
+
+            static void IMemoryPackable<CounterState>.Serialize<TBufferWriter>(ref MemoryPackWriter<TBufferWriter> writer, scoped ref CounterState? value) =>
+                writer.WriteUnmanaged(value!.Value);
+
+            static void IMemoryPackable<CounterState>.Deserialize(ref MemoryPackReader reader, scoped ref CounterState? value) =>
+                value = new() { Value = reader.ReadUnmanaged<long>() };
+        }
+        """;
+
+    static string Persistent(
+        string grain = "[Grain(Storage = \"store\")]",
+        string contractGrain = "",
+        string stateType = "CounterState",
+        bool persistent = true,
+        string storage = "[Singleton<IGrainStorage, MemoryGrainStorage>(\"store\")]",
+        string extra = "") => $$"""
+        using MemoryPack;
+        using SourceCrafter.DependencyInjection.Attributes;
+        using SourceCrafter.LiteSpeedLink;
+
+        namespace Probe;
+
+        {{contractGrain}}
+        public interface ICounter : IServiceUnit
+        {
+            ValueTask<long> Add([GrainKey] long id, int n);
+            [Interleave] long Peek([GrainKey] long id);
+        }
+
+        {{grain}}
+        public sealed class Counter : ICounter{{(persistent ? ", IPersistentGrain<" + stateType + ">" : "")}}
+        {
+            public IPersistentState<{{stateType}}> State { get; set; } = null!;
+            public async ValueTask<long> Add(long id, int n) { await State.WriteStateAsync(); return n; }
+            public long Peek(long id) => 0;
+        }
+
+        {{PackableState}}
+
+        {{extra}}
+
+        {{TcpHost}}
+        [ServiceProvider(exportTransients: true)]
+        [Transient<ICounter, Counter>]
+        {{storage}}
+        public partial class Host;
+        """;
+
+    static void RejectedPersistent(string source, string id)
+    {
+        var r = Run(source);
+
+        Assert.True(r.HasDiagnostic(id), id + " expected:\n" + string.Join("\n", r.All));
+        Assert.DoesNotContain("__grains_", r.Host);
+        Assert.DoesNotContain(r.Sources.Keys, k => k.Contains(".persistence", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("[Grain(Storage = \"store\")]", "")]
+    [InlineData("[Grain]", "[Grain(Storage = \"store\")]")]
+    [InlineData("", "[Grain(Storage = \"store\")]")]
+    public void PersistentGrainReadsItsStateBeforeTheFirstCall(string grain, string contractGrain)
+    {
+        var r = Run(Persistent(grain: grain, contractGrain: contractGrain));
+
+        NoErrors(r);
+
+        // Exclusiva y entrelazada pasan por la activacion: el estado se lee antes de la primera llamada.
+        foreach (var (op, exclusive) in new[] { ("Add", "true"), ("Peek", "false") })
+            Assert.Contains(".EnterAsync(id, this, static __h => __h.Counter, static (__h, __k, __g) => __h.__grains_Counter_Activate(__k, __g), " + exclusive + ",",
+                Handler(r.Host, op));
+
+        var file = Generated(r, "Host.persistence");
+        Assert.Contains("private readonly struct __grains_Counter_Key : global::SourceCrafter.LiteSpeedLink.Replication.IKeyCodec<long>", file);
+        Assert.Contains("private readonly struct __grains_Counter_State : global::SourceCrafter.LiteSpeedLink.Grains.Cluster.IStateCodec<global::Probe.CounterState>", file);
+        Assert.Contains("private global::SourceCrafter.LiteSpeedLink.PersistentState __grains_Counter_Activate(long key, global::Probe.ICounter grain)", file);
+        // El almacen es el miembro del contenedor de la clave "store" (resuelto en compilacion); la unidad, el nombre del contrato.
+        Assert.Matches(@"new global::SourceCrafter\.LiteSpeedLink\.PersistentState<global::Probe\.CounterState, __grains_Counter_State>\(\w+, ""Probe\.ICounter"", __key\.WrittenMemory\);", file);
+        Assert.Contains("((global::SourceCrafter.LiteSpeedLink.IPersistentGrain<global::Probe.CounterState>)grain).State = __state;", file);
+    }
+
+    [Fact]
+    public void StorageOnReplicatedReportsLSLGR021()
+    {
+        RejectedReplicated(Replicated(grain: "[Grain(Replicas = 3, Partitions = 16, Storage = \"store\")]"), "LSLGR021", contract: false);
+        RejectedReplicated(Replicated(classGrain: "[Grain(Storage = \"store\")]"), "LSLGR021", contract: false);
+    }
+
+    [Fact]
+    public void StorageWithoutIPersistentGrainReportsLSLGR022() => RejectedPersistent(Persistent(persistent: false), "LSLGR022");
+
+    [Fact]
+    public void IPersistentGrainWithoutStorageReportsLSLGR022() => RejectedPersistent(Persistent(grain: "[Grain]"), "LSLGR022");
+
+    [Fact]
+    public void StateNotPackableReportsLSLGR023() => RejectedPersistent(Persistent(stateType: "PlainState", extra: "public sealed class PlainState;"), "LSLGR023");
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("[Singleton<IGrainStorage, MemoryGrainStorage>(\"other\")]")]
+    [InlineData("[Transient<IGrainStorage, MemoryGrainStorage>(\"store\")]")]
+    [InlineData("[Singleton<IGrainStorage, MemoryGrainStorage>]")]
+    public void UnregisteredStorageReportsLSLGR024(string storage) => RejectedPersistent(Persistent(storage: storage), "LSLGR024");
+
+    [Fact]
+    public void EmptyStorageNameReportsLSLGR024() =>
+        RejectedPersistent(Persistent(grain: "[Grain(Storage = \"\")]", storage: "[Singleton<IGrainStorage, MemoryGrainStorage>]"), "LSLGR024");
 }

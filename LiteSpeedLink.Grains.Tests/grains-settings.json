@@ -8,5 +8,9 @@
       { "Address": "node-b:5000" },
       { "Address": "[::1]:5002", "Zone": "c" }
     ]
+  },
+  "GrainStorage": {
+    "Redis": { "ConnectionString": "localhost:6379", "KeyPrefix": "app:grains" },
+    "Postgres": { "ConnectionString": "Host=localhost;Username=bench;Password=bench;Database=orleans", "Table": "lsl_grain_state" }
   }
 }

@@ -50,6 +50,33 @@ internal static class Wire
     public static string Identifier(string name) => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
 
     /// <summary>
+    /// <c>IStateCodec</c> del estado de un grain (replicado o persistente): MemoryPack decidido en compilacion, sin reflexion.
+    /// </summary>
+    public static void StateCodec(StringBuilder code, string name, string state) => code.Append($$"""
+
+            private readonly struct {{name}} : global::SourceCrafter.LiteSpeedLink.Grains.Cluster.IStateCodec<{{state}}>
+            {
+                public static {{state}} Create() => new();
+
+                public static void Write({{BufferWriter}} writer, {{state}} state)
+                {
+                    using var __s = {{WriterPool}}.Rent(null);
+                    var __w = new {{Writer}}<{{BufferWriter}}>(ref writer, __s);
+                    __w.WritePackable(state);
+                    __w.Flush();
+                }
+
+                public static {{state}} Read(global::System.ReadOnlySpan<byte> source)
+                {
+                    using var __s = {{ReaderPool}}.Rent(null);
+                    var __r = new {{Reader}}(source, __s);
+                    return __r.ReadPackable<{{state}}>()!;
+                }
+            }
+
+        """);
+
+    /// <summary>
     /// <c>IKeyCodec</c> de la clave: sus bytes de MemoryPack, que ademas deciden la particion (hash estable). Host y cliente lo generan
     /// igual desde el mismo contrato.
     /// </summary>

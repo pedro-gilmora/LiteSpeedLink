@@ -18,6 +18,8 @@ internal sealed class GrainModel
     private const string InterleaveAttribute = "SourceCrafter.LiteSpeedLink.InterleaveAttribute";
     private const string DurableAttribute = "SourceCrafter.LiteSpeedLink.DurableAttribute";
     private const string GrainState = "SourceCrafter.LiteSpeedLink.IGrainState<TState>";
+    private const string PersistentGrain = "SourceCrafter.LiteSpeedLink.IPersistentGrain<TState>";
+    private const string GrainStorage = "global::SourceCrafter.LiteSpeedLink.IGrainStorage";
     private const string ServiceUnit = "SourceCrafter.LiteSpeedLink.IServiceUnit";
     private const string CancellationToken = "System.Threading.CancellationToken";
     internal const string NetworkNode = "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsNode";
@@ -88,6 +90,20 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor UnitIdCollision = new("LSLGR020", "Grain unit id collision",
         "Replicated grain contracts '{0}' and '{1}' hash to the same unit id ({2}) in '{3}': rename one of them.", Category, DiagnosticSeverity.Error, true);
 
+    private static readonly DiagnosticDescriptor ReplicatedStorage = new("LSLGR021", "Storage on a replicated grain unit",
+        "Grain unit '{0}' sets Storage but is replicated (Replicas = {1}): replicated grains keep their state in the cluster, not in an IGrainStorage.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor PersistentMismatch = new("LSLGR022", "Storage and IPersistentGrain<TState> go together",
+        "Grain '{0}' must both set Storage on its [Grain] and implement IPersistentGrain<TState> exactly once, or do neither.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor BadPersistentState = new("LSLGR023", "Invalid persistent grain state",
+        "The state type '{1}' of persistent grain '{0}' must be [MemoryPackable] with a parameterless constructor.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor StorageMissing = new("LSLGR024", "Grain storage not registered",
+        "Grain unit '{0}' uses Storage = \"{1}\": the host container must register exactly one Singleton IGrainStorage with key \"{1}\", resolved synchronously (for example [Singleton<IGrainStorage, MemoryGrainStorage>(\"{1}\")]).",
+        Category, DiagnosticSeverity.Error, true);
+
     private GrainModel(string unitName, string field, string grainFullName, string memberCall) =>
         (UnitName, Field, GrainFullName, MemberCall, Alias) = (unitName, field, grainFullName, memberCall, unitName);
 
@@ -133,6 +149,14 @@ internal sealed class GrainModel
 
     public string StateFullName { get; private set; } = "";
 
+    /// <summary>Clave del <c>IGrainStorage</c> de un grain persistente (<c>[Grain(Storage)]</c>, solo <c>Replicas = 1</c>), o null.</summary>
+    public string? Storage { get; private set; }
+
+    public bool IsPersistent => Storage is not null && !IsReplicated;
+
+    /// <summary>Host: acceso del contenedor al <c>IGrainStorage</c> de <see cref="Storage"/> (<c>Member</c> o <c>Member()</c>).</summary>
+    public string StorageCall { get; private set; } = "";
+
     /// <summary>Host: como se libera la instancia por llamada de un grain replicado (0 nada, 1 Dispose, 2 DisposeAsync).</summary>
     public int Disposal { get; private set; }
 
@@ -153,8 +177,9 @@ internal sealed class GrainModel
     public static bool IsDurable(IMethodSymbol m) => Has(m, DurableAttribute);
 
     /// <summary>El modelo de la unidad del host, o <see langword="null"/> si ni su implementacion ni su contrato llevan <c>[Grain]</c>.</summary>
-    public static GrainModel? Create(ITypeSymbol contract, in ServiceDescriptor service, Compilation compilation)
+    public static GrainModel? Create(ITypeSymbol contract, in ServiceDescriptor service, in ContainerDescriptor container)
     {
+        var compilation = container.Compilation;
         var classGrain = service.Implementation.Symbol is { } impl ? Grain(impl) : null;
         var contractGrain = Grain(contract);
 
@@ -192,8 +217,59 @@ internal sealed class GrainModel
             model.ReadState(service.Implementation.Symbol, unitLocation);
         }
 
+        // Storage: el de la clase si lo pone; si no, el del contrato.
+        model.Storage = StorageOf(classGrain) ?? StorageOf(contractGrain);
+
+        if (model.IsReplicated)
+        {
+            if (model.Storage is not null)
+                model.Diagnostics.Add(Diagnostic.Create(ReplicatedStorage, unitLocation, name, model.Replicas));
+        }
+        else
+            model.ReadPersistence(service.Implementation.Symbol, unitLocation, container.Services);
+
         return model;
     }
+
+    private static string? StorageOf(AttributeData? grain) =>
+        grain?.NamedArguments.FirstOrDefault(a => a.Key == "Storage").Value.Value as string;
+
+    /// <summary>Grain persistente: Storage e <c>IPersistentGrain&lt;TState&gt;</c> juntos (LSLGR022), su estado (LSLGR023) y su almacen (LSLGR024).</summary>
+    private void ReadPersistence(ITypeSymbol? impl, Location? unitLocation, System.Collections.Immutable.ImmutableArray<ServiceDescriptor> services)
+    {
+        var states = impl?.AllInterfaces.Where(i => i.OriginalDefinition.ToDisplayString() == PersistentGrain).ToArray() ?? [];
+
+        if (Storage is null)
+        {
+            if (states.Length > 0) Diagnostics.Add(Diagnostic.Create(PersistentMismatch, unitLocation, UnitName));
+            return;
+        }
+
+        if (states.Length != 1)
+        {
+            Diagnostics.Add(Diagnostic.Create(PersistentMismatch, unitLocation, UnitName));
+            return;
+        }
+
+        var state = states[0].TypeArguments[0];
+        StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+        if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)
+            Diagnostics.Add(Diagnostic.Create(BadPersistentState, unitLocation, UnitName, state.ToDisplayString()));
+
+        // Decidido en compilacion: el miembro del contenedor que resuelve el almacen; un transient abriria uno por activacion.
+        var storages = services.Where(s => s.Export.FullName == GrainStorage && s.Key == Storage).ToArray();
+
+        if (Storage.Length == 0 || storages is not [{ Lifetime: LslLifetime.Singleton, AsyncKind: LslAsyncKind.None, MemberName: { } member } storage])
+            Diagnostics.Add(Diagnostic.Create(StorageMissing, unitLocation, UnitName, Storage));
+        else
+            StorageCall = member + (storage.MemberIsMethodShaped ? "()" : "");
+    }
+
+    private static bool Creatable(ITypeSymbol state) =>
+        state.IsValueType
+        || state is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false } named
+            && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal);
 
     /// <summary>
     /// Cliente: el modelo del contrato si es una unidad replicada valida (solo reglas del contrato), o <see langword="null"/>. Nunca cae
@@ -397,11 +473,7 @@ internal sealed class GrainModel
         var state = states[0].TypeArguments[0];
         StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
-        var creatable = state.IsValueType
-            || state is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false } named
-                && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal);
-
-        if (!creatable || Wire.KindOf(state) is not Wire.Kind.Packable)
+        if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)
             Diagnostics.Add(Diagnostic.Create(BadState, unitLocation, UnitName, state.ToDisplayString()));
 
         Disposal = impl!.AllInterfaces.Any(i => i.ToDisplayString() == "System.IAsyncDisposable") ? 2

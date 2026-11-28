@@ -34,6 +34,103 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
             : WaitTurnAsync(activation, wait, key);
     }
 
+    /// <summary>
+    /// Entrada de un grain persistente: antes de la primera llamada de cada activacion (exclusiva o entrelazada) se liga el estado con
+    /// <paramref name="activate"/> y se lee una sola vez; ninguna llamada entra hasta que termina la lectura. Si la lectura falla, o el
+    /// estado queda en conflicto de etag, la activacion se desaloja y la siguiente llamada crea otra que vuelve a leer (como Orleans).
+    /// </summary>
+    public ValueTask<GrainTurn<TGrain>> EnterAsync<THost>(TKey key, THost host, Func<THost, TGrain> create,
+        Func<THost, TKey, TGrain, PersistentState> activate, bool exclusive, CancellationToken token)
+    {
+        var activation = Acquire(key, host, create);
+
+        if (Volatile.Read(ref activation.Loading) is not { IsCompletedSuccessfully: true } || activation.Doomed)
+            return ActivateAsync(key, host, create, activate, exclusive, token, activation, null);
+
+        if (!exclusive) return new(new GrainTurn<TGrain>(activation, false));
+
+        var wait = activation.Turn.WaitAsync(_turnTimeoutMs, token);
+
+        return wait.IsCompletedSuccessfully && wait.Result && !activation.Doomed
+            ? new(new GrainTurn<TGrain>(activation, true))
+            : ActivateAsync(key, host, create, activate, exclusive, token, activation, wait);
+    }
+
+    // Espera la lectura (o la lanza) y, si es exclusiva, el turno; una activacion desalojada se cambia por otra. wait: el turno ya pedido.
+    async ValueTask<GrainTurn<TGrain>> ActivateAsync<THost>(TKey key, THost host, Func<THost, TGrain> create,
+        Func<THost, TKey, TGrain, PersistentState> activate, bool exclusive, CancellationToken token, GrainActivation<TGrain> activation, Task<bool>? wait)
+    {
+        while (true)
+        {
+            try
+            {
+                if (wait is null)
+                {
+                    await Load(key, host, activate, activation).WaitAsync(token).ConfigureAwait(false);
+
+                    if (!activation.Doomed)
+                    {
+                        if (!exclusive) return new GrainTurn<TGrain>(activation, false);
+
+                        wait = activation.Turn.WaitAsync(_turnTimeoutMs, token);
+                    }
+                }
+
+                if (wait is not null)
+                {
+                    if (!await wait.ConfigureAwait(false)) throw new TimeoutException($"Grain '{key}': turn not acquired within {_turnTimeoutMs} ms.");
+
+                    wait = null;
+
+                    if (!activation.Doomed) return new GrainTurn<TGrain>(activation, true);
+
+                    activation.Turn.Release();
+                }
+            }
+            catch
+            {
+                activation.Leave();
+                throw;
+            }
+
+            // Desalojada (conflicto de etag): fuera de la tabla, se suelta la referencia y la llamada sigue en una activacion nueva.
+            _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+            activation.Leave();
+            activation = Acquire(key, host, create);
+        }
+    }
+
+    // Una lectura por activacion, compartida por todas las llamadas que llegan antes de que termine; no depende del token de ninguna.
+    Task Load<THost>(TKey key, THost host, Func<THost, TKey, TGrain, PersistentState> activate, GrainActivation<TGrain> activation)
+    {
+        if (Volatile.Read(ref activation.Loading) is { } loading) return loading;
+
+        TaskCompletionSource loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        if (Interlocked.CompareExchange(ref activation.Loading, loaded.Task, null) is { } other) return other;
+
+        _ = ReadAsync(key, host, activate, activation, loaded);
+        return loaded.Task;
+    }
+
+    async Task ReadAsync<THost>(TKey key, THost host, Func<THost, TKey, TGrain, PersistentState> activate, GrainActivation<TGrain> activation,
+        TaskCompletionSource loaded)
+    {
+        try
+        {
+            var state = activation.State = activate(host, key, activation.Grain);
+            await state.ReadStateAsync().ConfigureAwait(false);
+            loaded.SetResult();
+        }
+        catch (Exception e)
+        {
+            // Todas las llamadas que esperaban la lectura fallan con ella; la siguiente crea otra activacion.
+            activation.Failed = true;
+            _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+            loaded.SetException(e);
+        }
+    }
+
     async ValueTask<GrainTurn<TGrain>> WaitTurnAsync(GrainActivation<TGrain> activation, Task<bool> wait, TKey key)
     {
         bool acquired;
@@ -69,7 +166,7 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
                 if (_activations.TryAdd(key, fresh)) return Live(key, fresh);
 
                 // Otro llamador inserto primero: la instancia creada no se publica, se libera.
-                DisposeDetached(fresh.Grain);
+                GrainActivation<TGrain>.DisposeDetached(fresh.Grain);
                 continue;
             }
 
@@ -90,7 +187,7 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
         if (Interlocked.Decrement(ref activation.Refs) == 0 && Interlocked.CompareExchange(ref activation.Refs, -1, 0) == 0)
         {
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
-            DisposeDetached(activation.Grain);
+            GrainActivation<TGrain>.DisposeDetached(activation.Grain);
         }
 
         throw new ObjectDisposedException(GetType().FullName);
@@ -105,12 +202,21 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
 
         foreach (var (key, activation) in _activations)
         {
-            if (now - Volatile.Read(ref activation.LastUsed) <= _idleTimeoutMs
-                || Interlocked.CompareExchange(ref activation.Refs, -1, 0) != 0)
+            // Una desalojada (estado en conflicto o lectura fallida) sale sin esperar al plazo ocioso; si ya se libero (-1), solo se quita.
+            var doomed = activation.Doomed;
+
+            if (!doomed && now - Volatile.Read(ref activation.LastUsed) <= _idleTimeoutMs) continue;
+
+            if (Interlocked.CompareExchange(ref activation.Refs, -1, 0) != 0)
+            {
+                if (doomed && Volatile.Read(ref activation.Refs) == -1)
+                    _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+
                 continue;
+            }
 
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
-            DisposeDetached(activation.Grain);
+            GrainActivation<TGrain>.DisposeDetached(activation.Grain);
             evicted++;
         }
 
@@ -154,23 +260,6 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
 
     int Remaining(long deadline) =>
         _turnTimeoutMs == Timeout.Infinite ? Timeout.Infinite : (int)Math.Max(0, deadline - Environment.TickCount64);
-
-    static void DisposeDetached(TGrain grain)
-    {
-        try
-        {
-            if (grain is IAsyncDisposable asyncDisposable) _ = Observe(asyncDisposable.DisposeAsync());
-            else (grain as IDisposable)?.Dispose();
-        }
-        catch
-        {
-        }
-
-        static async Task Observe(ValueTask disposal)
-        {
-            try { await disposal.ConfigureAwait(false); } catch { }
-        }
-    }
 }
 
 public readonly struct GrainTurn<TGrain> : IDisposable
@@ -190,7 +279,7 @@ public readonly struct GrainTurn<TGrain> : IDisposable
     {
         Volatile.Write(ref _activation.LastUsed, Environment.TickCount64);
         if (_exclusive) _activation.Turn.Release();
-        Interlocked.Decrement(ref _activation.Refs);
+        _activation.Leave();
     }
 }
 
@@ -200,4 +289,34 @@ sealed class GrainActivation<TGrain>(TGrain grain)
     public readonly SemaphoreSlim Turn = new(1, 1);
     public int Refs;
     public long LastUsed = Environment.TickCount64;
+
+    // Solo grains persistentes: estado ligado y su lectura, una por activacion; Failed si la lectura fallo.
+    public PersistentState? State;
+    public Task? Loading;
+    public volatile bool Failed;
+
+    public bool Doomed => Failed || State is { Stale: true };
+
+    // Suelta una referencia; la ultima de una activacion desalojada libera la instancia (quien mueve Refs de 0 a -1).
+    public void Leave()
+    {
+        if (Interlocked.Decrement(ref Refs) == 0 && Doomed && Interlocked.CompareExchange(ref Refs, -1, 0) == 0) DisposeDetached(Grain);
+    }
+
+    public static void DisposeDetached(TGrain grain)
+    {
+        try
+        {
+            if (grain is IAsyncDisposable asyncDisposable) _ = Observe(asyncDisposable.DisposeAsync());
+            else (grain as IDisposable)?.Dispose();
+        }
+        catch
+        {
+        }
+
+        static async Task Observe(ValueTask disposal)
+        {
+            try { await disposal.ConfigureAwait(false); } catch { }
+        }
+    }
 }

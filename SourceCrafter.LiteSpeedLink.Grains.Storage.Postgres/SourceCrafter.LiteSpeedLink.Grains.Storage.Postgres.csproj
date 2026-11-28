@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\Package.props" />
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<LangVersion>latest</LangVersion>
+		<Configurations>Debug;Release;DEBUG_SG</Configurations>
+		<IsTrimmable>true</IsTrimmable>
+		<IsAotCompatible>true</IsAotCompatible>
+		<Description>LiteSpeedLink grains: persistent grain state in PostgreSQL (Npgsql), one table with an etag compare on every update.</Description>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Npgsql" Version="10.0.3" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
+	</ItemGroup>
+
+</Project>

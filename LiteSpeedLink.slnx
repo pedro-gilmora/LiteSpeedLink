@@ -73,6 +73,8 @@
     <Project Path="SourceCrafter.LiteSpeedLink.Core/SourceCrafter.LiteSpeedLink.Core.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Grains/SourceCrafter.LiteSpeedLink.Grains.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Grains.Network/SourceCrafter.LiteSpeedLink.Grains.Network.csproj" />
+    <Project Path="SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres/SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres.csproj" />
+    <Project Path="SourceCrafter.LiteSpeedLink.Grains.Storage.Redis/SourceCrafter.LiteSpeedLink.Grains.Storage.Redis.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Partial.Grains/SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Kestrel/SourceCrafter.LiteSpeedLink.Kestrel.csproj" />
     <Project Path="SourceCrafter.LiteSpeedLink.Hosting/SourceCrafter.LiteSpeedLink.Hosting.csproj" />

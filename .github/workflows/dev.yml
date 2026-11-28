@@ -169,6 +169,8 @@ jobs:
           SourceCrafter.LiteSpeedLink.Hosting/SourceCrafter.LiteSpeedLink.Hosting.csproj \
           SourceCrafter.LiteSpeedLink.Grains/SourceCrafter.LiteSpeedLink.Grains.csproj \
           SourceCrafter.LiteSpeedLink.Grains.Network/SourceCrafter.LiteSpeedLink.Grains.Network.csproj \
+          SourceCrafter.LiteSpeedLink.Grains.Storage.Redis/SourceCrafter.LiteSpeedLink.Grains.Storage.Redis.csproj \
+          SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres/SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres.csproj \
           SourceCrafter.LiteSpeedLink.ClientGenerator/SourceCrafter.LiteSpeedLink.ClientGenerator.csproj \
           SourceCrafter.LiteSpeedLink.ServerGenerator/SourceCrafter.LiteSpeedLink.ServerGenerator.csproj
         do

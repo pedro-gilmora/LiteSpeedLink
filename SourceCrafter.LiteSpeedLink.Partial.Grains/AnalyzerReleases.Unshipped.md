@@ -25,3 +25,7 @@ LSLGR017 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grains need t
 LSLGR018 | SourceCrafter.LiteSpeedLink.Grains | Error | Replication declared on the grain class
 LSLGR019 | SourceCrafter.LiteSpeedLink.Grains | Error | Client of an invalid grain contract
 LSLGR020 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain unit id collision
+LSLGR021 | SourceCrafter.LiteSpeedLink.Grains | Error | Storage on a replicated grain unit
+LSLGR022 | SourceCrafter.LiteSpeedLink.Grains | Error | Storage and IPersistentGrain<TState> go together
+LSLGR023 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid persistent grain state
+LSLGR024 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain storage not registered

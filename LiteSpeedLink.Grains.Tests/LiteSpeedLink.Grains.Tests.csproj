@@ -20,6 +20,8 @@
 		</PackageReference>
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Network\SourceCrafter.LiteSpeedLink.Grains.Network.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres.csproj" />
 	</ItemGroup>
 
 	<!--

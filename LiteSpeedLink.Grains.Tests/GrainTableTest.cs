@@ -1,5 +1,7 @@
 using FluentAssertions;
 
+using LiteSpeedLink.Grains.Tests.Persistence;
+
 using SourceCrafter.LiteSpeedLink;
 
 namespace LiteSpeedLink.Grains.Tests;
@@ -231,6 +233,92 @@ public class GrainTableTest
         var enter = async () => { using var _ = await Enter(table, 1); };
 
         await enter.Should().ThrowAsync<ObjectDisposedException>();
+        table.Count.Should().Be(0);
+    }
+
+    /// <summary>Almacen en memoria que cuenta las lecturas y puede retenerlas o fallarlas.</summary>
+    sealed class GatedStorage : IGrainStorage
+    {
+        readonly MemoryGrainStorage _inner = new();
+        public readonly TaskCompletionSource ReadStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? Gate;
+        public int Reads, FailReads;
+
+        public async ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
+        {
+            Interlocked.Increment(ref Reads);
+            ReadStarted.TrySetResult();
+
+            if (Gate is { } gate) await gate.Task;
+            if (Interlocked.Decrement(ref FailReads) >= 0) throw new IOException("store down");
+
+            return await _inner.ReadAsync(unit, key);
+        }
+
+        public ValueTask<string> WriteAsync(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, string? etag) => _inner.WriteAsync(unit, key, state, etag);
+
+        public ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag) => _inner.ClearAsync(unit, key, etag);
+    }
+
+    [Fact]
+    public async Task PersistentStateIsReadOnceBeforeAnyCall()
+    {
+        await using var table = new GrainTable<long, Account>(900_000, 30_000);
+        var storage = new GatedStorage { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await storage.WriteAsync("unit", BitConverter.GetBytes(1L), BitConverter.GetBytes(42L), null);
+
+        var exclusive = Account.Enter(table, storage, "unit", 1).AsTask();
+        var interleaved = Account.Enter(table, storage, "unit", 1, exclusive: false).AsTask();
+        await storage.ReadStarted.Task.WaitAsync(Wait);
+        await Task.Delay(50);
+
+        // Ni la entrelazada entra antes de que el estado este leido, y despues no espera al turno de la exclusiva.
+        exclusive.IsCompleted.Should().BeFalse();
+        interleaved.IsCompleted.Should().BeFalse();
+
+        storage.Gate.SetResult();
+        using var first = await exclusive.WaitAsync(Wait);
+        using var second = await interleaved.WaitAsync(Wait);
+
+        first.Grain.Should().BeSameAs(second.Grain);
+        first.Grain.State.State.Value.Should().Be(42);
+        storage.Reads.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task FailedReadEvictsAndTheNextCallReadsAgain()
+    {
+        await using var table = new GrainTable<long, Account>(900_000, 30_000);
+        var storage = new GatedStorage { FailReads = 1 };
+        await storage.WriteAsync("unit", BitConverter.GetBytes(1L), BitConverter.GetBytes(42L), null);
+
+        var failed = async () => { using var _ = await Account.Enter(table, storage, "unit", 1); };
+        await failed.Should().ThrowAsync<IOException>();
+        table.Count.Should().Be(0);
+
+        using var next = await Account.Enter(table, storage, "unit", 1);
+        next.Grain.State.State.Value.Should().Be(42);
+        storage.Reads.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ConflictedActivationIsRemovedWhenNoCallComesBack()
+    {
+        await using var table = new GrainTable<long, Account>(900_000, 30_000);
+        var storage = new MemoryGrainStorage();
+        Account grain;
+
+        using (var turn = await Account.Enter(table, storage, "unit", 1))
+        {
+            grain = turn.Grain;
+            await storage.WriteAsync("unit", BitConverter.GetBytes(1L), BitConverter.GetBytes(1L), null);
+            await turn.Invoking(t => t.Grain.State.WriteStateAsync().AsTask()).Should().ThrowAsync<GrainStateConflictException>();
+        }
+
+        grain.Disposed.Should().BeTrue();
+
+        // Sin esperar al plazo ocioso: la entrada desalojada sale en la siguiente pasada del temporizador.
+        table.EvictIdle();
         table.Count.Should().Be(0);
     }
 }

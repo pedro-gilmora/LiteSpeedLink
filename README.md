@@ -373,7 +373,31 @@ partial class CounterHost;
 - **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) fails on the host. The caller gets `InvalidOperationException("Execution failed on …")` whose message contains "turn not acquired within … ms", not `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
 - **Eviction:** an instance idle for `IdleTimeoutMs` on `[Grain]` (default 15 min) is disposed and its in-memory state is lost.
 - **Shutdown:** disposing the host rejects new grain calls and waits for the running ones (up to `TurnTimeoutMs`) before disposing each instance.
-- **Scope (P1):** single host, no replication or persistence. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md).
+- **Persistent state** (like Orleans `IPersistentState<T>`): `[Grain(Storage = "name")]` plus `IPersistentGrain<TState>` on the class; the host container registers a `Singleton` `IGrainStorage` with that key. The state is read before the first call of each activation, and the grain saves it with `State.WriteStateAsync()`. A write with a stale etag (another activation of the same key wrote first) throws `GrainStateConflictException`; the activation is evicted and the next call rereads. Stores: `MemoryGrainStorage`, `SourceCrafter.LiteSpeedLink.Grains.Storage.Redis` and `...Storage.Postgres`.
+
+```csharp
+[MemoryPackable] public sealed partial class WalletState { public long Balance { get; set; } }
+
+[Grain(Storage = "wallets")]
+public sealed class Wallet : IWallet, IPersistentGrain<WalletState>
+{
+	public IPersistentState<WalletState> State { get; set; } = null!;
+
+	public async ValueTask<long> Deposit(long id, long amount)
+	{
+		State.State.Balance += amount;
+		await State.WriteStateAsync();
+		return State.State.Balance;
+	}
+}
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual), ServiceProvider(exportTransients: true), Transient<IWallet, Wallet>]
+[JsonConfiguration, JsonSetting<RedisGrainStorageOptions>("Grains:Redis")]
+[Singleton<IGrainStorage, RedisGrainStorage>("wallets")]
+partial class WalletHost;
+```
+
+- **Scope:** single host for `Replicas = 1` (multi-host placement is the next step of the parity plan); replicated grains (`Replicas = 3`) keep their state in the cluster instead. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md), [Orleans parity plan](docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md).
 
 ## Benchmarks
 
