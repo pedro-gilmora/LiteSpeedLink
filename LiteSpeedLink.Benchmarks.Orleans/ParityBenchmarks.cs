@@ -296,12 +296,43 @@ public static class ParityStoreSetup
         switch (store)
         {
             case ParityStore.Redis:
-                ParityRedisStore.Inner = new RedisGrainStorage(new() { ConnectionString = Redis, KeyPrefix = "lsl:parity" });
+                ParityRedisStore.Inner = Traced(new RedisGrainStorage(new() { ConnectionString = Redis, KeyPrefix = "lsl:parity" }));
                 break;
             case ParityStore.Postgres:
-                ParityPgStore.Inner = new PostgresGrainStorage(new() { ConnectionString = Postgres, Table = "lsl_parity_state" });
+                ParityPgStore.Inner = Traced(new PostgresGrainStorage(new() { ConnectionString = Postgres, Table = "lsl_parity_state" }));
                 break;
         }
+    }
+
+    // FAILOVER_TRACE=1 (solo el failover): cada operacion del almacen de mas de 50 ms, para explicar un tiempo.
+    static SourceCrafter.LiteSpeedLink.IGrainStorage Traced(SourceCrafter.LiteSpeedLink.IGrainStorage store)
+        => Environment.GetEnvironmentVariable("FAILOVER_TRACE") == "1" ? new TracingStore(store) : store;
+
+    sealed class TracingStore(SourceCrafter.LiteSpeedLink.IGrainStorage inner) : SourceCrafter.LiteSpeedLink.IGrainStorage, IAsyncDisposable
+    {
+        public async ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
+        {
+            long start = Stopwatch.GetTimestamp();
+            try { return await inner.ReadAsync(unit, key); }
+            finally { Report("read", start); }
+        }
+
+        public async ValueTask<string> WriteAsync(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, string? etag)
+        {
+            long start = Stopwatch.GetTimestamp();
+            try { return await inner.WriteAsync(unit, key, state, etag); }
+            finally { Report("write", start); }
+        }
+
+        public ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag) => inner.ClearAsync(unit, key, etag);
+
+        static void Report(string what, long start)
+        {
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+            if (elapsed.TotalMilliseconds > 50) Console.WriteLine($"  store {what} took {elapsed.TotalMilliseconds:F0} ms");
+        }
+
+        public ValueTask DisposeAsync() => inner is IAsyncDisposable d ? d.DisposeAsync() : default;
     }
 
     public static async ValueTask CloseLslAsync()

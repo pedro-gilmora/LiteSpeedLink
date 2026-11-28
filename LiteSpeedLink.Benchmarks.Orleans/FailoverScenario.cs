@@ -138,33 +138,41 @@ public static partial class FailoverScenario
     // repite la llamada a la clave sondeada hasta el primer Ok; el tiempo cuenta desde el inicio de la muerte.
     internal static async Task<double> MeasureAsync(Func<long, Task> light, Func<Task> kill, Func<Task> call)
     {
+        // FAILOVER_TRACE=1: cada intento fallido (carga ligera y llamada medida), cuando termino y por que, para explicar un tiempo.
+        bool trace = Environment.GetEnvironmentVariable("FAILOVER_TRACE") == "1";
+        var clock = new Stopwatch();
         using var stop = new CancellationTokenSource();
         Task load = Task.Run(async () =>
         {
             for (long i = 0; !stop.IsCancellationRequested; i++)
             {
+                double start = clock.Elapsed.TotalMilliseconds;
                 try
                 {
                     await light(1 + i % 7);
                 }
-                catch
+                catch (Exception e)
                 {
+                    if (trace) Console.WriteLine($"  light failed started {start,8:F1} ms, ended {clock.Elapsed.TotalMilliseconds,8:F1} ms: {e.GetType().Name}: {e.Message}");
                 }
             }
         });
 
         await Task.Delay(500);
-        var clock = Stopwatch.StartNew();
+        clock.Start();
         await kill();
         while (true)
         {
+            double start = clock.Elapsed.TotalMilliseconds;
             try
             {
                 await call();
+                if (trace) Console.WriteLine($"  ok      started {start,8:F1} ms, ended {clock.Elapsed.TotalMilliseconds,8:F1} ms");
                 break;
             }
-            catch
+            catch (Exception e)
             {
+                if (trace) Console.WriteLine($"  failed  started {start,8:F1} ms, ended {clock.Elapsed.TotalMilliseconds,8:F1} ms: {e.GetType().Name}: {e.Message}");
                 await Task.Yield();
             }
         }
