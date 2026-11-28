@@ -28,7 +28,10 @@ public sealed class PersistentState<TState, TCodec> : PersistentState, IPersiste
     readonly string _unit;
     readonly ReadOnlyMemory<byte> _key;
 
-    // Reutilizado entre escrituras de la activacion; dos escrituras a la vez (grain reentrante) no lo comparten.
+    // Lectura, escritura y borrado de uno en uno: los miembros [Interleave] o un grain reentrante no se pisan el etag.
+    readonly SemaphoreSlim _gate = new(1, 1);
+
+    // Reutilizado entre escrituras de la activacion (bajo _gate).
     // ponytail: queda con el tamano del mayor estado escrito mientras vive la activacion; un pool si los estados grandes abundan.
     ArrayBufferWriter<byte>? _buffer;
 
@@ -50,17 +53,28 @@ public sealed class PersistentState<TState, TCodec> : PersistentState, IPersiste
 
     public override async ValueTask ReadStateAsync()
     {
-        var (data, etag) = await _storage.ReadAsync(_unit, _key).ConfigureAwait(false);
+        await _gate.WaitAsync().ConfigureAwait(false);
 
-        State = data is null ? TCodec.Create() : TCodec.Read(data);
-        Etag = etag;
-        RecordExists = data is not null;
-        Stale = false;
+        try
+        {
+            var (data, etag) = await _storage.ReadAsync(_unit, _key).ConfigureAwait(false);
+
+            State = data is null ? TCodec.Create() : TCodec.Read(data);
+            Etag = etag;
+            RecordExists = data is not null;
+            Stale = false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async ValueTask WriteStateAsync()
     {
-        var buffer = Interlocked.Exchange(ref _buffer, null) ?? new ArrayBufferWriter<byte>();
+        await _gate.WaitAsync().ConfigureAwait(false);
+
+        var buffer = _buffer ?? new ArrayBufferWriter<byte>();
         var settled = false;
 
         try
@@ -79,27 +93,31 @@ public sealed class PersistentState<TState, TCodec> : PersistentState, IPersiste
         finally
         {
             // Tras otro fallo (un timeout del cliente del almacen) el envio podria seguir leyendo el buffer: no se reutiliza.
-            if (settled)
-            {
-                buffer.ResetWrittenCount();
-                _buffer = buffer;
-            }
+            if (settled) buffer.ResetWrittenCount();
+
+            _buffer = settled ? buffer : null;
+            _gate.Release();
         }
     }
 
     public async ValueTask ClearStateAsync()
     {
+        await _gate.WaitAsync().ConfigureAwait(false);
+
         try
         {
             Etag = await _storage.ClearAsync(_unit, _key, Etag).ConfigureAwait(false);
+            State = TCodec.Create();
+            RecordExists = false;
         }
         catch (GrainStateConflictException)
         {
             Stale = true;
             throw;
         }
-
-        State = TCodec.Create();
-        RecordExists = false;
+        finally
+        {
+            _gate.Release();
+        }
     }
 }

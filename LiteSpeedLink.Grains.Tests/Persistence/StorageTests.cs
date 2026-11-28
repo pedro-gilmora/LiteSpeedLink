@@ -64,6 +64,9 @@ public sealed class RedisGrainStorageTest : IAsyncLifetime
     [RedisFact]
     public Task DuplicateActivationLosesAndReactivationReloads() => StorageConformance.DuplicateActivationLosesAndReactivationReloads(Storage);
 
+    [RedisFact]
+    public Task UnitWithTheKeySeparatorIsRejected() => Assert.ThrowsAsync<ArgumentException>(() => Storage.ReadAsync("Test:IUnit", new byte[] { 1 }).AsTask());
+
     public Task InitializeAsync() => Task.CompletedTask;
 
     public async Task DisposeAsync()
@@ -93,10 +96,33 @@ public sealed class PostgresGrainStorageTest : IAsyncLifetime
     [Fact]
     public void TableNameIsAnIdentifier()
     {
-        foreach (var table in new[] { "x; DROP TABLE y", "a.b.c", "1abc", "", "a b" })
+        foreach (var table in new[] { "x; DROP TABLE y", "x\"; DROP TABLE y; --", "a.b.c", "1abc", "", "a b", new string('a', 64) })
             Assert.Throws<ArgumentException>(() => new PostgresGrainStorage(new() { ConnectionString = "Host=localhost", Table = table }));
 
         new PostgresGrainStorage(new() { ConnectionString = "Host=localhost", Table = "grains.lsl_state_1" }).Dispose();
+    }
+
+    /// <summary>El nombre va entre comillas: una palabra reservada vale y las mayusculas cuentan.</summary>
+    [PostgresFact]
+    public async Task ReservedWordTableIsQuoted()
+    {
+        await using var source = Npgsql.NpgsqlDataSource.Create(TestStores.Postgres);
+        await using var drop = source.CreateCommand("DROP TABLE IF EXISTS \"Order\"");
+        await drop.ExecuteNonQueryAsync();
+
+        try
+        {
+            await using var storage = new PostgresGrainStorage(new() { ConnectionString = TestStores.Postgres, Table = "Order" });
+            var etag = await storage.WriteAsync("Test.IUnit", new byte[] { 1 }, new byte[] { 2 }, null);
+            var read = await storage.ReadAsync("Test.IUnit", new byte[] { 1 });
+
+            read.State.Should().Equal(2);
+            read.Etag.Should().Be(etag);
+        }
+        finally
+        {
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 
     public Task InitializeAsync() => Task.CompletedTask;

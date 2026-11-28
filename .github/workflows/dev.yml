@@ -85,6 +85,46 @@ jobs:
           echo "proceed=${proceed}"
         } >> "$GITHUB_OUTPUT"
 
+  # Las pruebas de almacenes de grains contra Redis y PostgreSQL reales: los contenedores de servicio solo existen en Linux, asi que
+  # van en su propio trabajo; en Windows (abajo) se saltan con el motivo.
+  grain-stores:
+    name: 'Grain stores (Redis, PostgreSQL)'
+    runs-on: 'ubuntu-latest'
+    needs: resolve
+    if: needs.resolve.outputs.proceed == 'true'
+    services:
+      redis:
+        image: redis:7
+        ports: [ '6379:6379' ]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: bench
+          POSTGRES_PASSWORD: bench
+          POSTGRES_DB: orleans
+        ports: [ '5432:5432' ]
+        options: >-
+          --health-cmd "pg_isready -U bench -d orleans" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      LSL_TEST_REDIS: 'localhost:6379'
+      LSL_TEST_POSTGRES: 'Host=localhost;Port=5432;Username=bench;Password=bench;Database=orleans'
+    steps:
+    - name: Get source code
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ needs.resolve.outputs.head_sha }}
+        submodules: recursive
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Test grain stores
+      run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release --filter "FullyQualifiedName~LiteSpeedLink.Grains.Tests.Persistence"
+
   try-deliver:
     name: '.NET 10 Build, Test & Deploy'
     # El transporte Memory usa MemoryMappedFile con nombre, que solo existe en Windows.

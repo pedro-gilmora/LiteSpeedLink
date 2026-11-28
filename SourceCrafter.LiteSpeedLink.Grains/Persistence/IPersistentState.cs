@@ -3,7 +3,8 @@ namespace SourceCrafter.LiteSpeedLink;
 /// <summary>
 /// Estado persistente de una activacion (como <c>IPersistentState&lt;T&gt;</c> de Orleans): se lee al activar, antes de la primera
 /// llamada, y el grain lo guarda cuando quiere con <see cref="WriteStateAsync"/>. Una escritura con un <see cref="Etag"/> viejo lanza
-/// <see cref="GrainStateConflictException"/> y la activacion se desaloja al terminar la llamada.
+/// <see cref="GrainStateConflictException"/> y la activacion se desaloja al terminar la llamada. Lectura, escritura y borrado van de uno en
+/// uno por activacion (tambien desde miembros <c>[Interleave]</c>); <see cref="State"/> en si no se protege.
 /// </summary>
 public interface IPersistentState<TState>
 {

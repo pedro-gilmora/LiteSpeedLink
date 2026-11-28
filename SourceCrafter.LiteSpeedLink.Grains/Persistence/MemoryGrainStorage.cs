@@ -14,8 +14,9 @@ public sealed class MemoryGrainStorage : IGrainStorage
 
     public ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
     {
+        // Copia: quien lee no puede cambiar lo guardado.
         lock (_gate)
-            return new(_records.TryGetValue((unit, key.ToArray()), out var record) ? (record.State, Etag(record.Version)) : (null, null));
+            return new(_records.TryGetValue((unit, key.ToArray()), out var record) ? (record.State?.ToArray(), Etag(record.Version)) : (null, null));
     }
 
     public ValueTask<string> WriteAsync(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, string? etag)

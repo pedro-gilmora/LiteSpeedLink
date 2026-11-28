@@ -56,36 +56,35 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
             : ActivateAsync(key, host, create, activate, exclusive, token, activation, wait);
     }
 
-    // Espera la lectura (o la lanza) y, si es exclusiva, el turno; una activacion desalojada se cambia por otra. wait: el turno ya pedido.
+    // Espera la lectura (o la lanza) y, si es exclusiva, el turno; wait: el turno ya pedido. Una activacion desalojada se cambia por otra,
+    // pero solo con su turno tomado: la llamada exclusiva que esta dentro termina antes de que empiece la nueva activacion.
     async ValueTask<GrainTurn<TGrain>> ActivateAsync<THost>(TKey key, THost host, Func<THost, TGrain> create,
         Func<THost, TKey, TGrain, PersistentState> activate, bool exclusive, CancellationToken token, GrainActivation<TGrain> activation, Task<bool>? wait)
     {
         while (true)
         {
+            // Visto desalojable una vez, se desaloja aunque la llamada de dentro vuelva a leer: la decision no se deshace.
+            var evict = false;
+
             try
             {
                 if (wait is null)
                 {
                     await Load(key, host, activate, activation).WaitAsync(token).ConfigureAwait(false);
 
-                    if (!activation.Doomed)
-                    {
-                        if (!exclusive) return new GrainTurn<TGrain>(activation, false);
+                    evict = activation.Doomed;
 
-                        wait = activation.Turn.WaitAsync(_turnTimeoutMs, token);
-                    }
+                    if (!exclusive && !evict) return new GrainTurn<TGrain>(activation, false);
+
+                    wait = activation.Turn.WaitAsync(_turnTimeoutMs, token);
                 }
 
-                if (wait is not null)
-                {
-                    if (!await wait.ConfigureAwait(false)) throw new TimeoutException($"Grain '{key}': turn not acquired within {_turnTimeoutMs} ms.");
+                if (!await wait.ConfigureAwait(false)) throw new TimeoutException($"Grain '{key}': turn not acquired within {_turnTimeoutMs} ms.");
 
-                    wait = null;
+                wait = null;
 
-                    if (!activation.Doomed) return new GrainTurn<TGrain>(activation, true);
-
-                    activation.Turn.Release();
-                }
+                // Solo una exclusiva llega aqui sin desalojo pendiente.
+                if (!evict && !activation.Doomed) return new GrainTurn<TGrain>(activation, true);
             }
             catch
             {
@@ -93,13 +92,13 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
                 throw;
             }
 
-            // Desalojada (conflicto de etag): fuera de la tabla, se suelta la referencia y la llamada sigue en una activacion nueva.
+            activation.Evicted = true;
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+            activation.Turn.Release();
             activation.Leave();
             activation = Acquire(key, host, create);
         }
     }
-
     // Una lectura por activacion, compartida por todas las llamadas que llegan antes de que termine; no depende del token de ninguna.
     Task Load<THost>(TKey key, THost host, Func<THost, TKey, TGrain, PersistentState> activate, GrainActivation<TGrain> activation)
     {
@@ -126,7 +125,12 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
         {
             // Todas las llamadas que esperaban la lectura fallan con ella; la siguiente crea otra activacion.
             activation.Failed = true;
+            activation.Evicted = true;
             _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+
+            // Sin nadie esperando (la llamada que la pidio se cancelo), nadie la soltaria: se libera aqui.
+            if (Interlocked.CompareExchange(ref activation.Refs, -1, 0) == 0) GrainActivation<TGrain>.DisposeDetached(activation.Grain);
+
             loaded.SetException(e);
         }
     }
@@ -290,12 +294,14 @@ sealed class GrainActivation<TGrain>(TGrain grain)
     public int Refs;
     public long LastUsed = Environment.TickCount64;
 
-    // Solo grains persistentes: estado ligado y su lectura, una por activacion; Failed si la lectura fallo.
+    // Solo grains persistentes: estado ligado y su lectura, una por activacion; Failed si la lectura fallo. Evicted es de un solo
+    // sentido: fuera de la tabla, ni volver a leer el estado la recupera.
     public PersistentState? State;
     public Task? Loading;
     public volatile bool Failed;
+    public volatile bool Evicted;
 
-    public bool Doomed => Failed || State is { Stale: true };
+    public bool Doomed => Failed || Evicted || State is { Stale: true };
 
     // Suelta una referencia; la ultima de una activacion desalojada libera la instancia (quien mueve Refs de 0 a -1).
     public void Leave()

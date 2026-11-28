@@ -681,6 +681,7 @@ public class GeneratorTest
         string contractGrain = "",
         string stateType = "CounterState",
         bool persistent = true,
+        string bases = "",
         string storage = "[Singleton<IGrainStorage, MemoryGrainStorage>(\"store\")]",
         string extra = "") => $$"""
         using MemoryPack;
@@ -697,7 +698,7 @@ public class GeneratorTest
         }
 
         {{grain}}
-        public sealed class Counter : ICounter{{(persistent ? ", IPersistentGrain<" + stateType + ">" : "")}}
+        public sealed class Counter : ICounter{{(persistent ? ", IPersistentGrain<" + stateType + ">" : "")}}{{bases}}
         {
             public IPersistentState<{{stateType}}> State { get; set; } = null!;
             public async ValueTask<long> Add(long id, int n) { await State.WriteStateAsync(); return n; }
@@ -755,14 +756,17 @@ public class GeneratorTest
         RejectedReplicated(Replicated(classGrain: "[Grain(Storage = \"store\")]"), "LSLGR021", contract: false);
     }
 
-    [Fact]
-    public void StorageWithoutIPersistentGrainReportsLSLGR022() => RejectedPersistent(Persistent(persistent: false), "LSLGR022");
+    [Theory]
+    [InlineData("[Grain(Storage = \"store\")]", false, "")]
+    [InlineData("[Grain]", true, "")]
+    [InlineData("[Grain(Storage = \"store\")]", true, ", IPersistentGrain<OtherState>")]
+    public void StorageAndIPersistentGrainMismatchReportsLSLGR022(string grain, bool persistent, string bases) =>
+        RejectedPersistent(Persistent(grain: grain, persistent: persistent, bases: bases, extra: "public sealed class OtherState;"), "LSLGR022");
 
-    [Fact]
-    public void IPersistentGrainWithoutStorageReportsLSLGR022() => RejectedPersistent(Persistent(grain: "[Grain]"), "LSLGR022");
-
-    [Fact]
-    public void StateNotPackableReportsLSLGR023() => RejectedPersistent(Persistent(stateType: "PlainState", extra: "public sealed class PlainState;"), "LSLGR023");
+    [Theory]
+    [InlineData("PlainState", "public sealed class PlainState;")]
+    [InlineData("NoCtorState", "[MemoryPackable] public partial class NoCtorState { public NoCtorState(long value) { } }")]
+    public void InvalidStateReportsLSLGR023(string state, string extra) => RejectedPersistent(Persistent(stateType: state, extra: extra), "LSLGR023");
 
     [Theory]
     [InlineData("")]

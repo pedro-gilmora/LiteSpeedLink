@@ -52,8 +52,9 @@ public sealed class PersistentEndToEndTest
 
             (await two.Wallet.DepositAsync(1, 3)).Should().Be(10);
 
-            // El etag de la duplicada es viejo: la llamada falla y la activacion se desaloja.
-            await Assert.ThrowsAnyAsync<Exception>(() => three.Wallet.DepositAsync(1, 1).AsTask());
+            // El etag de la duplicada es viejo: la llamada falla con el conflicto (LSL lleva el mensaje del host) y la activacion se desaloja.
+            var conflict = await Assert.ThrowsAnyAsync<Exception>(() => three.Wallet.DepositAsync(1, 1).AsTask());
+            Assert.Contains("Grain state of 'LiteSpeedLink.Grains.Tests.Persistence.IWallet' changed in the store", conflict.Message);
 
             // Sin desalojo veria su propio 8 sin guardar; la nueva activacion lee el 10 del almacen.
             (await three.Wallet.BalanceAsync(1)).Should().Be(10);

@@ -321,4 +321,51 @@ public class GrainTableTest
         table.EvictIdle();
         table.Count.Should().Be(0);
     }
+
+    /// <summary>
+    /// A esta dentro (turno exclusivo), pierde por etag, captura el conflicto y vuelve a leer; B llega mientras el estado esta en
+    /// conflicto. B desaloja, pero solo con el turno de A: nunca corren dos exclusivas de la clave a la vez y la instancia vieja se libera.
+    /// </summary>
+    [Fact]
+    public async Task ConflictEvictionWaitsForTheRunningCall()
+    {
+        await using var table = new GrainTable<long, Account>(900_000, 30_000);
+        var storage = new MemoryGrainStorage();
+        var probe = new Probe();
+
+        var a = await Account.Enter(table, storage, "unit", 1);
+        probe.Enter();
+        var old = a.Grain;
+
+        await storage.WriteAsync("unit", BitConverter.GetBytes(1L), BitConverter.GetBytes(7L), null);
+        await Assert.ThrowsAsync<GrainStateConflictException>(() => old.State.WriteStateAsync().AsTask());
+
+        async Task<Account> CallB()
+        {
+            using var b = await Account.Enter(table, storage, "unit", 1);
+            probe.Enter();
+            probe.Exit();
+            return b.Grain;
+        }
+
+        var callB = CallB();
+        await Task.Delay(100);
+        callB.IsCompleted.Should().BeFalse();
+
+        // A se recupera dentro de su llamada: la decision de desalojar ya esta tomada y B sigue esperando el turno.
+        await old.State.ReadStateAsync();
+        old.State.State.Value.Should().Be(7);
+        await Task.Delay(50);
+        callB.IsCompleted.Should().BeFalse();
+
+        probe.Exit();
+        a.Dispose();
+
+        var fresh = await callB.WaitAsync(Wait);
+        fresh.Should().NotBeSameAs(old);
+        fresh.State.State.Value.Should().Be(7);
+        old.Disposed.Should().BeTrue();
+        probe.MaxConcurrency.Should().Be(1);
+        table.Count.Should().Be(1);
+    }
 }

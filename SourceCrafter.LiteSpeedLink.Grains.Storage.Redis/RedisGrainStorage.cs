@@ -52,7 +52,10 @@ public sealed class RedisGrainStorage : IGrainStorage, IAsyncDisposable, IDispos
     {
         ArgumentNullException.ThrowIfNull(options);
         _prefix = options.KeyPrefix;
-        _connection = ConnectionMultiplexer.Connect(options.ConnectionString);
+        // Sin abortar si Redis aun no responde: el multiplexor sigue reintentando y las operaciones fallan hasta que conecta.
+        var configuration = ConfigurationOptions.Parse(options.ConnectionString);
+        configuration.AbortOnConnectFail = false;
+        _connection = ConnectionMultiplexer.Connect(configuration);
         _database = _connection.GetDatabase(options.Database);
     }
 
@@ -79,10 +82,13 @@ public sealed class RedisGrainStorage : IGrainStorage, IAsyncDisposable, IDispos
         return string.IsNullOrEmpty(etag) ? null : etag;
     }
 
-    // Binaria: el prefijo de la unidad (UTF-8, cacheado) y los bytes de la clave tal cual.
+    // Binaria: el prefijo de la unidad (UTF-8, cacheado) y los bytes de la clave tal cual. Una unidad con ':' podria chocar con el
+    // prefijo de otra (`a:b` + clave frente a `a` + `b:` + clave).
     RedisKey Key(string unit, ReadOnlySpan<byte> key)
     {
-        var prefix = _unitPrefixes.GetOrAdd(unit, static (u, p) => Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{p}:{u}:")), _prefix);
+        var prefix = _unitPrefixes.GetOrAdd(unit, static (u, p) => u.Contains(':')
+            ? throw new ArgumentException($"Unit '{u}' contains ':', the Redis key separator.", "unit")
+            : Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{p}:{u}:")), _prefix);
         var bytes = new byte[prefix.Length + key.Length];
         prefix.CopyTo(bytes, 0);
         key.CopyTo(bytes.AsSpan(prefix.Length));

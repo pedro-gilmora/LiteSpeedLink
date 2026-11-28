@@ -12,19 +12,22 @@ public sealed class PostgresGrainStorageOptions
     /// <summary>Cadena de conexion de Npgsql.</summary>
     public string ConnectionString { get; set; } = "";
 
-    /// <summary>Tabla del estado (<c>tabla</c> o <c>esquema.tabla</c>; letras, digitos y <c>_</c>); se crea si falta.</summary>
+    /// <summary>
+    /// Tabla del estado (<c>tabla</c> o <c>esquema.tabla</c>; letras ASCII, digitos y <c>_</c>); se crea si falta. Va entre comillas en el
+    /// SQL: distingue mayusculas (<c>Grains</c> no es <c>grains</c>) y admite palabras reservadas.
+    /// </summary>
     public string Table { get; set; } = "lsl_grain_state";
 }
 
 /// <summary>
 /// <see cref="IGrainStorage"/> en PostgreSQL: una fila por grain (<c>unit</c>, <c>key</c>) con el estado y su <c>version</c> (el etag).
-/// La primera escritura inserta (<c>ON CONFLICT DO NOTHING</c>); las demas, <c>UPDATE ... WHERE version = etag</c>. Cada una es una sola
-/// sentencia y, si no cambia nada, devuelve la version guardada para el conflicto. El borrado deja la fila sin estado (lapida).
+/// La primera escritura inserta (<c>ON CONFLICT DO NOTHING</c>); las demas, <c>UPDATE ... WHERE version = etag</c>. Si no cambia nada es
+/// un conflicto, y una lectura aparte da la version guardada que se informa. El borrado deja la fila sin estado (lapida).
 /// </summary>
 public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDisposable
 {
     readonly NpgsqlDataSource _source;
-    readonly string _create, _read, _insert, _update, _clear, _exists;
+    readonly string _create, _read, _insert, _update, _clear, _version;
     readonly SemaphoreSlim _schemaGate = new(1, 1);
     volatile bool _schemaReady;
 
@@ -32,19 +35,20 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        // La tabla va en el texto SQL: solo identificadores simples, nunca entrada arbitraria.
+        // La tabla va en el texto SQL: solo identificadores simples, y ademas entre comillas.
         if (!IsIdentifier(options.Table)) throw new ArgumentException($"Invalid table name '{options.Table}'.", nameof(options));
 
-        var t = options.Table;
-        var stored = $"(SELECT version FROM {t} WHERE unit = $1 AND key = $2)";
+        var t = string.Join('.', options.Table.Split('.').Select(part => "\"" + part + "\""));
 
         _create = $"CREATE TABLE IF NOT EXISTS {t} (unit text NOT NULL, key bytea NOT NULL, state bytea, version bigint NOT NULL, PRIMARY KEY (unit, key))";
         _read = $"SELECT state, version FROM {t} WHERE unit = $1 AND key = $2";
-        _insert = $"WITH w AS (INSERT INTO {t} (unit, key, state, version) VALUES ($1, $2, $3, 1) ON CONFLICT (unit, key) DO NOTHING RETURNING version) SELECT (SELECT version FROM w), {stored}";
-        _update = $"WITH w AS (UPDATE {t} SET state = $3, version = version + 1 WHERE unit = $1 AND key = $2 AND version = $4 RETURNING version) SELECT (SELECT version FROM w), {stored}";
-        _clear = $"WITH w AS (UPDATE {t} SET state = NULL, version = version + 1 WHERE unit = $1 AND key = $2 AND version = $3 RETURNING version) SELECT (SELECT version FROM w), {stored}";
-        _exists = $"SELECT version FROM {t} WHERE unit = $1 AND key = $2";
-        _source = NpgsqlDataSource.Create(options.ConnectionString);
+        _insert = $"INSERT INTO {t} (unit, key, state, version) VALUES ($1, $2, $3, 1) ON CONFLICT (unit, key) DO NOTHING RETURNING version";
+        _update = $"UPDATE {t} SET state = $3, version = version + 1 WHERE unit = $1 AND key = $2 AND version = $4 RETURNING version";
+        _clear = $"UPDATE {t} SET state = NULL, version = version + 1 WHERE unit = $1 AND key = $2 AND version = $3 RETURNING version";
+        _version = $"SELECT version FROM {t} WHERE unit = $1 AND key = $2";
+
+        // Slim: solo los tipos basicos (text, bytea, bigint), menos codigo con Native AOT.
+        _source = new NpgsqlSlimDataSourceBuilder(options.ConnectionString).Build();
     }
 
     public async ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
@@ -70,7 +74,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
         if (expected is { } version) command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = version });
 
-        return (await CompareAndSetAsync(command, unit, etag).ConfigureAwait(false))!;
+        return Etag(await CompareAndSetAsync(command, unit, key, etag).ConfigureAwait(false));
     }
 
     public async ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag)
@@ -82,9 +86,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
         if (expected is not { } version)
         {
             // Sin etag: solo vale si no hay registro, y entonces no hay nada que borrar.
-            await using var probe = Command(_exists, unit, key);
-
-            return await probe.ExecuteScalarAsync().ConfigureAwait(false) is long stored
+            return await StoredAsync(unit, key).ConfigureAwait(false) is { } stored
                 ? throw new GrainStateConflictException(unit, Etag(stored), null)
                 : null;
         }
@@ -92,17 +94,24 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
         await using var command = Command(_clear, unit, key);
         command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = version });
 
-        return await CompareAndSetAsync(command, unit, etag).ConfigureAwait(false);
+        return Etag(await CompareAndSetAsync(command, unit, key, etag).ConfigureAwait(false));
     }
 
-    static async ValueTask<string?> CompareAndSetAsync(NpgsqlCommand command, string unit, string? etag)
+    // La version nueva, o el conflicto con la version guardada leida despues (la del instante del conflicto podria ya ser otra).
+    async ValueTask<long> CompareAndSetAsync(NpgsqlCommand command, string unit, ReadOnlyMemory<byte> key, string? etag)
     {
-        await using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
-        await reader.ReadAsync().ConfigureAwait(false);
+        if (await command.ExecuteScalarAsync().ConfigureAwait(false) is long version) return version;
 
-        if (!reader.IsDBNull(0)) return Etag(reader.GetInt64(0));
+        var stored = await StoredAsync(unit, key).ConfigureAwait(false);
 
-        throw new GrainStateConflictException(unit, reader.IsDBNull(1) ? null : Etag(reader.GetInt64(1)), etag);
+        throw new GrainStateConflictException(unit, stored is { } v ? Etag(v) : null, etag);
+    }
+
+    async ValueTask<long?> StoredAsync(string unit, ReadOnlyMemory<byte> key)
+    {
+        await using var command = Command(_version, unit, key);
+
+        return await command.ExecuteScalarAsync().ConfigureAwait(false) as long?;
     }
 
     NpgsqlCommand Command(string sql, string unit, ReadOnlyMemory<byte> key)
@@ -154,11 +163,10 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
     {
         if (string.IsNullOrEmpty(name)) return false;
 
-        foreach (var part in name.Split('.'))
-            if (part.Length == 0 || char.IsAsciiDigit(part[0]) || !part.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
-                return false;
+        var parts = name.Split('.');
 
-        return name.Count(c => c == '.') <= 1;
+        return parts.Length <= 2 && parts.All(part =>
+            part.Length is > 0 and <= 63 && !char.IsAsciiDigit(part[0]) && part.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'));
     }
 
     public ValueTask DisposeAsync() => _source.DisposeAsync();
