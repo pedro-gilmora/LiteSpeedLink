@@ -1358,14 +1358,14 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Aplazado:
       - Coste por llamada replicada (x100 3-4,5x Orleans): el envio por respuesta del servidor LSL (lote de respuestas del host, decision aparte); despues, un Append por particion.
       - Un host caido sin RST (maquina apagada, red cortada) no se ha medido: los intentos en vuelo vencen a `AttemptTimeoutMs` (4-5 s) y el connect a los 10 s.
-      - Fila de Redis (Orleans con `Microsoft.Orleans.Persistence.Redis`) cuando haya un Redis local.
+      - Fila de Redis (Orleans con `Microsoft.Orleans.Persistence.Redis`): hecha en G3, Tarea 3 (escenarios E y F).
 - [x] **G2. Varios hosts desde JSON** (hecho como colocacion de `Replicas = 1` con la topologia de P2c2 y rendezvous en vez de jump hash: ver G3, Tarea 2).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).
   - Caida: si no se puede conectar con el host de la clave, la siguiente direccion. Una llamada que falla a mitad NO se reintenta en otro host (no se sabe si se ejecuto); solo importa si la operacion no es idempotente.
   - Limite aceptado: al mover una clave se pierde su estado en memoria (G3 lo cubre para quien persista).
   - Prueba: tres hosts locales; claves repartidas; con uno parado, sus claves van al siguiente y las demas no se mueven.
-- [ ] **G3. Estado persistente** (paridad con Orleans; plan `docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md`).
+- [x] **G3. Estado persistente** (paridad con Orleans; plan `docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md`; tareas 1-3 hechas; la fila que pierde, A x100, es la siguiente optimizacion).
   - [x] Tarea 1, estado persistente y almacenes:
     - Superficie: `[Grain(Storage = "nombre")]` (clase o contrato, solo `Replicas = 1`) y la clase implementa `IPersistentGrain<TState>` (`IPersistentState<TState> State { get; set; }`). `IPersistentState<TState>` como el de Orleans: `State`, `Etag`, `RecordExists`, `ReadStateAsync`, `WriteStateAsync`, `ClearStateAsync`.
     - `IGrainStorage` (`ReadAsync`/`WriteAsync`/`ClearAsync` por unidad y bytes de la clave): etag `null` = se espera que no haya registro; etag distinto = `GrainStateConflictException` (`StoredEtag`, `CurrentEtag`). El etag es una version creciente por registro; el borrado deja una lapida con version nueva, asi un etag anterior (ni `null`) no resucita el estado (ABA).
@@ -1381,7 +1381,61 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Cable: `IGrainsPeer.Invoke` con cuerpo `[id de op][args de LSL]` escrito directo en la trama (sin los arrays de la peticion) y respuesta `[0][resultado]`/`[1][mensaje]` leida del buffer del transporte. Asignaciones medidas (Release, cliente + host en el mismo proceso, TLS mutuo): ~70-145 B por llamada; en el host, el `byte[]` del cuerpo y el de la respuesta (firma de `Invoke`).
     - Pruebas: `PlacedEndToEndTest` (3 hosts generados en 127.0.0.1-3, TLS mutuo, almacen comun Memory y Redis): claves repartidas en los tres, muerte del dueno (el siguiente activa y lee el estado), activacion duplicada al volver el dueno (la escritura pierde por etag, se desaloja y relee; una lectura de la activacion vieja puede ver estado viejo, como en Orleans). `GeneratorTest`: salida del host y del cliente, LSLGR025/026.
     - Pendiente: `GrainsPeerLink.InvokeOpId` copiado del id que LSL genera para `Invoke` (si cambia la firma, fallan las pruebas de extremo a extremo) y acceso al campo generado `__connection`. Una `UnprocessedRequestException` de LSL (interna) no pasa al siguiente host.
-  - [ ] Tarea 3, comparativa A-F con Orleans.
+  - [x] Tarea 3, comparativa A-F con Orleans (`LiteSpeedLink.Benchmarks.Orleans`: `ParityGrains.cs`, `ParityBenchmarks.cs`, `FailoverScenario.Parity.cs`; `--check-parity`, `--filter *ParityX_*`, `--parity-failover [runs] [series...]`).
+    - Montaje: los mismos grains a los dos lados (`Add(clave long, n int)` suma al contador de la activacion y devuelve el valor nuevo; E: ademas `WriteStateAsync` antes de responder). LSL: A/B host P1 (`[Grain]` en el contrato, `GrainTable`, estado en un campo); D/E grains colocados (`[GrainCluster]`, 3 hosts generados en 127.0.0.1-3, el cliente va al dueno). Orleans 10.4.2: 1 o 3 silos con clustering de desarrollo (el primero es el primario) y un cliente externo con los gateways de todos; grain con un campo (A-D) o `[PersistentState]` (E). Fila `Call`: clave 0; `Call_x100`: claves 0..99 a la vez, una llamada por grain. Validacion de cada resultado antes de medir. Un `GlobalSetup` por sistema.
+    - Condiciones identicas: mismo proceso de BDN por fila (hosts y cliente en loopback), mismo job (`HarnessConfig`: P-cores, 10 + 15 iteraciones, `MemoryRandomization`), GC de estacion, sin logging; MemoryPack frente al serializador de Orleans tambien en el almacen (`OrleansGrainStorageSerializer`, no el JSON por defecto); misma carga y claves; mismo numero de hosts; TLS 1.2 mutuo con certificados de la misma CA del banco (`ParityCerts`). Almacenes: los contenedores `lsl-bench-redis` (redis:7, AOF everysec) y `lsl-bench-postgres` (postgres:17, base `orleans`), las mismas cadenas a los dos lados. Orleans usa sus proveedores oficiales: `Microsoft.Orleans.Persistence.Redis` y `Microsoft.Orleans.Persistence.AdoNet` + Npgsql 10.0.3 con sus scripts `PostgreSQL-Main.sql`/`PostgreSQL-Persistence.sql` de v10.4.2 (en `sql/`, incrustados y aplicados si faltan). LSL: `RedisGrainStorage`/`PostgresGrainStorage`.
+    - Diferencias inevitables (caveats):
+      - **C (3 hosts sin TLS): N/A.** La red de grains de LSL solo existe con TLS mutuo (`GrainsSetup` exige certificado y CA; `IGrainsPeer` es `Tls = Mutual`); sin tocar LSL no hay variante sin TLS. D (3 hosts, TLS mutuo a los dos lados) la sustituye.
+      - B: el host P1 generado con `Check = Chain` valida el cliente contra el almacen de la maquina (el host no recibe politica de cadena), asi que LSL usa su modo mutuo por defecto (`Pinned`: un certificado compartido por host y cliente). Orleans lleva el mismo certificado a los dos lados y valida fijandolo (`RemoteCertificateValidation` compara el SHA-256). D/E: una hoja por host (SAN 127.0.0.1-3) y una de cliente, validadas por cadena hasta la CA del banco a los dos lados (LSL: la red de grains; Orleans: el callback). La validacion solo cuesta en el handshake.
+      - Enrutado: el cliente LSL va directo al dueno (rendezvous); el de Orleans entra por un gateway, que reenvia al silo de la activacion (directorio y colocacion por defecto). Es diseno, no condicion.
+      - Almacen: los singletons del contenedor LSL son estaticos, asi que los 3 hosts del proceso comparten un multiplexor de Redis y un `NpgsqlDataSource`; cada silo de Orleans tiene su multiplexor, y su ADO.NET usa el pool global de Npgsql (compartido por cadena). Tope de pool igual a los dos lados (`Maximum Pool Size=90`): el contenedor admite 100 conexiones y Orleans x100 llego a `53300 too many clients` sin el (`E-Postgres-failed-53300.log`). Esquemas propios de cada uno (Orleans: indice no unico y funcion `writetostorage`; LSL: clave primaria y `UPDATE ... WHERE version`). Estado: 9 B (MemoryPack) frente a 4 B. Almacenes de un solo nodo.
+      - F compara garantias distintas: LSL R = 3 confirma en mayoria (log en memoria de las replicas hasta P3, estado duro en archivo) y sobrevive a la perdida de un host sin almacen externo; Orleans E depende de la durabilidad de un almacen de un nodo.
+      - Cliente LSL con `Continuations = Async` (por defecto, como las continuaciones de Orleans; ver C3).
+      - `Allocated` es de todo el proceso a los dos lados (cliente y todos los hosts/silos).
+    - Resultados (BDN 0.15.8, .NET 10.0.15, i9-14900HX, una sesion el 2026-11-28 ~14:00-15:00; ratio = LSL / Orleans en tiempo y en bytes; WIN = LSL mas rapido y con menos bytes):
+
+      | Escenario | Fila | LSL | Orleans | Ratio tiempo / bytes | |
+      |---|---|---|---|---|---|
+      | A. 1 host, sin TLS | 1 llamada | 58,4 us, 478 B | 69,1 us, 1536 B | 0,85 / 0,31 | WIN |
+      | A. 1 host, sin TLS | x100 | 411,5 us (+-65), 60 599 B | 343,5 us (+-53), 155 167 B | 1,20 / 0,39 | **LOSE** (tiempo) |
+      | A (repeticion) | x100 | 462,9 us (+-80), 60 586 B | 338,4 us (+-57), 154 965 B | 1,37 / 0,39 | **LOSE** (tiempo) |
+      | B. 1 host, TLS mutuo | 1 llamada | 67,3 us, 485 B | 88,1 us, 1896 B | 0,76 / 0,26 | WIN |
+      | B. 1 host, TLS mutuo | x100 | 223,3 us, 60 612 B | 407,9 us, 153 818 B | 0,55 / 0,39 | WIN |
+      | C. 3 hosts, sin TLS | - | N/A (red de grains solo con TLS mutuo) | - | - | N/A |
+      | D. 3 hosts, TLS mutuo | 1 llamada | 68,0 us, 663 B | 104,5 us, 1910 B | 0,65 / 0,35 | WIN |
+      | D. 3 hosts, TLS mutuo | x100 | 333,9 us, 92 418 B | 461,4 us, 177 624 B | 0,72 / 0,52 | WIN |
+      | E. D + Redis | 1 llamada | 448,9 us, 2,18 KB | 556,2 us, 5,88 KB | 0,81 / 0,37 | WIN |
+      | E. D + Redis | x100 | 1531 us, 285,95 KB | 1973 us (+-342), 516,05 KB | 0,78 / 0,55 | WIN |
+      | E. D + Postgres | 1 llamada | 2113 us (+-128), 3,8 KB | 2230 us (+-150), 10,9 KB | 0,95 / 0,35 | WIN (tiempo dentro del error) |
+      | E. D + Postgres | x100 | 10 723 us, 503,43 KB | 12 668 us, 1078,98 KB | 0,85 / 0,47 | WIN |
+      | F. R = 3 `[Durable]` frente a E Redis | 1 llamada | 153,7 us, 5,07 KB | 556,2 us, 5,88 KB | 0,28 / 0,86 | WIN |
+      | F. R = 3 `[Durable]` frente a E Postgres | 1 llamada | 153,7 us, 5,07 KB | 2230 us, 10,9 KB | 0,07 / 0,47 | WIN |
+      | F. R = 3 `[Durable]` frente a E Redis | x100 | 1048 us, 455,04 KB | 1973 us, 516,05 KB | 0,53 / 0,88 | WIN |
+      | F. R = 3 `[Durable]` frente a E Postgres | x100 | 1048 us, 455,04 KB | 12 668 us, 1078,98 KB | 0,08 / 0,42 | WIN |
+
+      F: filas LSL de `ReplicatedComparisonBenchmarks` en la misma sesion (input 83,7 us / 4,86 KB y x100 832,7 us / 440,18 KB, como referencia).
+    - Failover (`--parity-failover 5`, fuera de BDN, mediana de 5): 3 hosts con TLS mutuo; el host de la clave en un proceso hijo, muerto con `Process.Kill` (sin aviso); tiempo desde la muerte hasta el primer Ok de una llamada a esa clave empezada despues, con la carga ligera de antes (bucle secuencial sobre 7 claves). LSL colocado con opciones por defecto (`SuspectMs` 2 s); F con los 3 hosts replicados en hijos y muerte del lider de la sonda. Orleans: silos 0-1 en el proceso y el 2 en el hijo, clave alojada en el hijo; membresia por defecto (`ProbeTimeout` 5 s, `NumMissedProbesLimit` 3, 2 votos) y afinada (1 s, 2).
+
+      | Escenario | LSL | Orleans por defecto | Orleans afinado | |
+      |---|---|---|---|---|
+      | D | 21 ms [21, 22, 18, 15, 24] | 11 996 ms [14 293, 10 323, 14 190, 11 883, 11 996] | 2051 ms [2051, 2062, 2050, 2068, 2046] | WIN (571x / 98x) |
+      | E Redis | 19 ms [22, 20, 18, 19, 19] | 14 236 ms [14 236, 14 239, 14 236, 12 249, 11 837] | 2064 ms [2057, 2064, 2084, 2061, 2129] | WIN |
+      | E Postgres | 2064 ms [2075, 2064, 2064, 2070, 20] | 14 201 ms [14 219, 14 201, 14 210, 11 179, 11 181] | 2072 ms [2072, 2065, 2079, 2085, 2052] | WIN frente a por defecto; empate con el afinado |
+      | F (R = 3, sin almacen) frente a Orleans E | 1300 ms [1922, 1274, 1275, 1300, 1919] | 14 236 (Redis) / 14 201 (Postgres) | 2064 / 2072 | WIN |
+
+      - El failover colocado de LSL es bimodal (`FAILOVER_TRACE=1` imprime cada intento y cada operacion lenta del almacen): ~20-35 ms si alguna llamada estaba en vuelo hacia el host al morir (la conexion perdida lo marca sospechoso y la siguiente va al de rango 1, que lee el estado), ~2,05 s si no (la primera llamada reconecta con el host muerto y Windows tarda ~2 s en dar por rechazado el connect, reintentando el SYN; luego va al siguiente dentro de la misma llamada). Que caiga en uno u otro depende de si la carga ligera tenia una llamada en vuelo a ese host; las tres corridas trazadas de Postgres dieron 2045, 34 y 25 ms (las operaciones del almacen, rapidas), asi que la mediana de 2064 ms de la serie es el modo lento, no el almacen.
+      - Orleans afinado da ~2,05-2,13 s en todas las series, y por defecto 10-14 s (sondas: 3 x 5 s).
+    - Interpretacion de las filas que pierden:
+      - **A x100 (1,20x y 1,37x en la repeticion).** No es el camino de grains: en la misma sesion la unaria x100 de LSL sin grains (`OrleansComparisonBenchmarks.Lsl_Unary_x100`, mismo transporte y continuaciones `Async`) dio 406,7 us (+-91), igual que la fila A; con `Continuations = PerRead` 247,4 us (y `Lsl_UnaryAsync_x100` 311,6 us). El coste esta en reanudar 100 llamantes en el pool, uno por respuesta (ver C2/C3). Con TLS (B) LSL baja a 223 us: el cifrado agrupa varias tramas por lectura en los dos extremos, asi que llegan mas respuestas por lectura (hipotesis coherente con C1; sin perfil). Proximas optimizaciones, por orden:
+        1. Reanudar por lectura por defecto en TCP (o en el cliente de grains P1): `PerRead` ya existe y gana a Orleans (247 frente a 338-343 us); cambiar el valor por defecto es decision del usuario (C2 eligio `Async` para no cambiar el comportamiento).
+        2. Que el modo `Async` complete las respuestas de una misma lectura en un solo work item (medido en C2: -12 %) sin correr codigo del llamante en el lector.
+        3. Agrupar mas en texto plano: leer hasta vaciar el socket antes de volcar las respuestas retenidas del host (lo que TLS hace de rebote), con la prueba de envios por lectura de C1.
+      - **E Postgres, 1 llamada (0,95x, dentro del error):** gana por poco; los dos esperan el commit de Postgres (~2 ms). Proximas: sentencias preparadas (`Max Auto Prepare` de Npgsql o `NpgsqlBatch`/preparacion explicita en `PostgresGrainStorage`), y evitar el `SELECT` de version aparte solo en conflicto (ya es asi) midiendo el coste de crear el comando por llamada.
+      - **Failover E Postgres frente a Orleans afinado (empate, 2064 frente a 2072 ms):** el modo lento de arriba, comun a D/E. Proximas (todas fuera de esta tarea, piden tocar Grains.Network o LSL):
+        1. Sospechar del host en cuanto el lector de LSL ve caer su conexion, aunque no haya llamada en vuelo (hoy LSL no expone ese aviso).
+        2. En Windows, connect sin reintentos de SYN a un host que acaba de caer (`SIO_TCP_INITIAL_RTO` con `MaxSynRetransmissions = 0`) o plazo corto de connect para un host recien perdido.
+        3. Llamada de cobertura: si el connect al dueno no termina en ~100-200 ms, probar en paralelo el siguiente por rango (a lo sumo una vez: la llamada aun no salio).
+    - Artefactos (no versionados): carpeta de la sesion `files/bdn-parity` (CSV/HTML/MD de BDN por escenario en `A`, `A-repeat`, `B`, `D`, `E-Redis`, `E-Postgres`, `F`, `A-evidence`; sus `.log`; `failover.txt`; trazas `failover-trace-*.txt`).
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.
