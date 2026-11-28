@@ -14,7 +14,7 @@ namespace SourceCrafter.LiteSpeedLink.Client;
 /// (<see cref="DefaultConnectTimeoutMs"/>, el mismo que el host da al handshake); al vencer, la llamada lanza <see cref="TimeoutException"/>.
 /// </summary>
 public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = default, bool coalesceStreams = true, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-    Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null,
+    Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead, X509ChainPolicy? chainPolicy = null,
     int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
 {
     /// <summary>Igual que <c>Server.TlsHandshakeTimeoutMs</c>: un host que acepta y no completa el handshake no retiene la conexion.</summary>

@@ -241,12 +241,13 @@ public sealed class BenchHandler : IBench
 [Scoped<IBench, BenchHandler>]
 public partial class LslBenchHost;
 
-[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+// Async explicito: con PerRead por defecto, esta fila sigue midiendo la reanudacion de un work item por respuesta (la de Orleans).
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None, Continuations = ClientContinuations.Async)]
 [ServiceUnit<IBench>]
 [ServiceProvider]
 public sealed partial class LslBenchRemote;
 
-/// <summary>C2: mismos contrato y host; reanudacion por lectura y en el lector, fijadas en compilacion.</summary>
+/// <summary>C2: mismos contrato y host; reanudacion por lectura (por defecto) y en el lector, fijadas en compilacion.</summary>
 [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None, Continuations = ClientContinuations.PerRead)]
 [ServiceUnit<IBench>]
 [ServiceProvider]

@@ -59,7 +59,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     public MultiplexedChannel(PipeReader reader, PipeWriter writer, string remote, bool coalesce = false, Func<long, int>? maxMessageSize = null,
-        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.Async)
+        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.PerRead)
     {
         _coalesce = coalesce;
         _reader = reader;

@@ -292,7 +292,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
     private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckPinned = 0, CheckChain = 1;
     private static readonly string[] TlsModeNames = ["Default", "None", "Server", "Mutual"];
     private static readonly string[] CheckNames = ["Pinned", "Chain", "ChainOrPinned"];
-    // Espejo de SourceCrafter.LiteSpeedLink.ClientContinuations (Abstractions).
+    // Espejo de SourceCrafter.LiteSpeedLink.ClientContinuations (Abstractions); PerRead (1) es el valor por defecto.
     private static readonly string[] ContinuationNames = ["Async", "PerRead", "Inline"];
 
     /// <summary>

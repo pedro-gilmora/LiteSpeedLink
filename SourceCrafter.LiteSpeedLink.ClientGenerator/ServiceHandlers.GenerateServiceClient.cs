@@ -103,10 +103,10 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
         string? sizeArg = messageSizes.Count > 0 ? "maxMessageSize: static id => __MaxMessageSize(id)" : null;
         if (sizeArg is not null && connArgs.Length > 0) connArgs += ", " + sizeArg;
 
-        // [ServiceClient(Continuations)]: solo Tcp/Uds comparten un lector entre llamadas. Async (por defecto) no se emite: salida intacta.
+        // [ServiceClient(Continuations)]: solo Tcp/Uds comparten un lector entre llamadas. PerRead (por defecto) no se emite: salida intacta.
         string? continuationsArg = connectionType is 2 or UdsConnection
             && serviceClient.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == ServiceClientAttr) is { } clientAttr
-            && clientAttr.NamedArguments.FirstOrDefault(n => n.Key == "Continuations").Value.Value is int c and > 0 and < 3
+            && clientAttr.NamedArguments.FirstOrDefault(n => n.Key == "Continuations").Value.Value is int c and (0 or 2)
             ? "continuations: global::SourceCrafter.LiteSpeedLink.ClientContinuations." + ContinuationNames[c]
             : null;
         if (continuationsArg is not null && connectionType == 2) connArgs += ", " + continuationsArg;

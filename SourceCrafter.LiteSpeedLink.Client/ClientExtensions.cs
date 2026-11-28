@@ -38,7 +38,7 @@ public static partial class ClientExtensions
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert = null, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null,
+        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead, X509ChainPolicy? chainPolicy = null,
         int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs)
         => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs);
 

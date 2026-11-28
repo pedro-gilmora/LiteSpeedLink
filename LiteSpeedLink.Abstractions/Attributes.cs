@@ -30,14 +30,16 @@ public enum CertificateCheck
 
 /// <summary>
 /// Donde se reanuda quien espera una respuesta en Tcp/Uds (una conexion, un lector compartido); fijado en compilacion. Sin efecto en Quic, Udp y Memory.
+/// Por defecto <see cref="PerRead"/>.
 /// </summary>
 public enum ClientContinuations
 {
     /// <summary>Cada respuesta reanuda a su llamante en el pool por separado: un llamante que bloquea solo se retrasa a si mismo.</summary>
     Async,
     /// <summary>
-    /// Las respuestas de una misma lectura reanudan a sus llamantes en un work item, por turno (menos saltos con muchas llamadas concurrentes).
-    /// Si un llamante bloquea tras el <c>await</c>, a los ~20 ms otro hilo del pool sigue con el resto de esa lectura; el lector sigue leyendo.
+    /// Por defecto. Las respuestas de una misma lectura reanudan a sus llamantes en un work item, por turno (menos saltos con muchas llamadas
+    /// concurrentes). Si un llamante bloquea tras el <c>await</c>, a los ~20 ms otro hilo del pool sigue con el resto de esa lectura; el lector sigue
+    /// leyendo.
     /// </summary>
     PerRead,
     /// <summary>
@@ -71,7 +73,7 @@ public sealed class ServiceClientAttribute(ServiceConnectionType connectionType 
     public TlsMode Tls { get; set; }
     public CertificateCheck Check { get; set; }
     /// <inheritdoc cref="ClientContinuations"/>
-    public ClientContinuations Continuations { get; set; }
+    public ClientContinuations Continuations { get; set; } = ClientContinuations.PerRead;
 }
 
 /// <summary>Servicio expuesto por un [ServiceClient] como propiedad (IAuth -> Auth).</summary>

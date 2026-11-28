@@ -82,8 +82,8 @@ On Tcp/Uds every call shares one connection reader. `[ServiceClient(..., Continu
 
 | `Continuations` | Callers resume | When to use |
 |---|---|---|
-| `Async` (default) | each on its own thread-pool work item | a caller that blocks after `await` only delays itself |
-| `PerRead` | the responses of one socket read in a single work item, in turn | many concurrent calls (100 in flight: ~2.4x faster). If a caller blocks, another pool thread takes over the rest of that read; the reader keeps reading |
+| `PerRead` (default) | the responses of one socket read in a single work item, in turn | many concurrent calls (100 in flight: ~2.4x faster than `Async`). If a caller blocks, another pool thread takes over the rest of that read (after ~20 ms); the reader keeps reading |
+| `Async` | each on its own thread-pool work item | callers that block after `await` for long: a blocking caller only delays itself |
 | `Inline` | on the connection reader | only if code after `await` never blocks: a blocking caller stalls every response on the connection |
 
 ### Hosting in an app

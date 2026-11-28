@@ -26,7 +26,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     /// <param name="coalesceStreams">Por defecto: el lector agrupa los items de stream de cada lectura en una sola entrega (sin espera ni cambio de cable).</param>
     /// <param name="maxMessageSize">Limite por operacion (<c>[MaxMessageSize]</c>) que emite el cliente generado; null = <see cref="Framing.DefaultMaxMessageSize"/>.</param>
     /// <param name="continuations">Donde se reanudan los llamantes unarios (<c>[ServiceClient(Continuations)]</c>).</param>
-    private protected StreamConnection(bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async)
+    private protected StreamConnection(bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead)
         => (_coalesce, _maxMessageSize, _continuations) = (coalesceStreams, maxMessageSize, continuations);
 
     /// <summary>

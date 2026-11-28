@@ -392,10 +392,11 @@ public partial class ServersTest
         await client.DisposeAsync();
     }
 
-    /// <summary>C2: <c>[ServiceClient(Continuations)]</c> se fija en compilacion; Async (por defecto) no cambia la salida.</summary>
+    /// <summary>C2: <c>[ServiceClient(Continuations)]</c> se fija en compilacion; PerRead (por defecto, tambien explicito) no cambia la salida.</summary>
     [Theory]
     [InlineData("", null)]
-    [InlineData(", Continuations = ClientContinuations.PerRead", "PerRead")]
+    [InlineData(", Continuations = ClientContinuations.PerRead", null)]
+    [InlineData(", Continuations = ClientContinuations.Async", "Async")]
     [InlineData(", Continuations = ClientContinuations.Inline", "Inline")]
     public void TestContinuationsAreFixedAtCompileTime(string setting, string? emitted)
     {

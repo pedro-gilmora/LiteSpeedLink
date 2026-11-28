@@ -3,7 +3,7 @@ using System.Net.Sockets;
 namespace SourceCrafter.LiteSpeedLink.Client;
 
 /// <summary>Cliente sobre Unix Domain Socket. Mismo canal multiplexado que TCP.</summary>
-public sealed class UdsConnection(string path, bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async)
+public sealed class UdsConnection(string path, bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead)
     : StreamConnection(coalesceStreams, maxMessageSize, continuations)
 {
     private Socket? _socket;
