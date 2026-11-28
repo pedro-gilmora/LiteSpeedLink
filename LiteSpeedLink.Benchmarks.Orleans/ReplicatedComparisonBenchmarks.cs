@@ -371,7 +371,7 @@ public interface IStateGrain : IGrainWithIntegerKey
     ValueTask<long> AddDurable(int n);
 }
 
-public sealed class StateGrain([PersistentState("counter", OrleansSilos.Storage)] IPersistentState<OrleansCounterState> counter) : Grain, IStateGrain
+public sealed class StateGrain([PersistentState("counter", OrleansSilos.Storage)] global::Orleans.Runtime.IPersistentState<OrleansCounterState> counter) : Grain, IStateGrain
 {
     public ValueTask Add(int n)
     {

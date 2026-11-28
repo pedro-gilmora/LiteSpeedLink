@@ -550,19 +550,203 @@ public partial class ServersTest
         await input.Writer.CompleteAsync();
 
         // Lo pendiente del writer vuelve a fallar al completarlo: IOException, la senal de conexion caida que ya atrapan los transportes.
-        try { await serving.WaitAsync(TimeSpan.FromSeconds(5)); }
-        catch (IOException) { }
-
-        serving.IsCompleted.Should().BeTrue();
+        await FluentActions.Awaiting(() => serving.WaitAsync(TimeSpan.FromSeconds(5))).Should().ThrowAsync<IOException>();
         wire.Frames.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Host con handlers asincronos que esperan a que el test les de su respuesta (<see cref="Respond"/>); anota si <c>ReturnAsync</c> completo
+    /// en linea (cola de salida o flush diferido) o tuvo que esperar (candado o envio). Op 1: stream abierto hasta <see cref="EndStream"/>.
+    /// </summary>
+    private sealed class HeldResponses
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource<object>> _pending = new();
+        private readonly TaskCompletionSource _streamEnd = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly System.IO.Pipelines.Pipe _input = new();
+        private int _waiting;
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> Inline = new();
+        public readonly SyncSendStream Wire = new();
+        public readonly Task Serving;
+
+        public HeldResponses() => Serving = Server.ServePipeAsync(_input.Reader, System.IO.Pipelines.PipeWriter.Create(Wire), new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            if (op == 1) return await ctx.EnumerateAsync(OpenUntil(_streamEnd.Task));
+            if (op == 2) return await ctx.ReturnAsync(0);
+
+            int id = ctx.Get<int>();
+            var held = _pending.GetOrAdd(id, _ => new());
+            Interlocked.Increment(ref _waiting);
+            var payload = await held.Task;
+            var write = payload is Flaky flaky ? ctx.ReturnAsync(flaky) : ctx.ReturnAsync((string)payload);
+            Inline[id] = write.IsCompleted;
+            return await write;
+        }), default);
+
+        /// <summary>Peticiones y luego un ping sincrono cuya respuesta se espera: el lector ya no retiene nada (fuera de su lote).</summary>
+        public async Task SendAsync(long op, params int[] ids)
+        {
+            await _input.Writer.WriteAsync(ids.SelectMany(id => TestFrames.Request(id, op, MemoryPack.MemoryPackSerializer.Serialize(id))).ToArray());
+            int ping = -ids[0];
+            await _input.Writer.WriteAsync(TestFrames.Request(ping, 2, []));
+            await Until(() => ParseResponses(Wire.Sent(), partial: true).ContainsKey(ping));
+            if (op == 0) await Until(() => Volatile.Read(ref _waiting) >= ids.Length);
+        }
+
+        /// <summary>Continuacion en linea: al volver, el handler ya llamo a ReturnAsync.</summary>
+        public void Respond(int id, object payload) => _pending.GetOrAdd(id, _ => new()).SetResult(payload);
+
+        public void EndStream() => _streamEnd.SetResult();
+
+        public Task CompleteAsync() => _input.Writer.CompleteAsync().AsTask();
+
+        private static async IAsyncEnumerable<int> OpenUntil(Task end)
+        {
+            await end;
+            yield break;
+        }
+    }
+
+    private static async Task Until(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(5);
+        condition().Should().BeTrue();
+    }
+
+    /// <summary>Tramas del cable, integras y sin restos (salvo <paramref name="partial"/>: sondeo con un envio a medias): corrId -> [estado][cuerpo].</summary>
+    private static Dictionary<int, byte[]> ParseResponses(byte[] sent, bool partial = false)
+    {
+        var buffer = new ReadOnlySequence<byte>(sent);
+        var frames = new Dictionary<int, byte[]>();
+        while (Framing.TryReadFrame(ref buffer, out int id, out var content)) frames.Add(id, content.ToArray());
+        if (!partial) buffer.Length.Should().Be(0);
+        return frames;
+    }
+
+    private static T? Body<T>(byte[] frame)
+    {
+        ((ResponseStatus)frame[0]).Should().Be(ResponseStatus.Success);
+        return MemoryPack.MemoryPackSerializer.Deserialize<T>(frame.AsSpan(Framing.StatusSize));
+    }
+
+    /// <summary>
+    /// Con un envio en curso (candado tomado), las respuestas finales van a la cola sin esperar (completan en linea) salvo: la que falla al
+    /// serializar (se retira a medias y se reintenta directa), la de mas de 32 KB (directa al pipe, sin crecer la cola) y las que llegan con
+    /// la cola ya llena (esperan el candado). Todas salen integras.
+    /// </summary>
+    [Fact]
+    public async Task TestHostQueuesResponsesWhileSendInFlight()
+    {
+        var host = new HeldResponses();
+        int[] fillers = [.. Enumerable.Range(6, 8)];
+        await host.SendAsync(0, [.. Enumerable.Range(1, 13)]);
+
+        host.Wire.Block();
+        host.Respond(1, "first");
+        await host.Wire.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        host.Respond(2, "a");
+        host.Respond(3, new Flaky { Text = "flaky", Throws = 1 });
+        host.Respond(4, "b");
+        host.Respond(5, new string('L', 40_000));
+        foreach (int id in fillers) host.Respond(id, new string((char)('a' + id), 6_000));
+
+        host.Inline[2].Should().BeTrue();
+        host.Inline[3].Should().BeFalse();
+        host.Inline[4].Should().BeTrue();
+        host.Inline[5].Should().BeFalse();
+        // Cola llena (32 KB): las siguientes esperan el candado (WriteSlowAsync).
+        var queued = fillers.Select(id => host.Inline[id]).ToArray();
+        queued.Should().Contain(true).And.Contain(false);
+        queued.SkipWhile(inline => inline).Should().OnlyContain(inline => !inline);
+
+        host.Wire.Unblock();
+        await Until(() => ParseResponses(host.Wire.Sent(), partial: true).Count == 14);
+
+        var frames = ParseResponses(host.Wire.Sent());
+        Body<string>(frames[1]).Should().Be("first");
+        Body<string>(frames[2]).Should().Be("a");
+        Body<Flaky>(frames[3])!.Text.Should().Be("flaky");
+        Body<string>(frames[4]).Should().Be("b");
+        Body<string>(frames[5]).Should().Be(new string('L', 40_000));
+        foreach (int id in fillers) Body<string>(frames[id]).Should().Be(new string((char)('a' + id), 6_000));
+
+        await host.CompleteAsync();
+        await host.Serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
+    /// Serializador que falla siempre en la cola: la trama a medias se retira (lo que sale son tramas integras) y el reintento directo cierra
+    /// la conexion como sin cola (writer completado con el error): la respuesta nunca sale y el servicio termina.
+    /// </summary>
+    [Fact]
+    public async Task TestHostClosesWhenQueuedSerializerFails()
+    {
+        var host = new HeldResponses();
+        await host.SendAsync(0, 1, 2, 3, 4);
+
+        host.Wire.Block();
+        host.Respond(1, "first");
+        await host.Wire.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        host.Respond(2, "a");
+        host.Respond(3, new Flaky { Text = "poison", Throws = int.MaxValue });
+        host.Respond(4, "b");
+        host.Inline[2].Should().BeTrue();
+        host.Inline[3].Should().BeFalse();
+        host.Inline[4].Should().BeTrue();
+
+        host.Wire.Unblock();
+        await host.CompleteAsync();
+        await host.Serving.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var frames = ParseResponses(host.Wire.Sent());
+        frames.Keys.Should().Contain(1).And.NotContain(3).And.BeSubsetOf([-1, 1, 2, 4]);
+        Body<string>(frames[1]).Should().Be("first");
+    }
+
+    /// <summary>
+    /// Un stream abierto no hace "rafaga": la respuesta unaria sola hace su flush en linea (no completa con el envio bloqueado) en vez de
+    /// diferirlo al pool.
+    /// </summary>
+    [Fact]
+    public async Task TestHostFlushesUnaryInlineWhileStreamOpen()
+    {
+        var host = new HeldResponses();
+        await host.SendAsync(1, 100);
+        await host.SendAsync(0, 1);
+
+        host.Wire.Block();
+        host.Respond(1, "unary");
+        host.Inline[1].Should().BeFalse();
+        await host.Wire.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        host.Wire.Unblock();
+        await Until(() => ParseResponses(host.Wire.Sent(), partial: true).ContainsKey(1));
+        host.EndStream();
+        await Until(() => ParseResponses(host.Wire.Sent(), partial: true).ContainsKey(100));
+        ((ResponseStatus)ParseResponses(host.Wire.Sent())[100][0]).Should().Be(ResponseStatus.StreamEnd);
+
+        await host.CompleteAsync();
+        await host.Serving.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     /// <summary>Envio que termina en linea y tarda (~1 ms), como un send de socket: sin el, todo flush seria asincrono y ya agruparia.</summary>
     private sealed class SyncSendStream : Stream
     {
         private readonly MemoryStream _sent = new();
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource? _gate;
         public int Writes, Flushes;
         public bool Broken;
+
+        /// <summary>Los envios siguientes esperan a <see cref="Unblock"/> (socket con la ventana llena): el flush en curso retiene el candado.</summary>
+        public void Block() => _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Unblock() => _gate!.SetResult();
+
+        /// <summary>Un envio llego al bloqueo.</summary>
+        public Task Entered => _entered.Task;
 
         public byte[] Sent()
         {
@@ -583,6 +767,7 @@ public partial class ServersTest
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             if (Broken) return ValueTask.FromException(new IOException("Connection reset."));
+            if (_gate is { Task.IsCompleted: false } gate) return GatedAsync(gate.Task, buffer);
             Thread.Sleep(1);
             lock (_sent) _sent.Write(buffer.Span);
             Interlocked.Increment(ref Writes);
@@ -590,6 +775,13 @@ public partial class ServersTest
         }
 
         public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
+
+        private async ValueTask GatedAsync(Task gate, ReadOnlyMemory<byte> buffer)
+        {
+            _entered.TrySetResult();
+            await gate;
+            await WriteAsync(buffer);
+        }
         public override Task FlushAsync(CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Flushes);
@@ -616,5 +808,21 @@ public partial class ServersTest
             Next = next;
             return next;
         }
+    }
+}
+
+/// <summary>Respuesta cuyo serializador falla las primeras <see cref="Throws"/> veces, despues de escribir sus miembros.</summary>
+[MemoryPack.MemoryPackable]
+public partial class Flaky
+{
+    public string Text { get; set; } = "";
+
+    [MemoryPack.MemoryPackIgnore]
+    public int Throws { get; set; }
+
+    [MemoryPack.MemoryPackOnSerialized]
+    private void Check()
+    {
+        if (Throws-- > 0) throw new InvalidOperationException("Serializer failure.");
     }
 }

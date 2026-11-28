@@ -392,6 +392,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     // todas en el siguiente flush. Solo se vacia con el candado tomado (DrainQueued), que es quien intercambia _queued y _spare.
     private readonly Lock _send = new();
     private ArrayBufferWriter<byte>? _queued, _spare;
+    private readonly BoundedFrame _bounded = new();
 
     /// <summary>Solo el lector: retiene las respuestas finales hasta <see cref="FlushHeldAsync"/>.</summary>
     internal void Hold() => _held = true;
@@ -450,11 +451,14 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
             }
         }
 
+        inflight?.EnterStream();
         return cts.Token;
     }
 
     internal void EndStream(int correlationId, CancellationTokenSource cts)
     {
+        // Una vez por BeginStream con exito (el handler la llama en su finally con el CTS no nulo).
+        inflight?.ExitStream();
         var streams = _streams!;
 
         lock (streams)
@@ -548,11 +552,13 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
 
     /// <summary>
     /// Trama completa en la cola de salida (solo conexiones con correlacion: <c>batch</c> y <c>_held</c> lo implican) y un flush diferido.
-    /// <c>false</c> si la cola ya pasa de <see cref="EagerFlushBytes"/>: la respuesta espera el candado (y este, al pipe) como antes, asi
-    /// que la cola no crece sin limite con el pipe lleno.
+    /// <c>false</c> si la cola ya pasa de <see cref="EagerFlushBytes"/> (la respuesta espera el candado, y este al pipe, como antes: la cola
+    /// no crece sin limite con el pipe lleno) o si la trama sola pasa de ese tamano (ver <see cref="BoundedFrame"/>).
     /// </summary>
     private bool TryEnqueue<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(int correlationId, ResponseStatus status, T? body)
     {
+        Debug.Assert(correlated, "Unframed responses (dedicated QUIC) never batch.");
+
         lock (_send)
         {
             var queued = _queued ??= new(256);
@@ -567,7 +573,14 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
 
             try
             {
-                Serialize(queued, body);
+                Serialize(_bounded.Begin(queued, start + EagerFlushBytes), body);
+
+                // Cuerpo grande: se retira y va directo al pipe (WriteSlowAsync lo serializa otra vez; solo pasa con tramas > 32 KB).
+                if (_bounded.Overflowed || queued.WrittenCount - start > EagerFlushBytes)
+                {
+                    Truncate(queued, start);
+                    return false;
+                }
             }
             catch
             {
@@ -575,6 +588,10 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
                 // conexion como siempre (el cliente no queda esperando una respuesta que no llegara).
                 Truncate(queued, start);
                 return false;
+            }
+            finally
+            {
+                _bounded.End();
             }
 
             // Por posicion: el buffer pudo realojarse al serializar. La longitud se acorta y el contenido se desplaza hacia ella.
@@ -595,7 +612,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     /// <summary>Con el candado tomado: pasa la cola de salida al writer (una copia por lote), sin flush. <c>true</c> si habia algo.</summary>
     private bool DrainQueued()
     {
-        // Lectura sin candado: una respuesta encolada despues de mirar ya programo su propio flush.
+        // Lectura sin candado: una respuesta encolada despues de mirar ya programo su propio flush (Execute pone _flushScheduled a 0 con
+        // barrera completa antes de esta lectura; ver Execute).
         if (_queued is not { WrittenCount: > 0 }) return false;
 
         ArrayBufferWriter<byte> batch;
@@ -620,12 +638,62 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
         return true;
     }
 
+    /// <summary>
+    /// Destino de <see cref="TryEnqueue"/> acotado a una trama de <see cref="EagerFlushBytes"/>: lo que pase del limite se serializa sobre un
+    /// buffer alquilado de descarte, asi que la cola no crece con cuerpos grandes (ni LOH ni doble copia) y la trama se retira. Coste: esa
+    /// respuesta se serializa dos veces (la segunda, directa al pipe en WriteSlowAsync). Solo bajo <c>_send</c>.
+    /// </summary>
+    private sealed class BoundedFrame : IBufferWriter<byte>
+    {
+        private ArrayBufferWriter<byte> _inner = null!;
+        private int _limit;
+        private byte[]? _discard;
+
+        public bool Overflowed => _discard is not null;
+
+        public BoundedFrame Begin(ArrayBufferWriter<byte> inner, int limit)
+        {
+            _inner = inner;
+            _limit = limit;
+            return this;
+        }
+
+        public void End()
+        {
+            if (_discard is { } discard) ArrayPool<byte>.Shared.Return(discard);
+            _discard = null;
+            _inner = null!;
+        }
+
+        public void Advance(int count)
+        {
+            if (_discard is null) _inner.Advance(count);
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => Fits(sizeHint) ? _inner.GetMemory(sizeHint) : Discard(sizeHint);
+
+        public Span<byte> GetSpan(int sizeHint = 0) => Fits(sizeHint) ? _inner.GetSpan(sizeHint) : Discard(sizeHint).Span;
+
+        private bool Fits(int sizeHint) => _discard is null && _inner.WrittenCount + Math.Max(sizeHint, 1) <= _limit;
+
+        private Memory<byte> Discard(int sizeHint)
+        {
+            sizeHint = Math.Max(sizeHint, 4096);
+            if (_discard is { } discard && discard.Length >= sizeHint) return discard;
+
+            if (_discard is not null) ArrayPool<byte>.Shared.Return(_discard);
+            return _discard = ArrayPool<byte>.Shared.Rent(sizeHint);
+        }
+    }
+
     /// <summary>Flush con el candado tomado: si completa en linea no hay maquina de estados.</summary>
     private ValueTask<ResponseStatus> FlushAndReleaseAsync(ResponseStatus status)
     {
         ValueTask<FlushResult> flush;
         try
         {
+            // Lo encolado sale en este mismo envio: sin esto el flush diferido haria otro.
+            DrainQueued();
             flush = writer.FlushAsync(CancellationToken.None);
         }
         catch
@@ -705,6 +773,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
             }
 
             // Sin token: cancelar un flush a medias partiria la trama.
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -735,7 +804,10 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
         bool release = true;
         try
         {
-            Volatile.Write(ref _flushScheduled, 0);
+            // Barrera completa (no Volatile.Write): la lectura de la cola en DrainQueued no puede adelantarse a esta escritura. Con una
+            // escritura simple el par escritura/lectura puede reordenarse: quien encola ve aun 1, no programa nada, y este flush ya leyo la
+            // cola vacia; la respuesta esperaria al cierre por ociosidad. Mas barato que mirar la cola con _send tomado en cada flush.
+            Interlocked.Exchange(ref _flushScheduled, 0);
             // Un writer sin UnflushedBytes solo programa este flush desde la cola: sin nada encolado no hay que enviar.
             if (DrainQueued() || (writer.CanGetUnflushedBytes && writer.UnflushedBytes > 0))
             {
@@ -851,6 +923,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
                 return status;
             }
 
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -879,6 +952,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
             _frames.BeginFrame(correlationId, Framing.StatusSize)[0] = (byte)status;
             _frames.EndFrame();
 
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -893,16 +967,25 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
 /// <summary>Peticiones en curso de una conexion: contador (la lectura cuenta como una) y una unica senal de vaciado por conexion.</summary>
 internal sealed class Inflight
 {
-    private int _count = 1;
+    private int _count = 1, _streams;
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Sin handlers en curso (solo cuenta la lectura); un stream abierto cuenta mientras su handler corre.</summary>
     public bool IsIdle => Volatile.Read(ref _count) == 1;
 
-    /// <summary>Otra peticion en curso ademas de la que pregunta (la lectura cuenta como una): rafaga probable, el flush se agrupa.</summary>
-    public bool IsBusy => Volatile.Read(ref _count) > 2;
+    /// <summary>
+    /// Otra peticion en curso ademas de la que pregunta (la lectura cuenta como una): rafaga probable, el flush se agrupa. Los streams
+    /// abiertos no cuentan: una suscripcion larga no es rafaga, y con ella cada respuesta unaria pagaria el salto al pool del flush diferido.
+    /// Siguen contando para <see cref="IsIdle"/> y el vaciado (ociosidad y cierre los esperan). Dos lecturas sin atomicidad: es una heuristica.
+    /// </summary>
+    public bool IsBusy => Volatile.Read(ref _count) - Volatile.Read(ref _streams) > 2;
 
     public void Enter() => Interlocked.Increment(ref _count);
+
+    /// <summary>Stream abierto (entre BeginStream y EndStream de su handler, que ya cuenta en <see cref="Enter"/>).</summary>
+    public void EnterStream() => Interlocked.Increment(ref _streams);
+
+    public void ExitStream() => Interlocked.Decrement(ref _streams);
 
     public void Exit()
     {
