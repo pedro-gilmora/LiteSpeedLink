@@ -3,7 +3,8 @@ using LiteSpeedLink.Benchmarks;
 using LiteSpeedLink.Benchmarks.Orleans;
 
 // --check: solo arranca, valida cada fila una vez y sale. --fast: arnes rapido (asignaciones fiables, tiempos no).
-// --failover [runs] [lsl]: tiempo de failover LSL replicado frente a Orleans de 2 silos (mediana; 5 por defecto; lsl: solo LSL). --silo: proceso hijo de --failover.
+// --failover [runs] [lsl]: tiempo de failover LSL replicado frente a Orleans de 2 silos, por defecto y afinado (mediana; 5 por defecto;
+// lsl: solo LSL). --silo: proceso hijo de --failover.
 // --probe [rounds]: filas LSL replicadas fuera de BDN (us y B por llamada, mediana; 9 por defecto) para medir antes y despues de un cambio.
 // El resto va a BenchmarkDotNet.
 if (args.Contains("--check"))
@@ -18,9 +19,9 @@ if (args.Contains("--check"))
     return 0;
 }
 
-if (args is ["--silo", var siloPort, var gatewayPort, var primaryPort])
+if (args is ["--silo", var siloPort, var gatewayPort, var primaryPort, ..])
 {
-    await FailoverScenario.RunSiloAsync(int.Parse(siloPort), int.Parse(gatewayPort), int.Parse(primaryPort));
+    await FailoverScenario.RunSiloAsync(int.Parse(siloPort), int.Parse(gatewayPort), int.Parse(primaryPort), args.Contains("tuned"));
     return 0;
 }
 

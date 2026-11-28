@@ -12,7 +12,8 @@ namespace LiteSpeedLink.Benchmarks.Orleans;
 /// <item>LSL: 3 hosts (R = 3, TLS mutuo, <c>RaftOptions</c> por defecto); muere el lider de la particion de la clave (su nodo
 /// se libera sin traspaso). La llamada medida es <c>[Durable]</c>: necesita un lider nuevo y un commit.</item>
 /// <item>Orleans: 2 silos con clustering de desarrollo (primario en el proceso, el segundo en un proceso hijo); muere el hijo, que aloja
-/// el grain sondeado (<c>Process.Kill</c>: sin aviso a la membresia). Opciones de membresia por defecto.</item>
+/// el grain sondeado (<c>Process.Kill</c>: sin aviso a la membresia). Dos series: membresia por defecto y afinada
+/// (<see cref="OrleansSilos.Tune"/>: <c>ProbeTimeout</c> 1 s, <c>NumMissedProbesLimit</c> 2), para no comparar solo valores por defecto.</item>
 /// </list>
 /// </summary>
 public static class FailoverScenario
@@ -41,12 +42,23 @@ public static class FailoverScenario
         var orleans = new List<double>();
         for (int run = 0; run < runs; run++)
         {
-            orleans.Add(await OrleansOnceAsync());
+            orleans.Add(await OrleansOnceAsync(tuned: false));
             Console.WriteLine($"Orleans run {run + 1}: {orleans[^1]:F0} ms");
         }
 
+        var t = new ClusterMembershipOptions();
+        OrleansSilos.Tune(t);
+        Console.WriteLine($"Orleans tuned: ProbeTimeout {t.ProbeTimeout}, NumMissedProbesLimit {t.NumMissedProbesLimit} (rest as defaults)");
+        var tuned = new List<double>();
+        for (int run = 0; run < runs; run++)
+        {
+            tuned.Add(await OrleansOnceAsync(tuned: true));
+            Console.WriteLine($"Orleans tuned run {run + 1}: {tuned[^1]:F0} ms");
+        }
+
         Console.WriteLine($"Failover median of {runs}: LSL {Median(lsl):F0} ms [{string.Join(", ", lsl.Select(v => v.ToString("F0")))}], "
-            + $"Orleans {Median(orleans):F0} ms [{string.Join(", ", orleans.Select(v => v.ToString("F0")))}]");
+            + $"Orleans {Median(orleans):F0} ms [{string.Join(", ", orleans.Select(v => v.ToString("F0")))}], "
+            + $"Orleans tuned {Median(tuned):F0} ms [{string.Join(", ", tuned.Select(v => v.ToString("F0")))}]");
     }
 
     static double Median(List<double> values)
@@ -76,11 +88,11 @@ public static class FailoverScenario
             call: () => probe.AddAndGetAsync(0, 1).AsTask());
     }
 
-    static async Task<double> OrleansOnceAsync()
+    static async Task<double> OrleansOnceAsync(bool tuned)
     {
         int silo1 = OrleansSilos.FreePort(), gateway1 = OrleansSilos.FreePort(), silo2 = OrleansSilos.FreePort(), gateway2 = OrleansSilos.FreePort();
-        using IHost primary = await OrleansSilos.StartSiloAsync(silo1, gateway1);
-        using Process child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--silo {silo2} {gateway2} {silo1}") { RedirectStandardOutput = true, UseShellExecute = false })!;
+        using IHost primary = await OrleansSilos.StartSiloAsync(silo1, gateway1, tuned: tuned);
+        using Process child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--silo {silo2} {gateway2} {silo1}{(tuned ? " tuned" : "")}") { RedirectStandardOutput = true, UseShellExecute = false })!;
         try
         {
             while (await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60)) is { } line && line != "READY")
@@ -163,10 +175,10 @@ public static class FailoverScenario
         return ms;
     }
 
-    /// <summary>Proceso hijo (<c>--silo siloPort gatewayPort primarySiloPort</c>): un silo que se une al primario y espera a que lo maten.</summary>
-    public static async Task RunSiloAsync(int siloPort, int gatewayPort, int primarySiloPort)
+    /// <summary>Proceso hijo (<c>--silo siloPort gatewayPort primarySiloPort [tuned]</c>): un silo que se une al primario y espera a que lo maten.</summary>
+    public static async Task RunSiloAsync(int siloPort, int gatewayPort, int primarySiloPort, bool tuned)
     {
-        using IHost silo = await OrleansSilos.StartSiloAsync(siloPort, gatewayPort, primarySiloPort);
+        using IHost silo = await OrleansSilos.StartSiloAsync(siloPort, gatewayPort, primarySiloPort, tuned);
         Console.WriteLine("READY");
         await Task.Delay(Timeout.Infinite);
     }

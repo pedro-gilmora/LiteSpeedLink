@@ -113,9 +113,11 @@ partition leader. Kill-the-leader over real sockets proves it, and a benchmark c
 - `GrainsClient` is an instance (`Create(options, certificate, clusterCa)`, `IAsyncDisposable`) that owns one connection per host
   shared by its routers; `client.Router<TKey, TCodec>(unit, partitions, replicas, routerOptions)`. A static factory would leak
   the connections (the router does not own its connector).
-- `GrainsNode.AddUnit` also takes `GrainOperation<TKey, TState>[]` (handler + `Durable`), indexed by op. The op travels as the
-  first varint of the router args: `args = [op varint][operation arguments]`; `Invoke(epoch, unit, body)` with
-  `body = [GrainWire prefix][key][op][arguments]`. `Deliver(epoch, frames[])` batches the frames queued for a peer.
+- `GrainsNode.AddUnit` also takes `GrainOperation<TKey, TState>[]` (op id + handler + `Durable`), looked up by op id. The op id
+  (LSL's operation id, FNV-1a of the signature) travels first in the router args as 4 bytes LE: `args = [op id: 4 B LE][operation arguments]`
+  (an ordinal varint was replaced in the Task 2 review: adding or renaming an operation made an old client run another one);
+  `Invoke(epoch, unit, body)` with `body = [GrainWire prefix][key][op id: 4 B LE][arguments]`. `Deliver(epoch, frames[])` batches
+  the frames queued for a peer.
 - Identity: the SAN carries no port, so every host needs its own name or IP (`GrainsOptions` rejects duplicates). Tests use
   127.0.0.1-3. Host certificates need both serverAuth and clientAuth EKUs.
 - Server side: own accept loop (`PeerListener.cs`, extra file) with `Server.MaxConnections`, `Server.MaxConnectionsPerAddress`

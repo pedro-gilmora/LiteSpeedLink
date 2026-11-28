@@ -4,6 +4,7 @@ using MemoryPack;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Orleans.Configuration;
 using Orleans.Runtime;
 using SourceCrafter.DependencyInjection.Attributes;
 using SourceCrafter.LiteSpeedLink;
@@ -241,16 +242,26 @@ public static class OrleansSilos
 {
     public const string Storage = "bench";
 
-    public static async Task<IHost> StartSiloAsync(int siloPort, int gatewayPort, int? primarySiloPort = null)
+    public static async Task<IHost> StartSiloAsync(int siloPort, int gatewayPort, int? primarySiloPort = null, bool tuned = false)
     {
         var silo = Host.CreateApplicationBuilder();
         silo.Logging.ClearProviders();
-        silo.UseOrleans(s => s
-            .UseLocalhostClustering(siloPort, gatewayPort, primarySiloPort is int primary ? new IPEndPoint(IPAddress.Loopback, primary) : null)
-            .AddMemoryGrainStorage(Storage));
+        silo.UseOrleans(s =>
+        {
+            s.UseLocalhostClustering(siloPort, gatewayPort, primarySiloPort is int primary ? new IPEndPoint(IPAddress.Loopback, primary) : null)
+                .AddMemoryGrainStorage(Storage);
+            // Failover afinado (--failover): deteccion de un silo caido en ~2 s en vez de ~15 s, a costa de falsos positivos bajo pausas.
+            if (tuned) s.Configure<ClusterMembershipOptions>(Tune);
+        });
         IHost host = silo.Build();
         await host.StartAsync();
         return host;
+    }
+
+    public static void Tune(ClusterMembershipOptions o)
+    {
+        o.ProbeTimeout = TimeSpan.FromSeconds(1);
+        o.NumMissedProbesLimit = 2;
     }
 
     public static async Task<IHost> StartClientAsync(params int[] gatewayPorts)

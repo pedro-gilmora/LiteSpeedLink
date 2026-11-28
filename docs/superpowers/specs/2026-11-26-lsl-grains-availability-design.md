@@ -77,6 +77,15 @@ Anti-goals (failure even if it "works")
 
 ## 4. Developer surface (sketch, names provisional)
 
+> **Superseded by the shipped P2c2 surface** (this sketch is kept for the design history):
+> - `[Grain(Replicas = 3|5, Partitions = N)]` goes on the **contract** (the client only sees the contract), not on the class.
+> - The grain class implements `IGrainState<TState>` (`TState` `[MemoryPackable]`, parameterless constructor); the live state
+>   is the activation, and an instance field would be unreplicated state.
+> - The generated client raises a `<Unit>Failover` event of `Action<GrainFailover>`, with
+>   `GrainFailover(Partition, From, To, Replayed)` (host indices, -1 if unknown).
+> - Not shipped yet: `IGrainContext` (clock, random, request id), the `KeyedActivations<...>`/`IGrainPolicy` closed types and
+>   `[ReadOnly]`; `Deduplicated`/`RewoundTo` are not in `GrainFailover`.
+
 ```csharp
 public interface IPlayer : IServiceUnit
 {
@@ -477,12 +486,19 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
 
 - **No change to LSL framing or core.** For a replicated keyed operation the transport status is always `Success`; the grain
   status travels in the payload:
-  - request body = `[clientId:8 LE][seq varint][ack delta varint (Seq - ClientAck >= 1)][operation arguments]`;
+  - request body = `[clientId:8 LE][seq varint][ack delta varint (Seq - ClientAck >= 1)][key (key codec)][op id: 4 B LE][operation arguments]`;
+    the op id is LSL's operation id (FNV-1a of the signature), so adding or renaming operations never makes an old client run
+    another one; an unknown id answers `Failed`;
   - response body = `[grain status:1][watermark varint]` followed by, per status: `Ok` the result bytes, `Failed` the UTF-8
     error, `NotLeader` the leader's host index + 1 as a varint (0 = unknown), `Electing` `RetryAfterMs` as a varint then the
     leader hint as a varint (host index + 1, 0 = unknown; a new leader not yet ready names itself), `Pending` `RetryAfterMs`
     as a varint only, `Retry`/`Expired` nothing.
   - `[Durable]` is known per operation at compile time, so it is not on the wire.
+  - `Failed` carries the handler exception's `Message` to every cluster client: grain exception messages must not hold secrets
+    or internal details.
+  - The only LSL changes are additive and were approved: an optional `chainPolicy` for Tcp clients with
+    `Check = Chain/ChainOrPinned` (the cluster CA as the only trust root, no revocation or downloads) and a connect + handshake
+    timeout (`connectTimeoutMs`, 10 s; disposing mid-connect closes the socket), with binary-compatibility overloads.
 - **New status `Expired`:** a replayed `[Durable]` call whose stored result has expired (8). The client surfaces it as an error;
   it is never confused with an empty result.
 - **Handler failure keeps its mutations,** as in Orleans: the live state object is the truth, the call is recorded `Failed` and
@@ -521,12 +537,22 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   until P3.
 - **Client router:** the same placement function; a cached leader per partition. Per status:
   - `NotLeader(hint)`: switch to the hint; `NotLeader(0)`: the next replica in rank order.
-  - `Electing(RetryAfterMs, hint)`: switch to the hint (if any) and wait `RetryAfterMs`. A re-elected leader's fence answers
+  - `Electing(RetryAfterMs, hint)`: switch to the hint (if any) and wait `RetryAfterMs`. The values: a replica with no known
+    leader answers `Electing(HeartbeatIntervalMs, 0)` (an election can end at any moment; waiting `ElectionTimeoutMinMs` added
+    up to that much to a failover); a new leader not yet ready, and a re-elected leader's fence, answer
     `Electing(HeartbeatIntervalMs, self)`; a dead or faulted replica answers `Electing(ElectionTimeoutMinMs, 0)`.
   - `Pending`: resend that seq only, after `RetryAfterMs`.
   - `Retry`: full replay of the key to the same target.
   - `Failed` surfaces as `GrainCallException` (UTF-8 message); `Expired` as `GrainResultExpiredException`.
-  - A timeout or connection loss marks that host's partitions for full replay and tries the next replica.
+  - An attempt timeout (`AttemptTimeoutMs`, swept by the router's timer: it fires between 1x and 1.25x) replays only its key,
+    which avoids that host until its next answer; the cached leader and the other keys stay (it may be a slow handler).
+  - A connection loss (a connector exception) marks that host's partitions for full replay, tries the next replica and makes
+    the host **suspect** for `SuspectMs` (2000 ms, the default `ElectionTimeoutMaxMs`: followers stop naming a dead leader by
+    the time their election timer fires, so a stale hint cannot outlive the window) or until it answers. A suspect host is not
+    chosen, and a hint naming it counts as "leader unknown": an `Electing` one waits its `RetryAfterMs` as usual, and a
+    `NotLeader` one holds the key like `Electing` with no leader, for `SuspectHintHoldMs` (200 ms, never past the end of the
+    suspicion), instead of a replay per `RedirectBackoffMs`. A live leader whose connection dropped once is used again within
+    `SuspectMs` + `RedirectBackoffMs`.
   - After a full round of the partition's replicas without progress it waits `RedirectBackoffMs` before the next attempt.
   It raises `Failover` when a partition's leader changes. A timer confirms keys whose unconfirmed entries have been idle for
   `DedupRetentionMs / 8`.
