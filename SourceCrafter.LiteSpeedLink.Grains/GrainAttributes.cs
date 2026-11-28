@@ -24,6 +24,22 @@ public sealed class GrainAttribute : Attribute
     public string? Storage { get; set; }
 }
 
+/// <summary>
+/// Coloca las unidades <c>[Grain]</c> de un solo host (<c>Replicas = 1</c>) del contenedor en los hosts de la topologia de grains, como
+/// Orleans: una activacion por clave en todo el cluster, en el host de rango 0 de su particion, y en el siguiente por rango si ese no
+/// responde (el nuevo lee el estado persistido; los etags protegen el estado si dos activaciones coinciden). A lo sumo una vez, sin Raft,
+/// dedup ni repeticion. Va en el host y en el cliente, generados de los mismos contratos:
+/// <list type="bullet">
+/// <item>Host: sus unidades se sirven tambien por el <c>GrainsNode</c> (implementar <c>ConfigureGrains()</c>; sin unidades replicadas no
+/// hace falta <c>StatePath</c>), cada llamada en la <c>GrainTable</c> del host, que acepta cualquier clave.</item>
+/// <item>Cliente: las llamadas con clave van al dueno por el <c>GrainsClient</c> (<c>new Link(...) { Grains = grains }</c>), nunca por la
+/// conexion LSL. El <c>[Grain]</c> va en el contrato, que es lo que el cliente ve.</item>
+/// </list>
+/// Sin el atributo, P1 sigue siendo un solo host y su salida no cambia.
+/// </summary>
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
+public sealed class GrainClusterAttribute : Attribute;
+
 [AttributeUsage(AttributeTargets.Parameter)]
 public sealed class GrainKeyAttribute : Attribute;
 

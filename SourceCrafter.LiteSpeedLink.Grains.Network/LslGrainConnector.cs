@@ -11,9 +11,9 @@ using SourceCrafter.LiteSpeedLink.Replication;
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
 /// <summary>
-/// Cliente de grains replicados: una conexion <see cref="IGrainsPeer"/> por host de la topologia, compartida por todos sus routers
-/// (TLS mutuo con <c>certificate</c>; cada host se valida contra <c>clusterCa</c> y su nombre en la topologia). Los routers se
-/// liberan antes que el cliente.
+/// Cliente de grains del cluster: una conexion <see cref="IGrainsPeer"/> por host de la topologia, compartida por todos sus routers
+/// (replicados y colocados; TLS mutuo con <c>certificate</c>; cada host se valida contra <c>clusterCa</c> y su nombre en la topologia).
+/// Los routers se liberan antes que el cliente.
 /// <para>
 /// Contrato de <see cref="GrainRouter{TKey, TCodec}.CallAsync"/>: <c>args</c> = <c>[id de op, 4 bytes LE][argumentos]</c>, en un buffer nuevo por
 /// llamada (el router lo guarda sin copiar hasta confirmarlo).
@@ -23,14 +23,34 @@ public sealed class GrainsClient : IAsyncDisposable
 {
     readonly GrainTopology _topology;
     readonly GrainsPeerLink[] _links;
+    // Llamadas colocadas: fin de la sospecha de cada host (0 = no sospechoso), compartido por todos sus routers.
+    readonly long[] _suspectUntil;
+    int _suspectMs = 2000;
 
     GrainsClient(GrainTopology topology, GrainsPeerLink[] links)
     {
         _topology = topology;
         _links = links;
+        _suspectUntil = new long[links.Length];
     }
 
     public long Epoch => _topology.Epoch;
+
+    /// <summary>
+    /// Llamadas colocadas (<c>[GrainCluster]</c>): tras un fallo de conexion el host no se elige este tiempo (o hasta que responda); al
+    /// vencer, una sola llamada lo vuelve a probar. Por defecto 2000 ms, como <see cref="GrainRouterOptions.SuspectMs"/>.
+    /// </summary>
+    public int SuspectMs
+    {
+        get => Volatile.Read(ref _suspectMs);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            Volatile.Write(ref _suspectMs, value);
+        }
+    }
+
+    internal GrainTopology Topology => _topology;
 
     public static GrainsClient Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa)
     {
@@ -60,7 +80,51 @@ public sealed class GrainsClient : IAsyncDisposable
         where TCodec : struct, IKeyCodec<TKey>
         => new(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
 
+    /// <summary>
+    /// Router de una unidad colocada (<c>[GrainCluster]</c>, <c>Replicas = 1</c>): <paramref name="partitions"/> es la del <c>[Grain]</c>
+    /// del contrato (el generador la fija en compilacion; el host acepta cualquier clave).
+    /// </summary>
+    public PlacedRouter<TKey, TCodec> Placed<TKey, TCodec>(int unit, int partitions)
+        where TCodec : struct, IKeyCodec<TKey>
+        => new(this, unit, partitions);
+
     internal GrainsPeerLink Link(int host) => _links[host];
+
+    // Primer host por rango no sospechoso. Vencida la sospecha de uno, la llamada que gana el CAS lo prueba (la ventana se renueva para
+    // las demas, que siguen en el siguiente) y su respuesta la limpia. Todos sospechosos: el dueno.
+    internal int Target(int[] ranks)
+    {
+        long now = Environment.TickCount64;
+        foreach (int host in ranks)
+        {
+            long until = Volatile.Read(ref _suspectUntil[host]);
+            if (until == 0) return host;
+            if (now >= until && Interlocked.CompareExchange(ref _suspectUntil[host], now + SuspectMs, until) == until) return host;
+        }
+
+        return ranks[0];
+    }
+
+    // Tras un fallo al conectar: si queda algun host por probar (sin sospecha o con la sospecha vencida); si no, la llamada falla ya.
+    internal bool AnyAvailable(int[] ranks)
+    {
+        long now = Environment.TickCount64;
+        foreach (int host in ranks)
+        {
+            long until = Volatile.Read(ref _suspectUntil[host]);
+            if (until == 0 || now >= until) return true;
+        }
+
+        return false;
+    }
+
+    internal void Suspect(int host) => Volatile.Write(ref _suspectUntil[host], Math.Max(1, Environment.TickCount64 + SuspectMs));
+
+    // Lectura antes de escribir: en el camino normal no se ensucia la linea de cache compartida.
+    internal void Trust(int host)
+    {
+        if (Volatile.Read(ref _suspectUntil[host]) != 0) Volatile.Write(ref _suspectUntil[host], 0);
+    }
 
     public async ValueTask DisposeAsync()
     {

@@ -449,6 +449,101 @@ public class GeneratorTest
         Assert.Equal(plainClient.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key), grains.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key));
     }
 
+    // ---- Colocadas (G2): Replicas = 1 con [GrainCluster]; el host sirve la unidad tambien por su GrainsNode y el cliente va al dueno. ----
+
+    static string PlacedSource(
+        string grain = "[Grain(Partitions = 32)]",
+        string contract = """
+            ValueTask<long> Add([GrainKey] long id, int n);
+            int Get([GrainKey] long id);
+            [Interleave] ValueTask TouchAsync([GrainKey] long id, CancellationToken token);
+            """,
+        string impl = """
+            public ValueTask<long> Add(long id, int n) => new(State.Value += n);
+            public int Get(long id) => (int)State.Value;
+            public ValueTask TouchAsync(long id, CancellationToken token) => default;
+            """,
+        string classGrain = "",
+        bool host = true,
+        bool client = true)
+    {
+        var source = Replicated(grain: grain, contract: contract, impl: impl, classGrain: classGrain, withState: false, host: TcpHost + (host ? "\n[GrainCluster]" : ""));
+        if (!host) source = source.Replace("private partial GrainsSetup ConfigureGrains() => throw new NotSupportedException();", "");
+        return client ? source.Replace("public sealed partial class Link;", "[GrainCluster]\npublic sealed partial class Link;") : source;
+    }
+
+    [Fact]
+    public void PlacedUnitIsServedByTheNodeAndRoutedToItsOwner()
+    {
+        var r = RunReplicated(PlacedSource());
+
+        NoErrors(r);
+
+        // Host: la operacion LSL entra en la tabla como en un host; el nodo sirve ademas la unidad por id, en la misma tabla.
+        Assert.Contains("__grains_Counter = new(900000, 30000)", r.Host);
+        Assert.Contains(".EnterAsync(id, this,", Handler(r.Host, "Add"));
+        AssertStartAnchors(r.Host);
+
+        var node = Generated(r, "Host.grains");
+        Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
+        Assert.Contains("__node.AddPlacedUnit(", node);
+        Assert.Contains("new(__grains_Counter_Add_0_Id, __grains_Counter_Add_0),", node);
+        Assert.Contains("new(__grains_Counter_Get_1_Id, __grains_Counter_Get_1),", node);
+        Assert.Contains("new(__grains_Counter_TouchAsync_2_Id, __grains_Counter_TouchAsync_2),", node);
+        Assert.DoesNotContain("AddUnit<", node);
+        Assert.Contains("private const int __grains_Counter_Add_0_Id = ", r.Host);
+
+        Assert.Contains("using var __grain = await __grains_Counter.EnterAsync(__a.Item1, this, static __h => __h.Counter, true, default).ConfigureAwait(false);", node);
+        Assert.Contains("var __result = await __grain.Grain.Add(__a.Item1, __a.Item2).ConfigureAwait(false);", node);
+        Assert.Contains("PlacedReply.Of(__result, static (__o, __v) => __grains_Counter_Add_0_Out(__o, __v));", node);
+        Assert.Contains("var __result = __grain.Grain.Get(__a);", node);
+        // [Interleave] entra sin el turno exclusivo; el token del grain es default y una operacion sin resultado responde Empty.
+        Assert.Contains("__grains_Counter.EnterAsync(__a, this, static __h => __h.Counter, false, default)", node);
+        Assert.Contains("await __grain.Grain.TouchAsync(__a, default).ConfigureAwait(false);\n        return global::SourceCrafter.LiteSpeedLink.Grains.Network.PlacedReply.Empty;", node);
+
+        // Cliente: un router colocado por unidad (sin liberar ni Failover) y cada operacion por su PlacedCallSite.
+        var routers = Generated(r, "Link.grains");
+        Assert.Contains("public required global::SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient Grains", routers);
+        Assert.Contains("private global::SourceCrafter.LiteSpeedLink.Grains.Network.PlacedRouter<long, __grains_Counter_Key> __grains_Counter = null!;", routers);
+        Assert.Matches(@"__grains_Counter = value\.Placed<long, __grains_Counter_Key>\(\d+, 32\);", routers);
+        Assert.DoesNotContain("Failover", routers);
+
+        var link = string.Concat(r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal)).Select(s => s.Value));
+        Assert.Contains("PlacedCallSite.Of(__provider.__grains_Counter, id, __connection).GetRawAsync(", link);
+        Assert.Contains("PlacedCallSite.Of(__provider.__grains_Counter, id, __connection).GetRaw(", link);
+        Assert.DoesNotContain("GrainCallSite", link);
+    }
+
+    [Fact]
+    public void PlacementIsOptInPerContainer()
+    {
+        var none = RunReplicated(PlacedSource(host: false, client: false));
+        var hostOnly = RunReplicated(PlacedSource(client: false));
+        var clientOnly = RunReplicated(PlacedSource(host: false));
+
+        NoErrors(none);
+        NoErrors(hostOnly);
+        NoErrors(clientOnly);
+
+        // Sin [GrainCluster] en el cliente, su salida es la de P1 (sin GrainsClient); sin el en el host, la del host tampoco cambia.
+        static IEnumerable<KeyValuePair<string, string>> Of(PartialHarness.Result r, bool link) =>
+            r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal) == link).OrderBy(s => s.Key);
+
+        Assert.Equal(Of(none, link: true), Of(hostOnly, link: true));
+        Assert.Equal(Of(none, link: false), Of(clientOnly, link: false));
+        Assert.DoesNotContain(none.Sources.Keys, k => k.Contains(".grains", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PlacedGrainOnlyOnItsClassReportsLSLGR025() =>
+        RejectedReplicated(PlacedSource(grain: "", classGrain: "[Grain]", client: false), "LSLGR025", contract: false);
+
+    [Fact]
+    public void PlacedStreamReportsLSLGR026() => RejectedReplicated(PlacedSource(
+        contract: "IAsyncEnumerable<long> Watch([GrainKey] long id, CancellationToken token);",
+        impl: "public async IAsyncEnumerable<long> Watch(long id, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token) { yield return State.Value; await Task.Yield(); }"),
+        "LSLGR026");
+
     [Fact]
     public void BadReplicasReportsLSLGR008() => RejectedReplicated(Replicated(grain: "[Grain(Replicas = 2)]"), "LSLGR008");
 

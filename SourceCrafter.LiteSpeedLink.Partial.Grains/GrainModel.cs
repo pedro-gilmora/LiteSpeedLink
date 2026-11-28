@@ -15,6 +15,7 @@ internal sealed class GrainModel
     private const string Category = "SourceCrafter.LiteSpeedLink.Grains";
     private const string GrainAttribute = "SourceCrafter.LiteSpeedLink.GrainAttribute";
     private const string GrainKeyAttribute = "SourceCrafter.LiteSpeedLink.GrainKeyAttribute";
+    private const string GrainClusterAttribute = "SourceCrafter.LiteSpeedLink.GrainClusterAttribute";
     private const string InterleaveAttribute = "SourceCrafter.LiteSpeedLink.InterleaveAttribute";
     private const string DurableAttribute = "SourceCrafter.LiteSpeedLink.DurableAttribute";
     private const string GrainState = "SourceCrafter.LiteSpeedLink.IGrainState<TState>";
@@ -78,7 +79,7 @@ internal sealed class GrainModel
         "The [GrainKey] type '{1}' of replicated grain unit '{0}' must implement IEquatable<{1}>.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor NetworkMissing = new("LSLGR017", "Replicated grains need the network runtime",
-        "Replicated grain unit '{0}' needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
+        "Grain unit '{0}' is replicated or placed across hosts ([GrainCluster]) and needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicationOnClass = new("LSLGR018", "Replication declared on the grain class",
         "Grain '{0}' sets Replicas or Partitions on its class; declare them on the contract's [Grain], which is what the generated client sees.",
@@ -102,6 +103,14 @@ internal sealed class GrainModel
 
     private static readonly DiagnosticDescriptor StorageMissing = new("LSLGR024", "Grain storage not registered",
         "Grain unit '{0}' uses Storage = \"{1}\": the host container must register exactly one Singleton IGrainStorage with key \"{1}\", resolved synchronously (for example [Singleton<IGrainStorage, MemoryGrainStorage>(\"{1}\")]).",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor PlacedClassOnly = new("LSLGR025", "Placed grain without [Grain] on its contract",
+        "Grain unit '{0}' is placed across hosts ([GrainCluster] on '{1}') but declares [Grain] only on its class: put it on the contract, which is what the generated client routes by.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor PlacedShape = new("LSLGR026", "Unsupported placed operation shape",
+        "Operation '{1}' of grain unit '{0}', placed across hosts ([GrainCluster]), has {2}; placed operations are unary, take by-value wire parameters and an optional CancellationToken, without processors, retries or a server cache.",
         Category, DiagnosticSeverity.Error, true);
 
     private GrainModel(string unitName, string field, string grainFullName, string memberCall) =>
@@ -139,10 +148,19 @@ internal sealed class GrainModel
 
     public bool IsReplicated => Replicas != 1;
 
+    /// <summary>
+    /// <c>Replicas = 1</c> en un contenedor con <c>[GrainCluster]</c>: una activacion por clave en los hosts del cluster (el host la sirve
+    /// tambien por su <c>GrainsNode</c>; el cliente enruta al dueno por el <c>GrainsClient</c>).
+    /// </summary>
+    public bool IsPlaced { get; private set; }
+
+    /// <summary>Va al cluster: replicada o colocada.</summary>
+    public bool IsClustered => IsReplicated || IsPlaced;
+
     /// <summary>Id de la unidad en el cluster: hash estable del nombre del contrato (igual en host y cliente).</summary>
     public int UnitId { get; private set; }
 
-    /// <summary>Operaciones replicadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
+    /// <summary>Operaciones replicadas o colocadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
     public List<ReplicatedOp> Operations { get; } = [];
 
     public ITypeSymbol? KeyType { get; private set; }
@@ -193,6 +211,10 @@ internal sealed class GrainModel
         // Ajustes del turno: los de la clase si lleva [Grain]; si no, los del contrato. La replicacion, solo del contrato.
         model.ReadTurn((classGrain ?? contractGrain)!);
         model.ReadReplication(contractGrain);
+        model.IsPlaced = !model.IsReplicated && container.Symbol is { } host && PlacesGrains(host);
+
+        if (model.IsPlaced && contractGrain is null)
+            model.Diagnostics.Add(Diagnostic.Create(PlacedClassOnly, unitLocation, name, container.Symbol!.Name));
 
         if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions") == true)
             model.Diagnostics.Add(Diagnostic.Create(ReplicationOnClass, unitLocation, name));
@@ -272,7 +294,7 @@ internal sealed class GrainModel
             && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal);
 
     /// <summary>
-    /// Cliente: el modelo del contrato si es una unidad replicada valida (solo reglas del contrato), o <see langword="null"/>. Nunca cae
+    /// Cliente: el modelo del contrato si es una unidad replicada o colocada valida (solo reglas del contrato), o <see langword="null"/>. Nunca cae
     /// en silencio al camino de LSL: un contrato replicado invalido, o un <c>[Durable]</c> sin replicacion, da LSLGR019 en
     /// <paramref name="client"/> con la primera regla rota (el detalle lo da el host).
     /// </summary>
@@ -286,16 +308,23 @@ internal sealed class GrainModel
         {
             model.ReadTurn(grain);
             model.ReadReplication(grain);
+            model.IsPlaced = !model.IsReplicated && PlacesGrains(client);
         }
 
-        if (model.IsReplicated) model.ReadContract(contract, contract.Locations.FirstOrDefault(), compilation, "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient");
+        if (model.IsClustered) model.ReadContract(contract, contract.Locations.FirstOrDefault(), compilation, "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient");
         else if (DurableOutsideReplication(contract).FirstOrDefault() is { } durable) model.Diagnostics.Add(durable);
 
         if (model.Diagnostics.FirstOrDefault() is { } first)
             error = Diagnostic.Create(ClientRule, client.Locations.FirstOrDefault(), client.Name, contract.ToDisplayString(), first.GetMessage(), first.Id);
 
-        return model.IsReplicated && model.IsValid ? model : null;
+        return model.IsClustered && model.IsValid ? model : null;
     }
+
+    /// <summary>Si el contenedor coloca sus grains de un host en el cluster (<c>[GrainCluster]</c>).</summary>
+    public static bool PlacesGrains(INamedTypeSymbol container) => Has(container, GrainClusterAttribute);
+
+    /// <summary>Si el contrato lleva <c>[Grain]</c>.</summary>
+    public static bool IsGrainContract(ITypeSymbol contract) => Grain(contract) is not null;
 
     /// <summary>Si el <c>[Grain]</c> del contrato lo replica (<c>Replicas</c> distinto de 1).</summary>
     public static bool IsReplicatedContract(ITypeSymbol contract) =>
@@ -357,16 +386,20 @@ internal sealed class GrainModel
         }
     }
 
-    /// <summary>Reglas del contrato: claves (LSLGR001/002/005/007) y, si es replicado, las de replicacion (LSLGR008-010, 012-014, 016, 017).</summary>
+    /// <summary>Reglas del contrato: claves (LSLGR001/002/005/007) y, si va al cluster, las de replicacion (LSLGR008-010, 012-014, 016, 017) o las de colocacion (LSLGR008, 017, 026).</summary>
     private void ReadContract(ITypeSymbol contract, Location? unitLocation, Compilation compilation, string networkType)
     {
         var name = UnitName;
         var replicated = IsReplicated;
+        var clustered = IsClustered;
 
         if (replicated && (Replicas is not (3 or 5) || Partitions is <= 0 or > 65536))
             Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
+        // Colocada: Partitions reparte las claves entre los hosts (Replicas = 1 ya es valido).
+        else if (IsPlaced && Partitions is <= 0 or > 65536)
+            Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
 
-        if (replicated && compilation.GetTypeByMetadataName(networkType) is null)
+        if (clustered && compilation.GetTypeByMetadataName(networkType) is null)
             Diagnostics.Add(Diagnostic.Create(NetworkMissing, unitLocation, name));
 
         ITypeSymbol? keyType = null;
@@ -402,7 +435,7 @@ internal sealed class GrainModel
             if (keyType is null) keyType = key.Type;
             else if (!SymbolEqualityComparer.Default.Equals(keyType, key.Type)) mixed = true;
 
-            if (replicated) ReadOperation(method, key, location);
+            if (clustered) ReadOperation(method, key, location);
         }
 
         if (mixed) Diagnostics.Add(Diagnostic.Create(MixedKeys, unitLocation, name));
@@ -427,11 +460,14 @@ internal sealed class GrainModel
 
         if (stream)
         {
-            Diagnostics.Add(Diagnostic.Create(ReplicatedStream, location, UnitName, method.Name));
+            Diagnostics.Add(IsPlaced
+                ? Diagnostic.Create(PlacedShape, location, UnitName, method.Name, "a streamed result")
+                : Diagnostic.Create(ReplicatedStream, location, UnitName, method.Name));
             return;
         }
 
-        if (result is not null && !durable)
+        // Colocada: un solo host ejecuta la llamada, asi que una operacion sin [Durable] puede devolver valor.
+        if (result is not null && !durable && !IsPlaced)
             Diagnostics.Add(Diagnostic.Create(InputReturns, location, UnitName, method.Name));
 
         IParameterSymbol? token = null;
@@ -453,7 +489,9 @@ internal sealed class GrainModel
 
         if (unsupported is not null)
         {
-            Diagnostics.Add(Diagnostic.Create(ReplicatedShape, location, UnitName, method.Name, unsupported));
+            Diagnostics.Add(IsPlaced
+                ? Diagnostic.Create(PlacedShape, location, UnitName, method.Name, unsupported)
+                : Diagnostic.Create(ReplicatedShape, location, UnitName, method.Name, unsupported));
             return;
         }
 

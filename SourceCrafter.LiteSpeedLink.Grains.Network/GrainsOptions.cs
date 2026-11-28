@@ -22,7 +22,7 @@ public sealed class GrainsOptions
 
     public GrainsHostEntry[] Hosts { get; set; } = [];
 
-    /// <summary>Archivo del estado duro de Raft de este host (<see cref="FileRaftStateStore"/>). Solo el host.</summary>
+    /// <summary>Archivo del estado duro de Raft de este host (<see cref="FileRaftStateStore"/>). Solo el host, y solo si tiene unidades replicadas.</summary>
     public string? StatePath { get; set; }
 
     internal GrainTopology ToTopology()

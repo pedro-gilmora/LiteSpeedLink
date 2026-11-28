@@ -11,8 +11,10 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// <item><see cref="Deliver"/>: tramas de <see cref="Cluster.RaftWire"/> de un par; el remitente es el indice de topologia cuyo nombre
 /// coincide con el SAN del certificado autenticado de la conexion, nunca el contenido. Otro epoch o un certificado que no es de
 /// ningun host: se descarta y se cuenta.</item>
-/// <item><see cref="Invoke"/>: cuerpo <c>[prefijo GrainWire][clave][id de op, 4 bytes LE][argumentos]</c>, respuesta de
-/// <see cref="Cluster.GrainWire"/>. Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
+/// <item><see cref="Invoke"/>: de una unidad replicada, cuerpo <c>[prefijo GrainWire][clave][id de op, 4 bytes LE][argumentos]</c> y
+/// respuesta de <see cref="Cluster.GrainWire"/>; de una colocada (<c>[GrainCluster]</c>, <c>Replicas = 1</c>), cuerpo
+/// <c>[id de op, 4 bytes LE][argumentos]</c> y respuesta <c>[0][resultado]</c> o <c>[1][mensaje UTF-8]</c> (ver <see cref="PlacedReply"/>).
+/// Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
 /// </list>
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -39,7 +41,18 @@ public partial class GrainsPeerHost
 
 [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual, Check = CertificateCheck.Chain), ServiceUnit<IGrainsPeer>, ServiceProvider]
 [EditorBrowsable(EditorBrowsableState.Never)]
-public sealed partial class GrainsPeerLink;
+public sealed partial class GrainsPeerLink
+{
+    /// <summary>
+    /// Id de LSL de <see cref="IGrainsPeer.Invoke"/> (FNV-1a de su firma; el que usa <c>GrainsPeer.InvokeAsync</c> generado). Las llamadas
+    /// colocadas escriben el cuerpo en la trama y leen la respuesta del buffer del transporte, sin los arrays de la peticion y la
+    /// respuesta. Si la firma cambia, el host responde con un error y las pruebas de extremo a extremo de colocacion fallan.
+    /// </summary>
+    internal const long InvokeOpId = -652525487;
+
+    /// <summary>La conexion del cliente generado (su campo <c>__connection</c>).</summary>
+    internal Client.TcpConnection Connection => __connection;
+}
 
 // Transitorio: una instancia por llamada. Si el host generado abre un ambito por llamada, la sesion esta en su raiz (la instancia
 // de la conexion), no en el ambito.

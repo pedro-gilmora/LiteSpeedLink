@@ -7,12 +7,13 @@ using SourceCrafter.LiteSpeedLink.Generation;
 namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 
 /// <summary>
-/// Cliente de unidades replicadas (<c>[Grain(Replicas = 3 o 5)]</c> en el contrato): cada operacion va al lider de la particion de su
-/// clave por un <c>GrainRouter</c> en vez de por la conexion de LSL.
+/// Cliente de unidades del cluster: replicadas (<c>[Grain(Replicas = 3 o 5)]</c> en el contrato), cuyas operaciones van al lider de la
+/// particion de su clave por un <c>GrainRouter</c>, y colocadas (<c>Replicas = 1</c> con <c>[GrainCluster]</c> en el cliente), que van
+/// al dueno de la clave por un <c>PlacedRouter</c>; nunca por la conexion de LSL.
 /// <list type="bullet">
-/// <item>Solo se intercepta la eleccion de conexion: la expresion pasa a ser un <c>GrainCallSite</c> con la misma forma que
-/// <c>GetRaw(Async)</c>, asi que la llamada sigue usando el escritor y el lector de LSL y conserva su camino directo (sin
-/// <c>async</c>). Las demas operaciones y unidades quedan byte a byte igual.</item>
+/// <item>Solo se intercepta la eleccion de conexion: la expresion pasa a ser un <c>GrainCallSite</c>/<c>PlacedCallSite</c> con la misma
+/// forma que <c>GetRaw(Async)</c>, asi que la llamada sigue usando el escritor y el lector de LSL y conserva su camino directo (sin
+/// <c>async</c>). Las demas operaciones y unidades quedan byte a byte igual; sin <c>[GrainCluster]</c>, una unidad de un host tambien.</item>
 /// <item>El <c>GrainsClient</c> (conexiones del cluster) lo pone quien crea el cliente: <c>new Link(...) { Grains = grains }</c>. Es
 /// <c>required</c>, asi que olvidarlo no compila; las conexiones son de quien lo crea y las comparten todos sus clientes. Los routers
 /// se crean al asignarlo y se liberan con el cliente.</item>
@@ -33,12 +34,14 @@ public sealed class GrainsClientWriter : LslClientWriter
     {
         var method = op.Method;
 
-        // El id de operacion no se escribe aqui: GrainCallSite lo recibe de LSL en GetRaw(Async) y es el que viaja.
+        // El id de operacion no se escribe aqui: GrainCallSite/PlacedCallSite lo reciben de LSL en GetRaw(Async) y es el que viaja.
         if (op.Unit.Contract.Symbol is { } contract
             && models.TryGetValue(contract, out var model) && model is { IsValid: true }
             && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed)
-            w.Append(Network + "GrainCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
-                + (routed.Durable ? "true" : "false") + ", " + w.Lower + ")");
+            w.Append(model.IsPlaced
+                ? Network + "PlacedCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + w.Lower + ")"
+                : Network + "GrainCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
+                    + (routed.Durable ? "true" : "false") + ", " + w.Lower + ")");
         else
             base.WriteConnectionChoice(op, w);
     }
@@ -51,9 +54,11 @@ public sealed class GrainsClientWriter : LslClientWriter
             .Distinct<ITypeSymbol>(SymbolEqualityComparer.Default)
             .ToArray();
 
-        // Dos contratos replicados con el mismo nombre corto (A.ICounter, B.ICounter): sus miembros llevan el nombre completo.
-        var shortNames = contracts.Where(GrainModel.IsReplicatedContract).GroupBy(GrainModel.UnitNameOf).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
-        List<GrainModel> replicated = [];
+        // Dos contratos del cluster con el mismo nombre corto (A.ICounter, B.ICounter): sus miembros llevan el nombre completo.
+        var clustered = GrainModel.PlacesGrains(container.Symbol);
+        var shortNames = contracts.Where(c => GrainModel.IsReplicatedContract(c) || clustered && GrainModel.IsGrainContract(c))
+            .GroupBy(GrainModel.UnitNameOf).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        List<GrainModel> routed = [];
 
         foreach (var contract in contracts)
         {
@@ -66,19 +71,20 @@ public sealed class GrainsClientWriter : LslClientWriter
 
             if (error is not null) output.ReportDiagnostic(error);
 
-            if (models[contract] is { } model) replicated.Add(model);
+            if (models[contract] is { } model) routed.Add(model);
         }
 
-        foreach (var d in GrainModel.CheckUnitIds(replicated, container.Symbol)) output.ReportDiagnostic(d);
+        foreach (var d in GrainModel.CheckUnitIds(routed, container.Symbol)) output.ReportDiagnostic(d);
 
         // Las que chocan quedan invalidas (WriteConnectionChoice tampoco las enruta).
-        replicated.RemoveAll(m => !m.IsValid);
+        routed.RemoveAll(m => !m.IsValid);
 
-        if (replicated.Count == 0) return;
+        if (routed.Count == 0) return;
 
-        foreach (var model in replicated) output.AddDisposer(model.Field, true);
+        // Los routers colocados no tienen nada que liberar (sin timer ni sesion).
+        foreach (var model in routed.Where(m => m.IsReplicated)) output.AddDisposer(model.Field, true);
 
-        output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Routers(container, replicated));
+        output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Routers(container, routed));
     }
 
     private static string Routers(in ContainerDescriptor c, List<GrainModel> units)
@@ -92,13 +98,14 @@ public sealed class GrainsClientWriter : LslClientWriter
         code.Append("partial class ").Append(c.ClassName).Append("\n{\n    private ").Append(Network).Append("GrainsClient __grains = null!;\n");
 
         foreach (var u in units)
-            code.Append("\n    private ").Append(Cluster).Append("GrainRouter<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key> ").Append(u.Field).Append(" = null!;\n");
+            code.Append("\n    private ").Append(u.IsPlaced ? Network + "PlacedRouter<" : Cluster + "GrainRouter<")
+                .Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key> ").Append(u.Field).Append(" = null!;\n");
 
         code.Append($$"""
 
                 /// <summary>
-                /// Conexiones del cluster para las unidades replicadas: obligatorio al crear el cliente (<c>new ...(...) { Grains = grains }</c>). Es de
-                /// quien lo crea, que lo libera despues de sus clientes; los routers de este cliente se crean aqui y se liberan con el.
+                /// Conexiones del cluster para las unidades replicadas y colocadas: obligatorio al crear el cliente (<c>new ...(...) { Grains = grains }</c>).
+                /// Es de quien lo crea, que lo libera despues de sus clientes; los routers de este cliente se crean aqui y se liberan con el.
                 /// </summary>
                 public required {{Network}}GrainsClient Grains
                 {
@@ -111,23 +118,30 @@ public sealed class GrainsClientWriter : LslClientWriter
             """);
 
         foreach (var u in units)
-            code.Append("            ").Append(u.Field).Append(" = value.Router<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key>(").Append(u.UnitId)
-                .Append(", ").Append(u.Partitions).Append(", ").Append(u.Replicas).Append(", new() { DedupRetentionMs = ").Append(GrainsHostWriter.DedupRetentionMs).Append(" });\n");
+        {
+            if (u.IsPlaced)
+                code.Append("            ").Append(u.Field).Append(" = value.Placed<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key>(").Append(u.UnitId)
+                    .Append(", ").Append(u.Partitions).Append(");\n");
+            else
+                code.Append("            ").Append(u.Field).Append(" = value.Router<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key>(").Append(u.UnitId)
+                    .Append(", ").Append(u.Partitions).Append(", ").Append(u.Replicas).Append(", new() { DedupRetentionMs = ").Append(GrainsHostWriter.DedupRetentionMs).Append(" });\n");
+        }
 
         code.Append("        }\n    }\n");
 
         foreach (var u in units)
         {
-            code.Append($$"""
+            if (u.IsReplicated)
+                code.Append($$"""
 
-                    /// <summary>Cambio de lider de una particion de {{u.ContractName}} (ver <c>GrainRouter.Failover</c>).</summary>
-                    public event global::System.Action<{{Cluster}}GrainFailover>? {{u.Alias}}Failover
-                    {
-                        add => {{u.Field}}.Failover += value;
-                        remove => {{u.Field}}.Failover -= value;
-                    }
+                        /// <summary>Cambio de lider de una particion de {{u.ContractName}} (ver <c>GrainRouter.Failover</c>).</summary>
+                        public event global::System.Action<{{Cluster}}GrainFailover>? {{u.Alias}}Failover
+                        {
+                            add => {{u.Field}}.Failover += value;
+                            remove => {{u.Field}}.Failover -= value;
+                        }
 
-                """);
+                    """);
 
             Wire.KeyCodec(code, u.Field + "_Key", u.KeyType!);
         }

@@ -29,3 +29,5 @@ LSLGR021 | SourceCrafter.LiteSpeedLink.Grains | Error | Storage on a replicated 
 LSLGR022 | SourceCrafter.LiteSpeedLink.Grains | Error | Storage and IPersistentGrain<TState> go together
 LSLGR023 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid persistent grain state
 LSLGR024 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain storage not registered
+LSLGR025 | SourceCrafter.LiteSpeedLink.Grains | Error | Placed grain without [Grain] on its contract
+LSLGR026 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported placed operation shape

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
@@ -16,9 +17,10 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<TKey, TState> Handler, bool Durable);
 
 /// <summary>
-/// Raiz de composicion de un host de grains replicados: topologia desde <see cref="GrainsOptions"/>, <see cref="FileRaftStateStore"/>
-/// en <see cref="GrainsOptions.StatePath"/>, <see cref="GrainsHost"/>, el listener de <see cref="IGrainsPeer"/> en la direccion de
-/// <see cref="GrainsOptions.Self"/> y un <see cref="LslRaftTransport"/> hacia los demas hosts.
+/// Raiz de composicion de un host de grains del cluster (replicados y colocados): topologia desde <see cref="GrainsOptions"/>,
+/// <see cref="FileRaftStateStore"/> en <see cref="GrainsOptions.StatePath"/> (sin el, solo unidades colocadas), <see cref="GrainsHost"/>, el
+/// listener de <see cref="IGrainsPeer"/> en la direccion de <see cref="GrainsOptions.Self"/> y un <see cref="LslRaftTransport"/> hacia los
+/// demas hosts.
 /// <list type="bullet">
 /// <item>Identidad: un par es el host cuyo nombre o IP coincide con el SAN de su certificado (validado contra <c>clusterCa</c>); las
 /// tramas de un certificado que no es de ningun host (<see cref="UnidentifiedFrames"/>) o de otro epoch
@@ -38,18 +40,21 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     readonly LslRaftTransport _transport;
     readonly PeerListener _listener;
     readonly long _epoch;
-    // Solo se escribe antes de Start (lo exige GrainsHost.AddUnit); despues solo se lee.
+    readonly bool _hasStatePath;
+    // Solo se escribe antes de Start (lo exige GrainsHost.AddUnit; AddPlacedUnit con _started); despues solo se lee.
     readonly Dictionary<int, IUnitEndpoint> _units = new();
     int _disposed;
+    bool _started;
     long _epochMismatchFrames;
     long _unidentifiedFrames;
     long _rejectedCalls;
 
-    GrainsNode(GrainsHost host, LslRaftTransport transport, X509Certificate2 certificate, X509Certificate2 clusterCa)
+    GrainsNode(GrainsHost host, LslRaftTransport transport, X509Certificate2 certificate, X509Certificate2 clusterCa, bool hasStatePath)
     {
         _host = host;
         _transport = transport;
         _epoch = host.Topology.Epoch;
+        _hasStatePath = hasStatePath;
         _listener = new PeerListener(host.Topology, host.SelfIndex, certificate, clusterCa, this);
     }
 
@@ -68,14 +73,15 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         GrainTopology topology = options.ToTopology();
         int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
         if ((uint)self >= (uint)topology.Count) throw new ArgumentOutOfRangeException(nameof(options), $"Grains.Self {self} is not an index of Grains.Hosts.");
-        if (string.IsNullOrWhiteSpace(options.StatePath)) throw new ArgumentException("Grains.StatePath is required on a host.", nameof(options));
 
         var transport = new LslRaftTransport(topology, self, certificate, clusterCa);
-        var store = new FileRaftStateStore(options.StatePath);
+        // Sin StatePath (un host solo con unidades colocadas) no hay estado de Raft que guardar; AddUnit lo exige a una replicada.
+        bool hasStatePath = !string.IsNullOrWhiteSpace(options.StatePath);
+        IRaftStateStore store = hasStatePath ? new FileRaftStateStore(options.StatePath!) : new MemoryRaftStateStore();
         try
         {
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
-            return new GrainsNode(host, transport, certificate, clusterCa);
+            return new GrainsNode(host, transport, certificate, clusterCa, hasStatePath);
         }
         catch
         {
@@ -122,6 +128,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         where TStateCodec : struct, IStateCodec<TState>
     {
         ArgumentNullException.ThrowIfNull(operations);
+        if (!_hasStatePath) throw new InvalidOperationException("Grains.StatePath is required on a host with replicated grain units.");
         var byId = new Dictionary<int, GrainOperation<TKey, TState>>(operations.Length);
         foreach (GrainOperation<TKey, TState> operation in operations)
         {
@@ -134,11 +141,33 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         return unit;
     }
 
+    /// <summary>
+    /// Unidad colocada (<c>[GrainCluster]</c>, <c>Replicas = 1</c>) con sus operaciones, por id; antes de <see cref="StartAsync"/>. Acepta
+    /// cualquier clave (el cliente elige el host): cada handler entra en la <c>GrainTable</c> del host, y los etags del almacen protegen
+    /// el estado si otra activacion de la misma clave vive en otro host.
+    /// </summary>
+    public void AddPlacedUnit(int unitId, PlacedOperation[] operations)
+    {
+        ArgumentNullException.ThrowIfNull(operations);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_started) throw new InvalidOperationException("Grain units are added before the node starts.");
+
+        var byId = new Dictionary<int, PlacedHandler>(operations.Length);
+        foreach (PlacedOperation operation in operations)
+        {
+            if (operation.Handler is null) throw new ArgumentException("Every operation needs a handler.", nameof(operations));
+            if (!byId.TryAdd(operation.Id, operation.Handler)) throw new ArgumentException($"Grain operation id {operation.Id} appears twice.", nameof(operations));
+        }
+
+        if (!_units.TryAdd(unitId, new PlacedEndpoint(byId))) throw new ArgumentException($"Grain unit {unitId} is already registered.", nameof(unitId));
+    }
+
     /// <summary>Arranca el host (encarnacion, enlace del transporte, timer) y despues el listener.</summary>
     public Task StartAsync(CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _started = true;
         _host.Start();
         _listener.Start();
         return Task.CompletedTask;
@@ -203,6 +232,47 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
         // Lanza sincronamente si el cuerpo esta mal formado; una op desconocida responde Failed.
         ValueTask<byte[]> InvokeAsync(byte[] body);
+    }
+
+    sealed class PlacedEndpoint(Dictionary<int, PlacedHandler> operations) : IUnitEndpoint
+    {
+        public int LedPartitions => 0;
+
+        public ValueTask<byte[]> InvokeAsync(byte[] body)
+        {
+            if (body.Length < sizeof(int)) throw new InvalidDataException("Grain call without an operation id.");
+
+            int id = BinaryPrimitives.ReadInt32LittleEndian(body);
+            // Id desconocido (cliente de otra version del contrato): falla, nunca ejecuta otra operacion.
+            if (!operations.TryGetValue(id, out PlacedHandler? handler)) return new(PlacedReply.Fail($"Unknown grain operation {id}."));
+
+            ValueTask<byte[]> pending;
+            try
+            {
+                // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
+                pending = handler(body.AsMemory(sizeof(int)));
+            }
+            catch (Exception e)
+            {
+                return new(PlacedReply.Fail(e.Message));
+            }
+
+            return pending.IsCompletedSuccessfully ? pending : SettleAsync(pending);
+        }
+
+        // Un handler que lanza (el grain, el turno o un conflicto de etag) responde Failed con ex.Message, como una unidad replicada.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        static async ValueTask<byte[]> SettleAsync(ValueTask<byte[]> pending)
+        {
+            try
+            {
+                return await pending.ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                return PlacedReply.Fail(e.Message);
+            }
+        }
     }
 
     sealed class UnitEndpoint<TKey, TCodec, TState, TStateCodec>(GrainUnit<TKey, TCodec, TState, TStateCodec> unit, Dictionary<int, GrainOperation<TKey, TState>> operations)

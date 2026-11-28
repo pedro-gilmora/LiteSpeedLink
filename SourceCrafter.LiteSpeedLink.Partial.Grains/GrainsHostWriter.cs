@@ -17,6 +17,8 @@ namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 /// operacion de LSL. <c>StartGrainsAsync</c>/<c>StopGrainsAsync</c> (publicos, idempotentes) lo arrancan y paran; el <c>__Start</c> del
 /// host los llama (arranque antes de escuchar, parada en su <c>onFinalize</c>, antes de liberar el contenedor). Sus operaciones LSL no se
 /// sirven: el cliente generado las enruta al cluster.</item>
+/// <item>Colocadas (<c>Replicas = 1</c> con <c>[GrainCluster]</c> en el contenedor): su <c>GrainTable</c> como en un host, y ademas el mismo
+/// nodo las sirve por id de operacion, cada llamada en esa tabla; sus operaciones LSL se siguen sirviendo igual.</item>
 /// </list>
 /// El resto queda intacto.
 /// </summary>
@@ -38,7 +40,7 @@ public sealed class GrainsHostWriter : LslHostWriter
 
     public override void WriteStart(in ContainerDescriptor c, CodeWriter w)
     {
-        if (Models(c).Any(m => m is { IsValid: true, IsReplicated: true }))
+        if (Models(c).Any(m => m is { IsValid: true, IsClustered: true }))
             w.Append(WithNode(w.Lower));
         else
             base.WriteStart(c, w);
@@ -53,7 +55,8 @@ public sealed class GrainsHostWriter : LslHostWriter
             if (model is { IsValid: true, IsReplicated: false })
                 w.Line("private readonly global::SourceCrafter.LiteSpeedLink.GrainTable<" + model.KeyFullName + ", " + model.GrainFullName + "> "
                     + model.Field + " = new(" + model.IdleTimeoutMs + ", " + model.TurnTimeoutMs + ");");
-            else if (model is { IsValid: true })
+
+            if (model is { IsValid: true, IsClustered: true })
                 foreach (var op in model.Operations)
                 {
                     // Sin el id de LSL no hay despacho correcto posible: lanza (SCLSL028) en vez de inventarlo.
@@ -86,7 +89,11 @@ public sealed class GrainsHostWriter : LslHostWriter
         switch (Valid(op, w))
         {
             case null: base.WriteResolution(op, w); break;
-            case { IsReplicated: false }: w.Append(w.Local("__grain") + ".Grain"); break;
+            case { IsReplicated: false } placed:
+                // Colocada: la operacion LSL se sirve igual (misma tabla) y el nodo la sirve tambien por su id.
+                if (placed.IsPlaced) opIds[op.Method] = op.OpId;
+                w.Append(w.Local("__grain") + ".Grain");
+                break;
             // El estado vive en el cluster: servirla aqui la ejecutaria sin turno ni replicacion.
             case { } model:
                 opIds[op.Method] = op.OpId;
@@ -98,8 +105,7 @@ public sealed class GrainsHostWriter : LslHostWriter
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)
     {
-        List<GrainModel> replicated = [];
-        List<GrainModel> persistent = [];
+        List<GrainModel> valid = [];
         HashSet<ITypeSymbol> seen = new(SymbolEqualityComparer.Default);
 
         foreach (var service in container.Services)
@@ -114,26 +120,29 @@ public sealed class GrainsHostWriter : LslHostWriter
 
             foreach (var d in model.Diagnostics) output.ReportDiagnostic(d);
 
-            if (!model.IsValid) continue;
+            if (model.IsValid) valid.Add(model);
+        }
 
-            if (model.IsReplicated) replicated.Add(model);
-            else
-            {
-                output.AddDisposer(model.Field, true);
-                if (model is { IsPersistent: true, KeyType: not null }) persistent.Add(model);
-            }
+        // Las que chocan quedan invalidas: tampoco se parchea __Start ni se tocan sus operaciones.
+        foreach (var d in GrainModel.CheckUnitIds(valid.Where(m => m.IsClustered), container.Symbol)) output.ReportDiagnostic(d);
+
+        valid.RemoveAll(m => !m.IsValid);
+
+        List<GrainModel> persistent = [];
+
+        foreach (var model in valid.Where(m => !m.IsReplicated))
+        {
+            output.AddDisposer(model.Field, true);
+            if (model is { IsPersistent: true, KeyType: not null }) persistent.Add(model);
         }
 
         if (persistent.Count > 0)
             output.AddSource((container.Namespace is { Length: > 0 } pns ? pns + "." : "") + container.ClassName + ".persistence", Persistence(container, persistent));
 
-        foreach (var d in GrainModel.CheckUnitIds(replicated, container.Symbol)) output.ReportDiagnostic(d);
+        var clustered = valid.Where(m => m.IsClustered).ToList();
 
-        // Las que chocan quedan invalidas: tampoco se parchea __Start ni se tocan sus operaciones.
-        replicated.RemoveAll(m => !m.IsValid);
-
-        if (replicated.Count > 0)
-            output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, replicated));
+        if (clustered.Count > 0)
+            output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, clustered));
     }
 
     /// <summary>
@@ -190,7 +199,7 @@ public sealed class GrainsHostWriter : LslHostWriter
                 private readonly global::System.Threading.SemaphoreSlim __grains_gate = new(1, 1);
 
                 /// <summary>
-                /// Topologia, certificados y opciones del nodo de grains replicados de este host; se llama en cada arranque del nodo. Por
+                /// Topologia, certificados y opciones del nodo de grains del cluster de este host; se llama en cada arranque del nodo. Por
                 /// ejemplo, <c>new(GrainsSettings, certificate, clusterCa)</c> con <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> en el
                 /// contenedor.
                 /// <para>
@@ -205,7 +214,7 @@ public sealed class GrainsHostWriter : LslHostWriter
                 [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Advanced)]
                 public {{Network}}GrainsNode? GrainsNode => global::System.Threading.Volatile.Read(ref __grains_node);
 
-                /// <summary>Arranca el nodo de grains replicados (<see cref="ConfigureGrains"/>); si ya esta en marcha no hace nada.</summary>
+                /// <summary>Arranca el nodo de grains del cluster (<see cref="ConfigureGrains"/>); si ya esta en marcha no hace nada.</summary>
                 public async global::System.Threading.Tasks.Task StartGrainsAsync(global::System.Threading.CancellationToken token = default)
                 {
                     await __grains_gate.WaitAsync(token).ConfigureAwait(false);
@@ -224,6 +233,18 @@ public sealed class GrainsHostWriter : LslHostWriter
 
         foreach (var u in units)
         {
+            if (u.IsPlaced)
+            {
+                // (id de operacion de LSL, handler): cada handler entra en la GrainTable de la unidad, como la operacion LSL.
+                code.Append("                __node.AddPlacedUnit(").Append(u.UnitId).Append(",\n                [\n");
+
+                foreach (var op in u.Operations)
+                    code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ").Append(Handler(u, op)).Append("),\n");
+
+                code.Append("                ]);\n");
+                continue;
+            }
+
             code.Append("                __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
                 .Append(u.Field).Append("_State>(").Append(u.UnitId).Append(", new() { Partitions = ").Append(u.Partitions).Append(", Replicas = ").Append(u.Replicas)
                 .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n                [\n");
@@ -278,7 +299,11 @@ public sealed class GrainsHostWriter : LslHostWriter
 
             """);
 
-        foreach (var u in units) Unit(code, u);
+        foreach (var u in units)
+        {
+            if (u.IsPlaced) Placed(code, u);
+            else Unit(code, u);
+        }
 
         return code.Append("}\n").ToString().Replace("\r\n", "\n");
     }
@@ -324,6 +349,58 @@ public sealed class GrainsHostWriter : LslHostWriter
     }
 
     private static string Handler(GrainModel u, ReplicatedOp op) => u.Field + "_" + op.Method.Name + "_" + op.Index;
+
+    /// <summary>
+    /// Unidad colocada: por operacion, el lector de la peticion de LSL (todos los parametros del cable, clave incluida), el escritor del
+    /// resultado y un handler que entra en la <c>GrainTable</c> de la unidad (la misma activacion, turno y estado persistido que la
+    /// operacion LSL) y devuelve la respuesta de <c>PlacedReply</c>. Si el grain lanza, el nodo responde Failed con el mensaje.
+    /// </summary>
+    private static void Placed(StringBuilder code, GrainModel u)
+    {
+        foreach (var op in u.Operations)
+        {
+            var name = Handler(u, op);
+            var wire = op.Wire.ToList();
+            var single = wire.Count == 1;
+
+            code.Append("\n    private static ").Append(single ? Wire.Name(wire[0].Type) : "(" + string.Join(", ", wire.Select(p => Wire.Name(p.Type))) + ")")
+                .Append(' ').Append(name).Append("_Args(global::System.ReadOnlySpan<byte> source)\n    {\n")
+                .Append("        using var __s = ").Append(Wire.ReaderPool).Append(".Rent(null);\n")
+                .Append("        var __r = new ").Append(Wire.Reader).Append("(source, __s);\n");
+
+            for (var i = 0; i < wire.Count; i++) code.Append("        var __a").Append(i).Append(" = ").Append(Wire.Read(wire[i].Type)).Append(";\n");
+
+            code.Append("        return ").Append(single ? "__a0" : "(" + string.Join(", ", wire.Select((_, i) => "__a" + i)) + ")").Append(";\n    }\n");
+
+            if (op.Result is { } result)
+                code.Append("\n    private static void ").Append(name).Append("_Out(").Append(Wire.BufferWriter).Append(" writer, ").Append(Wire.Name(result)).Append(" value)\n    {\n")
+                    .Append("        using var __s = ").Append(Wire.WriterPool).Append(".Rent(null);\n")
+                    .Append("        var __w = new ").Append(Wire.Writer).Append('<').Append(Wire.BufferWriter).Append(">(ref writer, __s);\n")
+                    .Append("        ").Append(Wire.Write(result, "value")).Append("\n        __w.Flush();\n    }\n");
+
+            string Arg(IParameterSymbol p) =>
+                SymbolEqualityComparer.Default.Equals(p, op.Token) ? "default" : single ? "__a" : "__a.Item" + (wire.IndexOf(p) + 1);
+
+            var invoke = "__grain.Grain." + Wire.Identifier(op.Method.Name) + "(" + string.Join(", ", op.Method.Parameters.Select(Arg)) + ")";
+            var exclusive = !(u.Reentrant || GrainModel.IsInterleaved(op.Method));
+            var activate = u.IsPersistent ? ", static (__h, __k, __g) => __h." + u.Field + "_Activate(__k, __g)" : "";
+
+            if (op.Awaitable) invoke = "await " + invoke + ".ConfigureAwait(false)";
+
+            // Sin token: la llamada no se cancela a medias (a lo sumo una vez); el turno vence con TurnTimeoutMs.
+            code.Append("\n    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]\n")
+                .Append("    private async global::System.Threading.Tasks.ValueTask<byte[]> ").Append(name).Append("(global::System.ReadOnlyMemory<byte> __args)\n    {\n")
+                .Append("        var __a = ").Append(name).Append("_Args(__args.Span);\n")
+                .Append("        using var __grain = await ").Append(u.Field).Append(".EnterAsync(").Append(Arg(op.Key)).Append(", this, static __h => __h.").Append(u.MemberCall)
+                .Append(activate).Append(", ").Append(exclusive ? "true" : "false").Append(", default).ConfigureAwait(false);\n");
+
+            if (op.Result is not null)
+                code.Append("        var __result = ").Append(invoke).Append(";\n        return ").Append(Network).Append("PlacedReply.Of(__result, static (__o, __v) => ")
+                    .Append(name).Append("_Out(__o, __v));\n    }\n");
+            else
+                code.Append("        ").Append(invoke).Append(";\n        return ").Append(Network).Append("PlacedReply.Empty;\n    }\n");
+        }
+    }
 
     private static void Unit(StringBuilder code, GrainModel u)
     {
