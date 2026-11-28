@@ -131,12 +131,19 @@ public readonly struct GrainCallSite<TKey, TCodec>
     /// </summary>
     public ValueTask<TOut> GetRawAsync<TState, TOut>(long id, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token = default)
     {
-        var args = new ArrayBufferWriter<byte>(64);
+        // Escritor reutilizado por hilo y args en un array de tamano exacto (el router lo guarda hasta confirmarlo).
+        ArrayBufferWriter<byte> args = t_args ??= new ArrayBufferWriter<byte>(256);
+        args.ResetWrittenCount();
         BinaryPrimitives.WriteInt32LittleEndian(args.GetSpan(sizeof(int)), checked((int)id));
         args.Advance(sizeof(int));
         write(args, state);
-        return ReadAsync(_router.CallAsync(_key, _durable, args.WrittenMemory, token), read);
+        byte[] owned = args.WrittenSpan.ToArray();
+        // Un argumento grande no deja su buffer retenido en el hilo.
+        if (args.Capacity > 64 * 1024) t_args = null;
+        return ReadAsync(_router.CallAsync(_key, _durable, owned, token), read);
     }
+
+    [ThreadStatic] static ArrayBufferWriter<byte>? t_args;
 
     /// <summary>Variante sincrona de los contratos sincronos: bloquea, como <c>GetRaw</c> de LSL sobre una conexion async.</summary>
     public TOut GetRaw<TState, TOut>(long id, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token = default)

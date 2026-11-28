@@ -441,11 +441,13 @@ public sealed class RaftNode
         }
 
         // El resto de pares recibe los entries al confirmar el envio anterior.
+        RaftEntry[]? shared = null;
+        long sharedNext = 0;
         for (int i = 0; i < _voters.Length; i++)
         {
             if (i != _self && _next[i] == from)
             {
-                SendAppend(i, now);
+                SendAppend(i, now, ref shared, ref sharedNext);
             }
         }
     }
@@ -823,11 +825,13 @@ public sealed class RaftNode
         // contacto posterior a t0.
         _roundSentAt[_round % _roundSentAt.Length] = (_round, now);
         _nextHeartbeat = now + _options.HeartbeatIntervalMs;
+        RaftEntry[]? shared = null;
+        long sharedNext = 0;
         for (int i = 0; i < _voters.Length; i++)
         {
             if (i != _self)
             {
-                SendAppend(i, now);
+                SendAppend(i, now, ref shared, ref sharedNext);
             }
         }
     }
@@ -836,6 +840,14 @@ public sealed class RaftNode
     // como mucho uno por ElectionTimeoutMinMs mientras no responda.
     // Commit lleva el CommitIndex completo: el seguidor solo compromete min(Commit, match) y el aprendiz lo usa para salir de Recovering.
     void SendAppend(int peer, long now)
+    {
+        RaftEntry[]? shared = null;
+        long sharedNext = 0;
+        SendAppend(peer, now, ref shared, ref sharedNext);
+    }
+
+    // shared/sharedNext: tramo ya cortado en esta vuelta (Replicate, latido) para reutilizarlo en el siguiente par con el mismo next.
+    void SendAppend(int peer, long now, ref RaftEntry[]? shared, ref long sharedNext)
     {
         long next = _next[peer];
         int max = _options.MaxEntriesPerAppend;
@@ -866,8 +878,24 @@ public sealed class RaftNode
         }
 
         Log.TryTerm(next - 1, out long prevTerm);
-        _slice.Clear();
-        Log.Slice(next, max, _slice, _options.MaxAppendBytes);
+        RaftEntry[] entries;
+        // Pares al dia piden el mismo tramo en la misma vuelta: un solo array para todos (nadie modifica Entries).
+        if (shared is not null && sharedNext == next && max == _options.MaxEntriesPerAppend)
+        {
+            entries = shared;
+        }
+        else
+        {
+            _slice.Clear();
+            Log.Slice(next, max, _slice, _options.MaxAppendBytes);
+            entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray();
+            if (max == _options.MaxEntriesPerAppend)
+            {
+                shared = entries;
+                sharedNext = next;
+            }
+        }
+
         Send(new RaftMessage
         {
             Type = RaftMessageType.Append,
@@ -875,7 +903,7 @@ public sealed class RaftNode
             Term = Term,
             LogTerm = prevTerm,
             Index = next - 1,
-            Entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray(),
+            Entries = entries,
             Commit = CommitIndex,
             Round = _round,
             Incarnation = _fencedIncarnation[peer],

@@ -267,9 +267,8 @@ public sealed class PartitionMachine<TKey, TCodec>
                     batch.Serialize = false;
                 }
 
-                var entry = new KeyEntry<TKey>(Stamp(now), key, batch.HasState, batch.State, batch.Calls.ToArray());
                 _writer.ResetWrittenCount();
-                KeyEntryCodec<TKey, TCodec>.Write(_writer, entry);
+                KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls));
                 if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
                 {
                     _pushedBack = true;

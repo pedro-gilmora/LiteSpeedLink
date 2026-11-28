@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Replication;
@@ -24,8 +25,9 @@ public readonly record struct GrainFailover(int Partition, int From, int To, int
 /// llamada al conector. Por clave, un solo hilo a la vez envia (bandera Pumping), en orden de seq y con a lo sumo
 /// <see cref="GrainRouterOptions.MaxInFlightPerKey"/> en vuelo; la repeticion va antes que las llamadas nuevas. Las respuestas a
 /// intentos de una epoca anterior de la clave (antes de su ultima repeticion completa) solo cuentan si son finales. Esos intentos
-/// viejos siguen ocupando hueco de la ventana hasta responder o vencer, asi que retrasan una repeticion como mucho
-/// <see cref="GrainRouterOptions.AttemptTimeoutMs"/>. El timeout no depende de que el conector respete su token.
+/// viejos siguen ocupando hueco de la ventana hasta responder o vencer, asi que retrasan una repeticion como mucho 1,25 x
+/// <see cref="GrainRouterOptions.AttemptTimeoutMs"/>. Los plazos los barre el timer del router (sin CTS ni timer por intento) y no
+/// dependen del conector: su token es la vida del router, no el plazo del intento.
 /// </para>
 /// <para>
 /// Contrato: <c>args</c> se guarda sin copiar hasta que el request se confirma (puede repetirse despues de que la llamada
@@ -72,6 +74,24 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         public int Replayed;
     }
 
+    // Un intento en vuelo, reutilizado (pool bajo _gate). Vive en una lista enlazada en orden de envio: con el mismo plazo para todos,
+    // los plazos crecen a lo largo de la lista y el barrido del timer para en el primero que no vencio.
+    sealed class Attempt
+    {
+        public readonly Action Continuation;
+        public KeyState State = null!;
+        public long Seq;
+        public int Host;
+        public int Epoch;
+        public long Deadline;
+        // Lo marco el barrido (ya fuera de la lista): su respuesta o excepcion se descarta.
+        public bool Expired;
+        public Attempt? Prev, Next;
+        public ConfiguredValueTaskAwaitable<GrainReply>.ConfiguredValueTaskAwaiter Awaiter;
+
+        public Attempt(GrainRouter<TKey, TCodec> router) => Continuation = () => router.OnCompleted(this);
+    }
+
     readonly GrainTopology _topology;
     readonly int _unit;
     readonly int _partitions;
@@ -88,9 +108,13 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     readonly PartitionState?[] _states;
     readonly long[] _suspectUntil;
     readonly List<(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload)> _scratch = new();
+    readonly Stack<Attempt> _attemptPool = new();
+    Attempt? _oldest, _newest;
+    long _nextConfirm;
     readonly CancellationTokenSource _lifetime = new();
     // Copiado en el constructor: sigue usable tras Dispose de _lifetime (cancelado antes de liberarlo).
     readonly CancellationToken _stopping;
+    // Barre los plazos de los intentos (cada AttemptTimeoutMs / 4) y confirma lo inactivo (cada ConfirmIntervalMs).
     readonly Timer _confirmTimer;
     bool _disposed;
 
@@ -121,7 +145,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         _states = new PartitionState?[partitions];
         _suspectUntil = new long[topology.Count];
         _stopping = _lifetime.Token;
-        _confirmTimer = new Timer(static s => ((GrainRouter<TKey, TCodec>)s!).Confirm(), this, options.ConfirmIntervalMs, options.ConfirmIntervalMs);
+        _nextConfirm = Now + options.ConfirmIntervalMs;
+        int period = Math.Min(options.ConfirmIntervalMs, Math.Max(options.AttemptTimeoutMs / 4, 1));
+        _confirmTimer = new Timer(static s => ((GrainRouter<TKey, TCodec>)s!).Tick(), this, period, period);
     }
 
     /// <summary>
@@ -222,7 +248,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         while (true)
         {
             Outgoing item;
-            int host, epoch;
+            Attempt attempt;
             lock (_gate)
             {
                 if (_disposed || state.Holding || state.Queue.Count == 0 || state.InFlight >= _options.MaxInFlightPerKey)
@@ -238,75 +264,105 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 state.InFlight++;
                 state.LastActivity = Now;
                 state.MaxSent = Math.Max(state.MaxSent, item.Request.Seq);
-                host = TargetOf(state);
-                epoch = state.Epoch;
+                attempt = Start(state, item.Request.Seq, TargetOf(state));
             }
 
-            Send(state, item, host, epoch);
+            Send(attempt, item);
         }
     }
 
-    void Send(KeyState state, Outgoing item, int host, int epoch)
+    // Bajo _gate: intento al final de la lista de vuelo, con su plazo.
+    Attempt Start(KeyState state, long seq, int host)
     {
-        // ponytail: un CTS enlazado por intento (timer del timeout). Mejora: pool con TryReset si el perfil lo pide.
-        CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(_stopping);
-        attempt.CancelAfter(_options.AttemptTimeoutMs);
+        Attempt attempt = _attemptPool.TryPop(out Attempt? pooled) ? pooled : new Attempt(this);
+        attempt.State = state;
+        attempt.Seq = seq;
+        attempt.Host = host;
+        attempt.Epoch = state.Epoch;
+        attempt.Deadline = Now + _options.AttemptTimeoutMs;
+        attempt.Expired = false;
+        attempt.Prev = _newest;
+        attempt.Next = null;
+        if (_newest is null) _oldest = attempt;
+        else _newest.Next = attempt;
+        _newest = attempt;
+        return attempt;
+    }
+
+    // Bajo _gate: saca el intento de la lista de vuelo.
+    void Unlink(Attempt attempt)
+    {
+        if (attempt.Prev is null) _oldest = attempt.Next;
+        else attempt.Prev.Next = attempt.Next;
+        if (attempt.Next is null) _newest = attempt.Prev;
+        else attempt.Next.Prev = attempt.Prev;
+        attempt.Prev = attempt.Next = null;
+    }
+
+    // Bajo _gate, al llegar la respuesta o la excepcion: false si el barrido ya lo dio por vencido. El intento vuelve al pool.
+    bool Settle(Attempt attempt, out KeyState state, out long seq, out int host, out int epoch)
+    {
+        state = attempt.State;
+        seq = attempt.Seq;
+        host = attempt.Host;
+        epoch = attempt.Epoch;
+        bool live = !attempt.Expired;
+        if (live) Unlink(attempt);
+        attempt.State = null!;
+        _attemptPool.Push(attempt);
+        return live;
+    }
+
+    // ponytail: el conector recibe la vida del router, no un token por intento: un intento vencido sigue pendiente en el conector
+    // hasta su respuesta o la perdida de la conexion (su resultado se descarta). Techo: un host medio abierto acumula llamadas
+    // colgadas hasta que su conexion cae; mejora: el escalado de host medio abierto (aplazado), que cerraria esa conexion.
+    void Send(Attempt attempt, in Outgoing item)
+    {
         ValueTask<GrainReply> pending;
         try
         {
-            pending = _connector.CallAsync(host, item.Request, item.Payload, attempt.Token);
+            pending = _connector.CallAsync(attempt.Host, item.Request, item.Payload, _stopping);
         }
         catch (Exception)
         {
-            attempt.Dispose();
-            OnLost(state, host, epoch);
+            OnLost(attempt);
             return;
         }
 
-        if (pending.IsCompletedSuccessfully)
-        {
-            GrainReply reply = pending.Result;
-            attempt.Dispose();
-            OnReply(state, item.Request.Seq, host, epoch, reply);
-            return;
-        }
-
-        _ = AwaitReply(state, item.Request.Seq, host, epoch, pending, attempt);
+        attempt.Awaiter = pending.ConfigureAwait(false).GetAwaiter();
+        if (attempt.Awaiter.IsCompleted) OnCompleted(attempt);
+        else attempt.Awaiter.UnsafeOnCompleted(attempt.Continuation);
     }
 
-    async Task AwaitReply(KeyState state, long seq, int host, int epoch, ValueTask<GrainReply> pending, CancellationTokenSource attempt)
+    void OnCompleted(Attempt attempt)
     {
-        GrainReply reply = default;
-        bool failed = false, timedOut = false;
+        GrainReply reply;
         try
         {
-            reply = await pending.AsTask().WaitAsync(attempt.Token).ConfigureAwait(false);
+            reply = attempt.Awaiter.GetResult();
         }
         catch (Exception)
         {
-            failed = true;
-            // Vencio el plazo del intento (no el cierre del router): solo esta clave. Cualquier otro fallo es perdida de conexion.
-            timedOut = attempt.IsCancellationRequested && !_stopping.IsCancellationRequested;
-        }
-        finally
-        {
-            attempt.Dispose();
+            attempt.Awaiter = default;
+            OnLost(attempt);
+            return;
         }
 
-        if (timedOut) OnTimeout(state, host, epoch);
-        else if (failed) OnLost(state, host, epoch);
-        else OnReply(state, seq, host, epoch, reply);
+        attempt.Awaiter = default;
+        OnReply(attempt, reply);
     }
 
-    void OnReply(KeyState state, long seq, int host, int epoch, GrainReply reply)
+    void OnReply(Attempt attempt, GrainReply reply)
     {
         TaskCompletionSource<ReadOnlyMemory<byte>>? waiter = null;
         GrainFailover? failover;
         int holdMs = -1, retryMs = -1;
         bool countReplay = false;
+        KeyState state;
+        int epoch;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || !Settle(attempt, out state, out long seq, out int host, out epoch)) return;
 
             state.InFlight--;
             state.LastActivity = Now;
@@ -432,14 +488,15 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     }
 
     // Excepcion del conector (perdida de conexion): el host queda sospechoso; las particiones cacheadas en el repiten todo lo
-    // bufferado de sus claves y pasan a la siguiente replica.
-    void OnLost(KeyState state, int host, int epoch)
+    // bufferado de sus claves y pasan a la siguiente replica. Un intento ya vencido no cuenta.
+    void OnLost(Attempt attempt)
     {
         List<KeyState>? pumps = null;
         List<KeyState>? holds = null;
+        KeyState state;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || !Settle(attempt, out state, out _, out int host, out int epoch)) return;
 
             state.InFlight--;
             state.LastActivity = Now;
@@ -637,29 +694,45 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         }
     }
 
-    // Timer: repite las claves con entries sin confirmar e inactivas al menos ConfirmIntervalMs (spec §6.6).
-    void Confirm()
+    // Timer: intentos vencidos (cada uno solo repite su clave) y, cada ConfirmIntervalMs, las claves con entries sin confirmar e
+    // inactivas al menos ConfirmIntervalMs (spec §6.6). Un plazo se detecta entre AttemptTimeoutMs y 1,25 x AttemptTimeoutMs.
+    void Tick()
     {
+        List<(KeyState State, int Host, int Epoch)>? expired = null;
         List<KeyState>? due = null;
         lock (_gate)
         {
             if (_disposed) return;
 
             long now = Now;
-            foreach (PartitionState? partition in _states)
+            while (_oldest is { } oldest && oldest.Deadline <= now)
             {
-                if (partition is null) continue;
-                foreach (KeyState state in partition.Buffered)
-                {
-                    if (state.Holding || state.InFlight > 0 || state.Queue.Count > 0 || now - state.LastActivity < _options.ConfirmIntervalMs
-                        || !_session.HasUnconfirmed(state.Key)) continue;
+                Unlink(oldest);
+                oldest.Expired = true;
+                (expired ??= new()).Add((oldest.State, oldest.Host, oldest.Epoch));
+            }
 
-                    ReplayLocked(state, countFailover: false);
-                    (due ??= new()).Add(state);
+            if (now >= _nextConfirm)
+            {
+                // Cadencia fija (no now + intervalo): el retraso del tick no se acumula entre barridos.
+                _nextConfirm = Math.Max(_nextConfirm + _options.ConfirmIntervalMs, now);
+                foreach (PartitionState? partition in _states)
+                {
+                    if (partition is null) continue;
+                    foreach (KeyState state in partition.Buffered)
+                    {
+                        if (state.Holding || state.InFlight > 0 || state.Queue.Count > 0 || now - state.LastActivity < _options.ConfirmIntervalMs
+                            || !_session.HasUnconfirmed(state.Key)) continue;
+
+                        ReplayLocked(state, countFailover: false);
+                        (due ??= new()).Add(state);
+                    }
                 }
             }
         }
 
+        if (expired is not null)
+            foreach ((KeyState state, int host, int epoch) in expired) OnTimeout(state, host, epoch);
         if (due is not null)
             foreach (KeyState state in due) Pump(state);
     }

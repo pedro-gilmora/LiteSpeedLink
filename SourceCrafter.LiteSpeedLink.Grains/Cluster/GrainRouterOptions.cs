@@ -3,7 +3,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 public sealed class GrainRouterOptions
 {
     // Un intento sin respuesta en este plazo repite solo su clave, que evita ese host hasta su siguiente respuesta (no es perdida
-    // del host: esa solo con perdida de conexion).
+    // del host: esa solo con perdida de conexion). El timer barre los plazos cada AttemptTimeoutMs / 4: vence entre 1x y 1,25x.
     public int AttemptTimeoutMs { get; init; } = 4000;
 
     public int MaxInFlightPerKey { get; init; } = 16;
@@ -11,8 +11,8 @@ public sealed class GrainRouterOptions
     // PartitionOptions.DedupRetentionMs de los hosts: el router confirma por debajo de ella (spec §6.6).
     public int DedupRetentionMs { get; init; } = 600_000;
 
-    // Por defecto DedupRetentionMs / 8, y nunca mayor: con el timer al mismo periodo, una clave inactiva repite lo no confirmado
-    // antes de DedupRetentionMs / 4 (spec §6.6).
+    // Por defecto DedupRetentionMs / 8, y nunca mayor: con un barrido cada ConfirmIntervalMs, una clave inactiva repite lo no
+    // confirmado antes de DedupRetentionMs / 4 (mas un tick del timer, como mucho AttemptTimeoutMs / 4; spec §6.6).
     public int ConfirmIntervalMs
     {
         get => _confirmIntervalMs ?? DedupRetentionMs / 8;

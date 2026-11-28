@@ -17,7 +17,7 @@ namespace LiteSpeedLink.Benchmarks.Orleans;
 /// </summary>
 public static class FailoverScenario
 {
-    public static async Task RunAsync(int runs)
+    public static async Task RunAsync(int runs, bool lslOnly = false)
     {
         var raft = new SourceCrafter.LiteSpeedLink.Raft.RaftOptions();
         Console.WriteLine($"LSL Raft defaults: election {raft.ElectionTimeoutMinMs}-{raft.ElectionTimeoutMaxMs} ms, heartbeat {raft.HeartbeatIntervalMs} ms, lease margin {raft.LeaseMarginMs} ms");
@@ -26,6 +26,12 @@ public static class FailoverScenario
         {
             lsl.Add(await LslOnceAsync());
             Console.WriteLine($"LSL run {run + 1}: {lsl[^1]:F0} ms");
+        }
+
+        if (lslOnly)
+        {
+            Console.WriteLine($"Failover median of {runs}: LSL {Median(lsl):F0} ms [{string.Join(", ", lsl.Select(v => v.ToString("F0")))}]");
+            return;
         }
 
         var m = new ClusterMembershipOptions();

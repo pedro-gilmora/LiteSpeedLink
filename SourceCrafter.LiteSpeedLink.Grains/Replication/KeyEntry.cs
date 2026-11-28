@@ -14,21 +14,25 @@ public static class KeyEntryCodec<TKey, TCodec>
     const byte FormatTag = 1;
 
     public static void Write(IBufferWriter<byte> writer, in KeyEntry<TKey> entry)
+        => Write(writer, entry.Timestamp, entry.Key, entry.HasState, entry.State, entry.Calls);
+
+    // Sin KeyEntry: el lider escribe las llamadas del lote desde su lista, sin copiarlas a un array.
+    public static void Write(IBufferWriter<byte> writer, long timestamp, TKey key, bool hasState, ReadOnlyMemory<byte> state, ReadOnlySpan<CallRecord> calls)
     {
         Varint.WriteByte(writer, FormatTag);
-        Varint.Write(writer, (ulong)entry.Timestamp);
-        TCodec.Write(writer, entry.Key);
-        Varint.WriteByte(writer, entry.HasState ? (byte)1 : (byte)0);
-        if (entry.HasState) Varint.WriteBytes(writer, entry.State.Span);
+        Varint.Write(writer, (ulong)timestamp);
+        TCodec.Write(writer, key);
+        Varint.WriteByte(writer, hasState ? (byte)1 : (byte)0);
+        if (hasState) Varint.WriteBytes(writer, state.Span);
 
-        Varint.Write(writer, (ulong)entry.Calls.Length);
-        foreach (CallRecord call in entry.Calls)
+        Varint.Write(writer, (ulong)calls.Length);
+        foreach (CallRecord call in calls)
         {
             Varint.WriteFixed64(writer, call.ClientId);
             Varint.Write(writer, (ulong)call.Seq);
 
             // ClientAck como delta Seq - ClientAck (>= 1): la admision garantiza 0 <= ClientAck < Seq, y el delta suele caber en un byte.
-            if (call.ClientAck < 0 || call.ClientAck >= call.Seq) throw new ArgumentException("ClientAck fuera de [0, Seq).", nameof(entry));
+            if (call.ClientAck < 0 || call.ClientAck >= call.Seq) throw new ArgumentException("ClientAck fuera de [0, Seq).", nameof(calls));
             Varint.Write(writer, (ulong)(call.Seq - call.ClientAck));
             Varint.WriteByte(writer, (byte)((call.Durable ? 1 : 0) | (call.Failed ? 2 : 0)));
             if (call.Durable || call.Failed) Varint.WriteBytes(writer, call.Result.Span);

@@ -40,7 +40,6 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     readonly long _epoch;
     // Solo se escribe antes de Start (lo exige GrainsHost.AddUnit); despues solo se lee.
     readonly Dictionary<int, IUnitEndpoint> _units = new();
-    readonly CancellationTokenSource _lifetime = new();
     int _disposed;
     long _epochMismatchFrames;
     long _unidentifiedFrames;
@@ -150,11 +149,9 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         _listener.Stop();
-        _lifetime.Cancel();
         await _host.DisposeAsync().ConfigureAwait(false);
         await _listener.DisposeAsync().ConfigureAwait(false);
         await _transport.DisposeAsync().ConfigureAwait(false);
-        _lifetime.Dispose();
     }
 
     void IPeerSink.OnDeliver(int peer, long epoch, byte[][] frames)
@@ -189,7 +186,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
         try
         {
-            return endpoint.InvokeAsync(body, _lifetime.Token);
+            // Sin token: cerrar el host completa cada llamada pendiente (NotLeader(0)), y uno cancelable costaria una espera por llamada.
+            return endpoint.InvokeAsync(body);
         }
         catch (Exception)
         {
@@ -204,7 +202,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         int LedPartitions { get; }
 
         // Lanza sincronamente si el cuerpo esta mal formado; una op desconocida responde Failed.
-        ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token);
+        ValueTask<byte[]> InvokeAsync(byte[] body);
     }
 
     sealed class UnitEndpoint<TKey, TCodec, TState, TStateCodec>(GrainUnit<TKey, TCodec, TState, TStateCodec> unit, Dictionary<int, GrainOperation<TKey, TState>> operations)
@@ -215,7 +213,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     {
         public int LedPartitions => unit.LedPartitions;
 
-        public ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token)
+        public ValueTask<byte[]> InvokeAsync(byte[] body)
         {
             ReadOnlySpan<byte> source = body;
             GrainWire.ReadRequestPrefix(ref source, out ulong clientId, out long seq, out long clientAck);
@@ -231,17 +229,24 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
                 : new(id, (_, _, _) => throw new InvalidOperationException($"Unknown grain operation {id}."), true);
             // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
             ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
-            ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, token);
+            ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, default);
             return pending.IsCompletedSuccessfully ? new ValueTask<byte[]>(Encode(pending.Result)) : AwaitAsync(pending);
         }
 
         static async ValueTask<byte[]> AwaitAsync(ValueTask<GrainReply> pending) => Encode(await pending.ConfigureAwait(false));
 
+        [ThreadStatic] static ArrayBufferWriter<byte>? t_reply;
+
+        // Un solo array de tamano exacto por respuesta (MemoryPack lo copia a la trama); el escritor se reutiliza por hilo.
         static byte[] Encode(in GrainReply reply)
         {
-            var writer = new ArrayBufferWriter<byte>(16 + reply.Result.Length);
+            ArrayBufferWriter<byte> writer = t_reply ??= new ArrayBufferWriter<byte>(256);
+            writer.ResetWrittenCount();
             GrainWire.WriteResponse(writer, reply);
-            return writer.WrittenSpan.ToArray();
+            byte[] encoded = writer.WrittenSpan.ToArray();
+            // Un resultado grande no deja su buffer retenido en el hilo.
+            if (writer.Capacity > 64 * 1024) t_reply = null;
+            return encoded;
         }
     }
 }

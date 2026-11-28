@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
 /// <summary>
@@ -11,8 +13,13 @@ public readonly record struct PeerSendStats(long Sent, long Dropped, long Failed
 /// solo encola). La cola copia cada trama (el pump reutiliza su buffer) y guarda como mucho <see cref="Capacity"/> tramas y
 /// <see cref="MaxQueuedBytes"/> bytes: llena, se tiran las mas viejas (Raft reintenta). Cada Deliver lleva las tramas acumuladas (hasta
 /// ~<see cref="MaxBatchBytes"/>) y vence en <see cref="SendTimeoutMs"/>.
+/// <para>
+/// Sin asignaciones por Deliver en regimen: el drenaje es un elemento de trabajo persistente (esta cola) que no espera al envio (su
+/// continuacion vuelve a programarlo), con la lista del lote, el array de tramas (si el lote mide lo mismo) y el CTS del plazo
+/// (<c>TryReset</c>) reutilizados. Medido: 2-4 Deliver en vuelo por par no mejoraron el tiempo (ver PLAN, P2c2).
+/// </para>
 /// </summary>
-internal sealed class PeerSendQueue : IAsyncDisposable
+internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
 {
     public const int Capacity = 1024;
     public const long MaxQueuedBytes = 64L * 1024 * 1024;
@@ -24,14 +31,20 @@ internal sealed class PeerSendQueue : IAsyncDisposable
 
     readonly Func<GrainsPeerLink> _connect;
     readonly long _epoch;
+    // Cerrojo del estado de la cola (_frames, _queuedBytes, _sending, _closed, _drained).
     readonly Queue<byte[]> _frames = new();
-    readonly CancellationTokenSource _closing = new();
-    // Solo desde el drenaje en curso.
-    GrainsPeerLink? _link;
-    Task _drain = Task.CompletedTask;
+    readonly List<byte[]> _batch = new();
+    readonly Action _continuation;
     long _queuedBytes;
-    bool _draining;
+    // Un Deliver en vuelo o el drenaje programado: como mucho uno a la vez.
+    bool _sending;
     bool _closed;
+    TaskCompletionSource? _drained;
+    // Solo desde el envio en curso.
+    GrainsPeerLink? _link;
+    CancellationTokenSource _timeout = new();
+    byte[][] _sendFrames = [];
+    ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _awaiter;
     long _sent;
     long _dropped;
     long _failed;
@@ -42,6 +55,7 @@ internal sealed class PeerSendQueue : IAsyncDisposable
     {
         _connect = connect;
         _epoch = epoch;
+        _continuation = () => Delivered(synchronous: false);
     }
 
     public PeerSendStats Stats => new(Interlocked.Read(ref _sent), Interlocked.Read(ref _dropped), Interlocked.Read(ref _failed), Interlocked.Read(ref _timeouts),
@@ -70,82 +84,135 @@ internal sealed class PeerSendQueue : IAsyncDisposable
 
             _frames.Enqueue(copy);
             _queuedBytes += copy.Length;
-            if (_draining) return;
+            if (_sending) return;
 
             // Fuera del hilo del pump: serializar y escribir la trama no lo retrasa.
-            _draining = true;
-            _drain = Task.Run(DrainAsync);
+            _sending = true;
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
         }
     }
 
-    async Task DrainAsync()
+    // Toma el lote (en orden) e inicia su Deliver; el siguiente lo inicia la continuacion.
+    void IThreadPoolWorkItem.Execute()
     {
-        var batch = new List<byte[]>();
-        while (true)
+        lock (_frames)
         {
-            lock (_frames)
+            if (_closed || _frames.Count == 0)
             {
-                if (_closed || _frames.Count == 0)
-                {
-                    _draining = false;
-                    return;
-                }
-
-                long bytes = 0;
-                do
-                {
-                    byte[] frame = _frames.Dequeue();
-                    _queuedBytes -= frame.Length;
-                    batch.Add(frame);
-                    bytes += frame.Length;
-                }
-                while (_frames.TryPeek(out byte[]? next) && bytes + next.Length <= MaxBatchBytes);
-            }
-
-            byte[][] frames = [.. batch];
-            batch.Clear();
-            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
-            attempt.CancelAfter(SendTimeoutMs);
-            try
-            {
-                _link ??= _connect();
-                await _link.GrainsPeer.DeliverAsync(_epoch, frames, attempt.Token).ConfigureAwait(false);
-                Interlocked.Add(ref _sent, frames.Length);
-            }
-            catch (Exception) when (!_closing.IsCancellationRequested)
-            {
-                // Par caido, lento o conexion rota: las tramas se pierden (Raft reintenta en el siguiente latido).
-                Interlocked.Add(ref _failed, frames.Length);
-                if (attempt.IsCancellationRequested) Interlocked.Increment(ref _timeouts);
-
-                // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
-                // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo.
-                GrainsPeerLink? stale = _link;
-                _link = null;
-                if (stale is not null) _ = stale.DisposeAsync().AsTask();
-            }
-            catch (Exception)
-            {
+                _sending = false;
+                _drained?.TrySetResult();
                 return;
             }
+
+            long bytes = 0;
+            do
+            {
+                byte[] frame = _frames.Dequeue();
+                _queuedBytes -= frame.Length;
+                _batch.Add(frame);
+                bytes += frame.Length;
+            }
+            while (_frames.TryPeek(out byte[]? next) && bytes + next.Length <= MaxBatchBytes);
         }
+
+        // MemoryPack serializa el array entero: hace falta su longitud exacta; se reutiliza si el lote mide lo mismo.
+        if (_sendFrames.Length != _batch.Count) _sendFrames = new byte[_batch.Count][];
+        _batch.CopyTo(_sendFrames);
+        _batch.Clear();
+        _timeout.CancelAfter(SendTimeoutMs);
+        try
+        {
+            _link ??= _connect();
+            _awaiter = _link.GrainsPeer.DeliverAsync(_epoch, _sendFrames, _timeout.Token).ConfigureAwait(false).GetAwaiter();
+        }
+        catch (Exception ex)
+        {
+            Finish(ex, synchronous: true);
+            return;
+        }
+
+        if (_awaiter.IsCompleted) Delivered(synchronous: true);
+        else _awaiter.UnsafeOnCompleted(_continuation);
+    }
+
+    void Delivered(bool synchronous)
+    {
+        Exception? error = null;
+        try
+        {
+            _awaiter.GetResult();
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+        }
+
+        _awaiter = default;
+        Finish(error, synchronous);
+    }
+
+    void Finish(Exception? error, bool synchronous)
+    {
+        int count = _sendFrames.Length;
+        Array.Clear(_sendFrames);
+        bool timedOut = false;
+        if (!_timeout.TryReset())
+        {
+            timedOut = _timeout.IsCancellationRequested;
+            _timeout.Dispose();
+            _timeout = new CancellationTokenSource();
+        }
+
+        bool closed;
+        lock (_frames) closed = _closed;
+        if (error is null) Interlocked.Add(ref _sent, count);
+        else if (!closed)
+        {
+            // Par caido, lento o conexion rota: las tramas se pierden (Raft reintenta en el siguiente latido).
+            Interlocked.Add(ref _failed, count);
+            if (timedOut) Interlocked.Increment(ref _timeouts);
+
+            // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
+            // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo.
+            GrainsPeerLink? stale = _link;
+            _link = null;
+            if (stale is not null) _ = stale.DisposeAsync().AsTask();
+        }
+
+        // Siguiente lote: en este hilo si el Deliver completo en una continuacion (pila nueva); si completo en linea, vuelve al pool
+        // para no anidar envios que fallan sincronamente.
+        if (synchronous) ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        else ((IThreadPoolWorkItem)this).Execute();
     }
 
     public async ValueTask DisposeAsync()
     {
-        Task drain;
+        Task drained;
         lock (_frames)
         {
             if (_closed) return;
             _closed = true;
             _frames.Clear();
             _queuedBytes = 0;
-            drain = _drain;
+            drained = _sending ? (_drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task : Task.CompletedTask;
+            // Cancela el envio en curso. Puede coincidir con Finish cambiando el CTS: ObjectDisposedException se ignora, y un CTS nuevo
+            // cancelado no llega a usarse (el drenaje ve _closed).
+            if (_sending) CancelTimeout();
         }
 
-        _closing.Cancel();
-        await drain.ConfigureAwait(false);
+        await drained.ConfigureAwait(false);
         if (_link is { } link) await link.DisposeAsync().ConfigureAwait(false);
-        _closing.Dispose();
+        _timeout.Dispose();
+    }
+
+    void CancelTimeout()
+    {
+        try
+        {
+            _timeout.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 }
