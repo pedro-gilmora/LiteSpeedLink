@@ -52,8 +52,77 @@ public sealed class PlacedEndToEndTest
         return (int)(hash & 0x7FFFFFFF);
     }
 
+    // Sin StatePath: un host solo con unidades colocadas no guarda estado de Raft.
+    static GrainsOptions Options(int[] ports, int? self) => new()
+    {
+        Epoch = 1,
+        Self = self,
+        Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+    };
+
+    static Func<long, int, int> Ranks(int[] ports)
+    {
+        var topology = new GrainTopology(1, [.. Options(ports, null).Hosts.Select(h => new GrainHostInfo(h.Address, null))]);
+        int unit = UnitId(typeof(IPlacedCounter).FullName!);
+        return (key, rank) =>
+        {
+            var ranks = new int[3];
+            Placement.Replicas(topology, unit, Placement.Partition<long, LongCodec>(key, Partitions), ranks);
+            return ranks[rank];
+        };
+    }
+
     [NetworkTest.LoopbackAliasFact]
     public Task MemoryStore() => RunAsync(new MemoryGrainStorage());
+
+    /// <summary>
+    /// Un dueno vivo para TCP pero atascado (acepta y nunca hace el handshake), como un host recien caido cuyo connect Windows reintenta:
+    /// pasado <see cref="GrainsOptions.ConnectTimeoutMs"/> queda sospechoso y la llamada va al siguiente por rango, sin esperar los 10 s del
+    /// plazo por defecto de LSL.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task StuckOwnerFailsOverWithinTheConnectTimeout()
+    {
+        SharedPlacedStorage.Inner = new MemoryGrainStorage();
+        using var stuck = new NetworkTest.StuckListener(Ip(0));
+        int[] ports = [stuck.Port, FreePort(Ip(1)), FreePort(Ip(2))];
+        Func<long, int, int> rank = Ranks(ports);
+        var hosts = new (TcpListener Listener, PlacedHost Host)?[3];
+
+        try
+        {
+            for (int i = 1; i < 3; i++)
+            {
+                PlacedHost.Next = new GrainsSetup(Options(ports, i), HostCerts[i], Ca);
+                hosts[i] = (PlacedHost.Start(0), PlacedHost.Last!);
+            }
+
+            await using GrainsClient grains = GrainsClient.Create(Options(ports, null), ClientCert, Ca);
+            await using var link = new PlacedLink("127.0.0.1", ((IPEndPoint)hosts[1]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+
+            long key = Enumerable.Range(0, 1000).First(k => rank(k, 0) == 0);
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            (await link.PlacedCounter.AddAsync(key, 5)).Should().Be(5);
+            elapsed.Stop();
+
+            stuck.Accepted.Should().BeGreaterThan(0, "the owner is tried first");
+            (await link.PlacedCounter.WhereAsync(key)).Should().Be(rank(key, 1));
+            elapsed.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "the stuck owner is given up after Grains.ConnectTimeoutMs, not LSL's 10 s");
+        }
+        finally
+        {
+            foreach (var host in hosts)
+            {
+                if (host is not { } h) continue;
+
+                h.Listener.Stop();
+                Eventually(() => h.Host.GrainsNode is null);
+            }
+
+            PlacedHost.Next = null;
+            PlacedHost.Last = null;
+        }
+    }
 
     [PlacedRedisFact]
     public async Task RedisStore()
@@ -67,24 +136,8 @@ public sealed class PlacedEndToEndTest
         SharedPlacedStorage.Inner = storage;
         int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
         var hosts = new (TcpListener Listener, PlacedHost Host)?[3];
-
-        // Sin StatePath: un host solo con unidades colocadas no guarda estado de Raft.
-        GrainsOptions Options(int? self) => new()
-        {
-            Epoch = 1,
-            Self = self,
-            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
-        };
-
-        var topology = new GrainTopology(1, [.. Options(null).Hosts.Select(h => new GrainHostInfo(h.Address, null))]);
-        int unit = UnitId(typeof(IPlacedCounter).FullName!);
-
-        int Rank(long key, int rank)
-        {
-            var ranks = new int[3];
-            Placement.Replicas(topology, unit, Placement.Partition<long, LongCodec>(key, Partitions), ranks);
-            return ranks[rank];
-        }
+        GrainsOptions Options(int? self) => PlacedEndToEndTest.Options(ports, self);
+        Func<long, int, int> Rank = Ranks(ports);
 
         try
         {
@@ -97,7 +150,7 @@ public sealed class PlacedEndToEndTest
             }
 
             int lslPort = ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port;
-            // Sospecha larga: ninguna llamada vuelve a probar el host caido durante la prueba (cada connect rechazado tarda ~2 s en Windows).
+            // Sospecha larga: ninguna llamada vuelve a probar el host caido durante la prueba (cada connect rechazado tarda hasta Grains.ConnectTimeoutMs).
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
             grains.SuspectMs = 60_000;
             await using var link = new PlacedLink("127.0.0.1", lslPort) { Grains = grains };

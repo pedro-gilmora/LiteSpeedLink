@@ -25,9 +25,20 @@ public sealed class GrainsOptions
     /// <summary>Archivo del estado duro de Raft de este host (<see cref="FileRaftStateStore"/>). Solo el host, y solo si tiene unidades replicadas.</summary>
     public string? StatePath { get; set; }
 
+    /// <summary>Por defecto de <see cref="ConnectTimeoutMs"/>.</summary>
+    public const int DefaultConnectTimeoutMs = 250;
+
+    /// <summary>
+    /// Plazo de connect + handshake TLS de cada (re)conexion a un host (clientes y pares). Al vencer, la llamada no salio: el host queda
+    /// sospechoso y una llamada colocada pasa al siguiente por rango. Corto a proposito: Windows tarda ~2 s en dar por rechazado el connect
+    /// a un host caido (reintenta el SYN). Subirlo si los hosts estan lejos (RTT alto) o el primer handshake es lento.
+    /// </summary>
+    public int ConnectTimeoutMs { get; set; } = DefaultConnectTimeoutMs;
+
     internal GrainTopology ToTopology()
     {
         if (Hosts is null || Hosts.Length == 0) throw new ArgumentException("Grains.Hosts needs at least one host.");
+        if (ConnectTimeoutMs <= 0) throw new ArgumentException($"Grains.ConnectTimeoutMs must be positive (was {ConnectTimeoutMs}).");
         var topology = new GrainTopology(Epoch, Array.ConvertAll(Hosts, h => new GrainHostInfo(h?.Address!, h?.Zone)));
 
         // La identidad de un par es el SAN de su certificado (nombre o IP), sin puerto: dos hosts con el mismo nombre no se distinguen.

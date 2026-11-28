@@ -42,7 +42,7 @@ public static partial class FailoverScenario
         var m = new ClusterMembershipOptions();
         var t = new ClusterMembershipOptions();
         OrleansSilos.Tune(t);
-        Console.WriteLine($"LSL placed: GrainsClient.SuspectMs default 2000 ms (no membership). LSL Raft (F): election {raft.ElectionTimeoutMinMs}-{raft.ElectionTimeoutMaxMs} ms, heartbeat {raft.HeartbeatIntervalMs} ms");
+        Console.WriteLine($"LSL placed: GrainsClient.SuspectMs default 2000 ms, Grains.ConnectTimeoutMs default {GrainsOptions.DefaultConnectTimeoutMs} ms (no membership). LSL Raft (F): election {raft.ElectionTimeoutMinMs}-{raft.ElectionTimeoutMaxMs} ms, heartbeat {raft.HeartbeatIntervalMs} ms");
         Console.WriteLine($"Orleans membership defaults: ProbeTimeout {m.ProbeTimeout}, NumMissedProbesLimit {m.NumMissedProbesLimit}, NumVotesForDeathDeclaration {m.NumVotesForDeathDeclaration}, "
             + $"TableRefreshTimeout {m.TableRefreshTimeout}; tuned: ProbeTimeout {t.ProbeTimeout}, NumMissedProbesLimit {t.NumMissedProbesLimit}; client ResponseTimeout {new ClientMessagingOptions().ResponseTimeout}");
 

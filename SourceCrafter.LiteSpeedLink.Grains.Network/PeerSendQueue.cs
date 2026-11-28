@@ -3,8 +3,9 @@ using System.Runtime.CompilerServices;
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
 /// <summary>
-/// Envios a un par: tramas entregadas, tiradas por cola llena, perdidas en envios fallidos, envios con plazo vencido y tramas que
-/// nunca caben en un Deliver (se tiran sin enviar ni reiniciar la conexion).
+/// Envios a un par: tramas entregadas, tiradas por cola llena, perdidas en envios fallidos, envios con plazo vencido (el del envio o el de
+/// connect + handshake, <see cref="GrainsOptions.ConnectTimeoutMs"/>) y tramas que nunca caben en un Deliver (se tiran sin enviar ni
+/// reiniciar la conexion).
 /// </summary>
 public readonly record struct PeerSendStats(long Sent, long Dropped, long Failed, long Timeouts, long OversizeFrames);
 
@@ -155,10 +156,10 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     {
         int count = _sendFrames.Length;
         Array.Clear(_sendFrames);
-        bool timedOut = false;
+        bool timedOut = error is TimeoutException;
         if (!_timeout.TryReset())
         {
-            timedOut = _timeout.IsCancellationRequested;
+            timedOut |= _timeout.IsCancellationRequested;
             _timeout.Dispose();
             _timeout = new CancellationTokenSource();
         }

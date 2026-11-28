@@ -189,9 +189,10 @@ public sealed class NetworkTest
     [LoopbackAliasFact]
     public async Task StuckPeerDoesNotDelayOthers()
     {
-        // El host 1 acepta TCP y nunca contesta: cada envio hacia el se queda en el handshake hasta su plazo (2 s).
+        // El host 1 acepta TCP y nunca contesta: cada envio hacia el se queda en el handshake hasta el plazo del envio (2 s; el de connect,
+        // mas largo aqui, no interviene).
         using var stuck = new StuckListener(Ip(1));
-        await using var cluster = new NetworkCluster(port1: stuck.Port);
+        await using var cluster = new NetworkCluster(port1: stuck.Port, connectTimeoutMs: 10_000);
         await cluster.StartAsync(0);
         await cluster.StartAsync(2);
         cluster.Kick(0);
@@ -361,7 +362,8 @@ public sealed class NetworkTest
     }
 
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
-    sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null) : IAsyncDisposable
+    sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
+        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs) : IAsyncDisposable
     {
         readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2))];
         readonly TestDirectory[] _dirs = [new(), new(), new()];
@@ -375,6 +377,7 @@ public sealed class NetworkTest
             Epoch = epoch,
             Self = self,
             StatePath = self is int i ? _dirs[i].File : null,
+            ConnectTimeoutMs = connectTimeoutMs,
             Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}" })],
         };
 
@@ -417,7 +420,7 @@ public sealed class NetworkTest
     /// Acepta conexiones, lee y tira lo que llega y nunca escribe: un par vivo para TCP pero atascado en el handshake. Cuenta las
     /// conexiones aceptadas y las que el cliente ya cerro.
     /// </summary>
-    sealed class StuckListener : IDisposable
+    internal sealed class StuckListener : IDisposable
     {
         readonly TcpListener _listener;
         readonly List<Socket> _held = new();

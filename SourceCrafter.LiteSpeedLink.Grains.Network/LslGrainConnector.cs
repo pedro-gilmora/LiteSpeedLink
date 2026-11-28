@@ -65,7 +65,7 @@ public sealed class GrainsClient : IAsyncDisposable
         for (int i = 0; i < links.Length; i++)
         {
             (string host, int port) = GrainsAddress.Parse(topology.Hosts[i].Address);
-            links[i] = new GrainsPeerLink(host, port, certificate, ClusterTrust.Policy(clusterCa));
+            links[i] = GrainsPeerLink.Connect(host, port, certificate, clusterCa, options.ConnectTimeoutMs);
         }
 
         return new GrainsClient(topology, links);

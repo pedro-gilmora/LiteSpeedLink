@@ -74,7 +74,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
         if ((uint)self >= (uint)topology.Count) throw new ArgumentOutOfRangeException(nameof(options), $"Grains.Self {self} is not an index of Grains.Hosts.");
 
-        var transport = new LslRaftTransport(topology, self, certificate, clusterCa);
+        var transport = new LslRaftTransport(topology, self, certificate, clusterCa, options.ConnectTimeoutMs);
         // Sin StatePath (un host solo con unidades colocadas) no hay estado de Raft que guardar; AddUnit lo exige a una replicada.
         bool hasStatePath = !string.IsNullOrWhiteSpace(options.StatePath);
         IRaftStateStore store = hasStatePath ? new FileRaftStateStore(options.StatePath!) : new MemoryRaftStateStore();

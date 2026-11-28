@@ -64,7 +64,8 @@ public static class PlacedReply
 /// 0 de <see cref="Placement.Replicas"/> (el dueno); si no responde, al siguiente por rango. Sin sesion, dedup ni repeticion: a lo sumo
 /// una vez, como Orleans.
 /// <list type="bullet">
-/// <item>Fallo al conectar (la llamada no salio): el host queda sospechoso <see cref="GrainsClient.SuspectMs"/> y la llamada va al
+/// <item>Fallo al conectar (la llamada no salio; connect + handshake con plazo <see cref="GrainsOptions.ConnectTimeoutMs"/>): el host queda
+/// sospechoso <see cref="GrainsClient.SuspectMs"/> y la llamada va al
 /// siguiente host por rango, que activa la clave y lee su estado persistido.</item>
 /// <item>Conexion perdida con la llamada en vuelo: el host queda sospechoso y la llamada falla (quizas se ejecuto: no se repite); las
 /// siguientes van al siguiente host.</item>

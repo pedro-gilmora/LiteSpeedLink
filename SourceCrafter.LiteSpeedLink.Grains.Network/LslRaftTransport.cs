@@ -16,13 +16,15 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
     readonly PeerSendQueue?[] _queues;
     Action<int, ReadOnlyMemory<byte>>? _receive;
 
-    public LslRaftTransport(GrainTopology topology, int selfIndex, X509Certificate2 certificate, X509Certificate2 clusterCa)
+    public LslRaftTransport(GrainTopology topology, int selfIndex, X509Certificate2 certificate, X509Certificate2 clusterCa,
+        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs)
     {
         ArgumentNullException.ThrowIfNull(topology);
         ArgumentNullException.ThrowIfNull(certificate);
         ArgumentNullException.ThrowIfNull(clusterCa);
         ArgumentOutOfRangeException.ThrowIfNegative(selfIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(selfIndex, topology.Count);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(connectTimeoutMs);
         PeerWire.Ensure();
         _self = selfIndex;
         _queues = new PeerSendQueue?[topology.Count];
@@ -30,7 +32,7 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
         {
             if (i == selfIndex) continue;
             (string host, int port) = GrainsAddress.Parse(topology.Hosts[i].Address);
-            _queues[i] = new PeerSendQueue(() => new GrainsPeerLink(host, port, certificate, ClusterTrust.Policy(clusterCa)), topology.Epoch);
+            _queues[i] = new PeerSendQueue(() => GrainsPeerLink.Connect(host, port, certificate, clusterCa, connectTimeoutMs), topology.Epoch);
         }
     }
 

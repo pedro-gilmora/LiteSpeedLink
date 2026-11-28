@@ -1,6 +1,9 @@
 using System.ComponentModel;
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
 
 using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink.Client;
 
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
@@ -52,6 +55,14 @@ public sealed partial class GrainsPeerLink
 
     /// <summary>La conexion del cliente generado (su campo <c>__connection</c>).</summary>
     internal Client.TcpConnection Connection => __connection;
+
+    // La misma conexion que el constructor generado (TLS mutuo, cadena, limites por operacion) con el plazo de connect + handshake del
+    // cluster: un host recien caido no retiene la llamada los ~2 s que Windows reintenta el SYN rechazado.
+    GrainsPeerLink(Client.TcpConnection connection) => __connection = connection;
+
+    internal static GrainsPeerLink Connect(string host, int port, X509Certificate2 certificate, X509Certificate2 clusterCa, int connectTimeoutMs)
+        => new(new DnsEndPoint(host, port).AsTcpConnection(certificate, TlsMode.Mutual, CertificateCheck.Chain, maxMessageSize: static id => __MaxMessageSize(id),
+            chainPolicy: ClusterTrust.Policy(clusterCa), connectTimeoutMs: connectTimeoutMs));
 }
 
 // Transitorio: una instancia por llamada. Si el host generado abre un ambito por llamada, la sesion esta en su raiz (la instancia
