@@ -12,7 +12,13 @@ match or beat it.
 
 The replicated mode (`Replicas = 3`, P2) stays as it is and is the "beyond Orleans" option.
 
-**User decision (2026-11-28):** "keep our work but also make it match exact Orleans conditions so we can reflect same and better."
+**User decision (2026-11-28):** "keep our work but also make it match exact Orleans conditions so we can reflect same and better";
+"we match AND beat it".
+
+**Acceptance criterion:** in every scenario A–E, LSL matches Orleans's behaviour and beats it on latency (single call and
+100 concurrent), on allocated bytes per call, and on failover time with Orleans at default settings. Any row that loses is
+the subject of the next optimization pass. In scenario F, LSL replicated must beat Orleans with an external store on latency
+and failover, at an equal or stronger guarantee.
 
 ## Orleans behaviour to match (Orleans 10.x)
 
