@@ -17,6 +17,20 @@
 
 	<ItemGroup>
 		<Compile Include="..\LiteSpeedLink.Benchmarks\HarnessConfig.cs" Link="HarnessConfig.cs" />
+		<!-- Certificados del cluster replicado (TLS mutuo), creados en ejecucion como en Grains.Tests. -->
+		<Compile Include="..\LiteSpeedLink.Tests\TestCertificates.cs" Link="TestCertificates.cs" />
+	</ItemGroup>
+
+	<!-- Grains replicados (ReplicatedComparisonBenchmarks): el parcial de grains se activa como haria el props de su paquete. -->
+	<PropertyGroup>
+		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Network\SourceCrafter.LiteSpeedLink.Grains.Network.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 	</ItemGroup>
 
 	<ItemGroup>

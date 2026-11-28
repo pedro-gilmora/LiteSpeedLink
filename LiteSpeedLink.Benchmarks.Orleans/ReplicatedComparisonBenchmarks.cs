@@ -1,0 +1,388 @@
+using BenchmarkDotNet.Attributes;
+using LiteSpeedLink.Tests;
+using MemoryPack;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Orleans.Runtime;
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+using SourceCrafter.LiteSpeedLink.Grains.Network;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+
+namespace LiteSpeedLink.Benchmarks.Orleans;
+
+/// <summary>
+/// Grains replicados de LiteSpeedLink frente a Orleans, en un proceso y sobre loopback, con serializadores binarios a ambos lados
+/// (MemoryPack en LSL, el de Orleans en Orleans).
+/// <list type="bullet">
+/// <item>LSL: 3 hosts generados en 127.0.0.1-3 con TLS mutuo (<c>[Grain(Replicas = 3)]</c>, Raft por particion, archivo de estado por host)
+/// y un cliente generado que enruta al lider de la particion de la clave.</item>
+/// <item>Orleans: un silo con clustering de localhost y un cliente externo por el gateway, como en <see cref="OrleansComparisonBenchmarks"/>.
+/// Sin replicacion ni TLS: la comparacion es "replicado frente a no replicado".</item>
+/// <item><c>*_Input</c>: una llamada que muta el estado en memoria (en LSL, un input: Ok al admitirlo el lider, antes del commit).</item>
+/// <item><c>*_Durable</c>: LSL <c>[Durable]</c> (Ok tras el commit en mayoria; hasta P3 el log vive en memoria de las replicas y el archivo
+/// solo guarda termino y voto) frente a Orleans con <c>WriteStateAsync</c> sobre <c>AddMemoryGrainStorage</c>.</item>
+/// <item><c>*_x100</c>: 100 llamadas concurrentes, claves 0..99 en ambos (una llamada por grain).</item>
+/// </list>
+/// </summary>
+[MemoryDiagnoser]
+[GroupBenchmarksBy(BenchmarkDotNet.Configs.BenchmarkLogicalGroupRule.ByCategory)]
+public class ReplicatedComparisonBenchmarks
+{
+    internal const int Concurrent = 100;
+
+    private LslGrainsCluster _cluster = null!;
+    private LslReplicatedRemote.ReplicatedBenchClient _lsl = null!;
+    private IHost _silo = null!, _orleansClientHost = null!;
+    private IStateGrain _grain = null!;
+    private IStateGrain[] _grains = null!;
+
+    /// <summary>Ambos sistemas (<c>--check</c>).</summary>
+    public async Task Setup()
+    {
+        await SetupLsl();
+        await SetupOrleans();
+    }
+
+    public async Task Cleanup()
+    {
+        await CleanupLsl();
+        await CleanupOrleans();
+    }
+
+    [GlobalSetup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100)])]
+    public async Task SetupLsl()
+    {
+        _cluster = LslGrainsCluster.Start();
+        _lsl = _cluster.Link.ReplicatedBench;
+
+        // Calienta (elige lideres de las particiones tocadas) y valida antes de medir.
+        await Lsl_Input();
+        await Lsl_Durable();
+        await Lsl_Input_x100();
+        await Lsl_Durable_x100();
+    }
+
+    [GlobalSetup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100)])]
+    public async Task SetupOrleans()
+    {
+        int siloPort = OrleansSilos.FreePort(), gatewayPort = OrleansSilos.FreePort();
+        _silo = await OrleansSilos.StartSiloAsync(siloPort, gatewayPort);
+        _orleansClientHost = await OrleansSilos.StartClientAsync(gatewayPort);
+
+        var cluster = _orleansClientHost.Services.GetRequiredService<IClusterClient>();
+        _grain = cluster.GetGrain<IStateGrain>(0);
+        _grains = [.. Enumerable.Range(0, Concurrent).Select(k => cluster.GetGrain<IStateGrain>(k))];
+
+        await Orleans_Input();
+        await Orleans_Durable();
+        await Orleans_Input_x100();
+        await Orleans_Durable_x100();
+    }
+
+    [GlobalCleanup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100)])]
+    public async Task CleanupLsl() => await _cluster.DisposeAsync();
+
+    [GlobalCleanup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100)])]
+    public async Task CleanupOrleans()
+    {
+        await _orleansClientHost.StopAsync();
+        await _silo.StopAsync();
+        _orleansClientHost.Dispose();
+        _silo.Dispose();
+    }
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Input")]
+    public async Task Lsl_Input() => await _lsl.AddAsync(0, 1);
+
+    [Benchmark, BenchmarkCategory("Input")]
+    public async Task Orleans_Input() => await _grain.Add(1);
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Durable")]
+    public async Task<long> Lsl_Durable() => Positive(await _lsl.AddAndGetAsync(0, 1));
+
+    [Benchmark, BenchmarkCategory("Durable")]
+    public async Task<long> Orleans_Durable() => Positive(await _grain.AddDurable(1));
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Input_x100")]
+    public async Task Lsl_Input_x100()
+    {
+        var calls = new Task[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lsl.AddAsync(i, 1).AsTask();
+        await Task.WhenAll(calls);
+    }
+
+    [Benchmark, BenchmarkCategory("Input_x100")]
+    public async Task Orleans_Input_x100()
+    {
+        var calls = new Task[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _grains[i].Add(1).AsTask();
+        await Task.WhenAll(calls);
+    }
+
+    [Benchmark(Baseline = true), BenchmarkCategory("Durable_x100")]
+    public async Task<int> Lsl_Durable_x100()
+    {
+        var calls = new Task<long>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _lsl.AddAndGetAsync(i, 1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    [Benchmark, BenchmarkCategory("Durable_x100")]
+    public async Task<int> Orleans_Durable_x100()
+    {
+        var calls = new Task<long>[Concurrent];
+        for (int i = 0; i < calls.Length; i++) calls[i] = _grains[i].AddDurable(1).AsTask();
+        return All(await Task.WhenAll(calls));
+    }
+
+    // Cada clave solo crece (suma 1 por llamada): un 0 o negativo es un resultado incorrecto.
+    private static long Positive(long value) => value > 0 ? value : throw new InvalidOperationException($"AddAndGet returned {value}");
+
+    private static int All(long[] values)
+    {
+        foreach (long value in values) Positive(value);
+        return values.Length;
+    }
+}
+
+/// <summary>
+/// Cluster LSL de 3 hosts generados en el proceso (127.0.0.1-3, TLS mutuo con una CA propia, Raft y opciones de host por defecto), con un
+/// archivo de estado por host bajo la carpeta de salida y un cliente generado. <see cref="KillAsync"/> libera el nodo de un host sin
+/// traspaso (como una caida: sus conexiones se cierran y su memoria se pierde).
+/// </summary>
+public sealed class LslGrainsCluster : IAsyncDisposable
+{
+    const int HostCount = 3;
+
+    static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Bench Grains CA");
+    static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, HostCount).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
+    static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
+
+    readonly string _root = Path.Combine(AppContext.BaseDirectory, "grains-bench", Guid.NewGuid().ToString("N"));
+    readonly int[] _ports = [.. Enumerable.Range(0, HostCount).Select(i => FreePort(Ip(i)))];
+    readonly List<TcpListener> _listeners = [];
+    GrainsClient? _grains;
+
+    LslGrainsCluster() => Directory.CreateDirectory(_root);
+
+    public ReplicatedBenchHost?[] Hosts { get; } = new ReplicatedBenchHost?[HostCount];
+
+    public LslReplicatedRemote Link { get; private set; } = null!;
+
+    public static LslGrainsCluster Start()
+    {
+        var cluster = new LslGrainsCluster();
+        try
+        {
+            for (int i = 0; i < HostCount; i++) cluster.StartHost(i);
+
+            cluster._grains = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+            // El listener LSL del host 0 no se usa: las operaciones replicadas van por el cluster.
+            cluster.Link = new LslReplicatedRemote("127.0.0.1", ((IPEndPoint)cluster._listeners[0].LocalEndpoint).Port) { Grains = cluster._grains };
+            return cluster;
+        }
+        catch
+        {
+            cluster.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
+    }
+
+    public void StartHost(int i)
+    {
+        ReplicatedBenchHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca);
+        _listeners.Add(ReplicatedBenchHost.Start(0));
+        Hosts[i] = ReplicatedBenchHost.Last;
+    }
+
+    public async Task KillAsync(int i)
+    {
+        await Hosts[i]!.StopGrainsAsync();
+        Hosts[i] = null;
+    }
+
+    GrainsOptions Options(int? self) => new()
+    {
+        Epoch = 1,
+        Self = self,
+        StatePath = self is int i ? Path.Combine(_root, $"host-{i}.state") : null,
+        Hosts = [.. Enumerable.Range(0, HostCount).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}" })],
+    };
+
+    static string Ip(int i) => $"127.0.0.{i + 1}";
+
+    static int FreePort(string ip)
+    {
+        var probe = new TcpListener(IPAddress.Parse(ip), 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Link is not null) await Link.DisposeAsync();
+        if (_grains is not null) await _grains.DisposeAsync();
+        foreach (ReplicatedBenchHost? host in Hosts) if (host is not null) await host.StopGrainsAsync();
+        foreach (TcpListener listener in _listeners) listener.Stop();
+        ReplicatedBenchHost.Next = null;
+        ReplicatedBenchHost.Last = null;
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+}
+
+/// <summary>Montaje de Orleans compartido por las filas y el escenario de failover: clustering de localhost (desarrollo), sin logging.</summary>
+public static class OrleansSilos
+{
+    public const string Storage = "bench";
+
+    public static async Task<IHost> StartSiloAsync(int siloPort, int gatewayPort, int? primarySiloPort = null)
+    {
+        var silo = Host.CreateApplicationBuilder();
+        silo.Logging.ClearProviders();
+        silo.UseOrleans(s => s
+            .UseLocalhostClustering(siloPort, gatewayPort, primarySiloPort is int primary ? new IPEndPoint(IPAddress.Loopback, primary) : null)
+            .AddMemoryGrainStorage(Storage));
+        IHost host = silo.Build();
+        await host.StartAsync();
+        return host;
+    }
+
+    public static async Task<IHost> StartClientAsync(params int[] gatewayPorts)
+    {
+        var client = Host.CreateApplicationBuilder();
+        client.Logging.ClearProviders();
+        client.UseOrleansClient(c => c.UseLocalhostClustering(gatewayPorts));
+        IHost host = client.Build();
+        await host.StartAsync();
+        return host;
+    }
+
+    public static int FreePort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+}
+
+// ---------- LiteSpeedLink: contratos replicados, grains, host y cliente generados ----------
+
+[Grain(Replicas = 3)]
+public interface IReplicatedBench : IServiceUnit
+{
+    ValueTask Add([GrainKey] long id, int n);
+
+    [Durable] ValueTask<long> AddAndGet([GrainKey] long id, int n);
+}
+
+/// <summary>Sonda del failover: una sola particion, asi que su lider es el host con <c>LedPartitions == 1</c>.</summary>
+[Grain(Replicas = 3, Partitions = 1)]
+public interface IFailoverProbe : IServiceUnit
+{
+    ValueTask Add([GrainKey] long id, int n);
+
+    [Durable] ValueTask<long> AddAndGet([GrainKey] long id, int n);
+}
+
+[MemoryPackable]
+public sealed partial class BenchCounterState
+{
+    public long Value { get; set; }
+}
+
+public sealed class ReplicatedBench : IReplicatedBench, SourceCrafter.LiteSpeedLink.IGrainState<BenchCounterState>
+{
+    public BenchCounterState State { get; set; } = new();
+
+    public ValueTask Add(long id, int n)
+    {
+        State.Value += n;
+        return default;
+    }
+
+    public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+}
+
+public sealed class FailoverProbe : IFailoverProbe, SourceCrafter.LiteSpeedLink.IGrainState<BenchCounterState>
+{
+    public BenchCounterState State { get; set; } = new();
+
+    public ValueTask Add(long id, int n)
+    {
+        State.Value += n;
+        return default;
+    }
+
+    public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+}
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // el listener LSL no se usa
+[ServiceProvider(exportTransients: true)]
+[Transient<IReplicatedBench, ReplicatedBench>]
+[Transient<IFailoverProbe, FailoverProbe>]
+public partial class ReplicatedBenchHost
+{
+    // Start crea el contenedor por dentro: se pasa la configuracion del siguiente arranque y se recoge el contenedor arrancado.
+    internal static GrainsSetup? Next;
+    internal static ReplicatedBenchHost? Last;
+
+    private partial GrainsSetup ConfigureGrains()
+    {
+        Last = this;
+        return Next ?? throw new InvalidOperationException("No setup for this start.");
+    }
+}
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+[ServiceUnit<IReplicatedBench>]
+[ServiceUnit<IFailoverProbe>]
+[ServiceProvider]
+public sealed partial class LslReplicatedRemote;
+
+// ---------- Orleans: grain con estado persistente y sonda de failover ----------
+
+[GenerateSerializer]
+public sealed class OrleansCounterState
+{
+    [Id(0)] public long Value { get; set; }
+}
+
+public interface IStateGrain : IGrainWithIntegerKey
+{
+    ValueTask Add(int n);
+
+    ValueTask<long> AddDurable(int n);
+}
+
+public sealed class StateGrain([PersistentState("counter", OrleansSilos.Storage)] IPersistentState<OrleansCounterState> counter) : Grain, IStateGrain
+{
+    public ValueTask Add(int n)
+    {
+        counter.State.Value += n;
+        return default;
+    }
+
+    public async ValueTask<long> AddDurable(int n)
+    {
+        counter.State.Value += n;
+        await counter.WriteStateAsync();
+        return counter.State.Value;
+    }
+}
+
+/// <summary>Devuelve el puerto del silo que lo aloja: el escenario de failover busca una clave alojada en el silo que va a matar.</summary>
+public interface IProbeGrain : IGrainWithIntegerKey
+{
+    ValueTask<int> SiloPort();
+}
+
+public sealed class ProbeGrain(ILocalSiloDetails silo) : Grain, IProbeGrain
+{
+    public ValueTask<int> SiloPort() => new(silo.SiloAddress.Endpoint.Port);
+}
