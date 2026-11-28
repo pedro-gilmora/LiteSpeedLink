@@ -12,3 +12,14 @@ LSLGR004 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain unit resolved asyn
 LSLGR005 | SourceCrafter.LiteSpeedLink.Grains | Error | [GrainKey] parameter not on the wire
 LSLGR006 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain unit with non-positive timeouts
 LSLGR007 | SourceCrafter.LiteSpeedLink.Grains | Error | [GrainKey] type without value equality
+LSLGR008 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain replication
+LSLGR009 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated input returns a value
+LSLGR010 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated stream operation
+LSLGR011 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grain without IGrainState<TState>
+LSLGR012 | SourceCrafter.LiteSpeedLink.Grains | Error | [Durable] on a non-replicated unit
+LSLGR013 | SourceCrafter.LiteSpeedLink.Grains | Error | Reentrant or [Interleave] on a replicated unit
+LSLGR014 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported replicated operation shape
+LSLGR015 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid replicated grain state
+LSLGR016 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated [GrainKey] type without IEquatable<T>
+LSLGR017 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grains need the network runtime
+LSLGR018 | SourceCrafter.LiteSpeedLink.Grains | Error | Replication declared on the grain class

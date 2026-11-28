@@ -6,8 +6,9 @@ using SourceCrafter.LiteSpeedLink.Generation;
 namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 
 /// <summary>
-/// Una unidad <c>[Grain]</c> del host: su validez se decide una vez por contrato. Una unidad invalida solo aporta
-/// diagnosticos y se genera como LSL normal.
+/// Una unidad <c>[Grain]</c>: su validez se decide una vez por contrato. Una unidad invalida solo aporta diagnosticos y se genera como
+/// LSL normal. <c>[Grain]</c> va en la clase o en el contrato; <c>Replicas</c>/<c>Partitions</c> solo en el contrato, que es lo unico
+/// que ve el cliente generado.
 /// </summary>
 internal sealed class GrainModel
 {
@@ -15,7 +16,11 @@ internal sealed class GrainModel
     private const string GrainAttribute = "SourceCrafter.LiteSpeedLink.GrainAttribute";
     private const string GrainKeyAttribute = "SourceCrafter.LiteSpeedLink.GrainKeyAttribute";
     private const string InterleaveAttribute = "SourceCrafter.LiteSpeedLink.InterleaveAttribute";
+    private const string DurableAttribute = "SourceCrafter.LiteSpeedLink.DurableAttribute";
+    private const string GrainState = "SourceCrafter.LiteSpeedLink.IGrainState<TState>";
     private const string ServiceUnit = "SourceCrafter.LiteSpeedLink.IServiceUnit";
+    private const string CancellationToken = "System.Threading.CancellationToken";
+    internal const string NetworkNode = "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsNode";
 
     private static readonly DiagnosticDescriptor KeyCount = new("LSLGR001", "Grain operation needs exactly one [GrainKey]",
         "Operation '{1}' of grain unit '{0}' must have exactly one [GrainKey] parameter.", Category, DiagnosticSeverity.Error, true);
@@ -38,6 +43,43 @@ internal sealed class GrainModel
 
     private static readonly DiagnosticDescriptor ReferenceKey = new("LSLGR007", "[GrainKey] type without value equality",
         "The [GrainKey] type '{1}' of grain unit '{0}' must have value equality: use a value type, string, a record, or a type implementing IEquatable<T>.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor BadReplication = new("LSLGR008", "Invalid grain replication",
+        "Grain unit '{0}' has Replicas = {1} and Partitions = {2}: Replicas must be 1, 3 or 5 and Partitions positive.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor InputReturns = new("LSLGR009", "Replicated input returns a value",
+        "Operation '{1}' of replicated grain unit '{0}' returns a value but is not [Durable]: a replicated input returns no value (ValueTask, Task or void).",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor ReplicatedStream = new("LSLGR010", "Replicated stream operation",
+        "Operation '{1}' of replicated grain unit '{0}' streams its result; replicated streams are not supported yet.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor MissingState = new("LSLGR011", "Replicated grain without IGrainState<TState>",
+        "Replicated grain '{0}' must implement IGrainState<TState> exactly once.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor DurableNotReplicated = new("LSLGR012", "[Durable] on a non-replicated unit",
+        "Operation '{1}' of unit '{0}' is [Durable], but the unit is not a replicated grain (Replicas = 3 or 5 on the contract's [Grain]).",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor ReplicatedInterleave = new("LSLGR013", "Reentrant or [Interleave] on a replicated unit",
+        "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor ReplicatedShape = new("LSLGR014", "Unsupported replicated operation shape",
+        "Operation '{1}' of replicated grain unit '{0}' has {2}; replicated operations take by-value wire parameters and an optional CancellationToken.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor BadState = new("LSLGR015", "Invalid replicated grain state",
+        "The state type '{1}' of replicated grain '{0}' must be [MemoryPackable] with a parameterless constructor.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor KeyNotEquatable = new("LSLGR016", "Replicated [GrainKey] type without IEquatable<T>",
+        "The [GrainKey] type '{1}' of replicated grain unit '{0}' must implement IEquatable<{1}>.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor NetworkMissing = new("LSLGR017", "Replicated grains need the network runtime",
+        "Replicated grain unit '{0}' needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor ReplicationOnClass = new("LSLGR018", "Replication declared on the grain class",
+        "Grain '{0}' sets Replicas or Partitions on its class; declare them on the contract's [Grain], which is what the generated client sees.",
         Category, DiagnosticSeverity.Error, true);
 
     private GrainModel(string unitName, string field, string grainFullName, string memberCall) =>
@@ -63,6 +105,25 @@ internal sealed class GrainModel
 
     public bool Reentrant { get; private set; }
 
+    public int Replicas { get; private set; } = 1;
+
+    public int Partitions { get; private set; } = 1024;
+
+    public bool IsReplicated => Replicas != 1;
+
+    /// <summary>Id de la unidad en el cluster: hash estable del nombre del contrato (igual en host y cliente).</summary>
+    public int UnitId { get; private set; }
+
+    /// <summary>Operaciones replicadas, en el orden de su indice <c>op</c> (firma ordinal: igual en host y cliente).</summary>
+    public List<ReplicatedOp> Operations { get; } = [];
+
+    public ITypeSymbol? KeyType { get; private set; }
+
+    public string StateFullName { get; private set; } = "";
+
+    /// <summary>Host: como se libera la instancia por llamada de un grain replicado (0 nada, 1 Dispose, 2 DisposeAsync).</summary>
+    public int Disposal { get; private set; }
+
     public List<Diagnostic> Diagnostics { get; } = [];
 
     public bool IsValid => Diagnostics.Count == 0;
@@ -77,27 +138,27 @@ internal sealed class GrainModel
 
     public static bool IsInterleaved(IMethodSymbol m) => Has(m, InterleaveAttribute);
 
-    /// <summary>El modelo de la unidad, o <see langword="null"/> si su implementacion no lleva <c>[Grain]</c>.</summary>
-    public static GrainModel? Create(ITypeSymbol contract, in ServiceDescriptor service)
-    {
-        if (service.Implementation.Symbol is not { } impl
-            || impl.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == GrainAttribute) is not { } grain)
-            return null;
+    public static bool IsDurable(IMethodSymbol m) => Has(m, DurableAttribute);
 
-        var name = contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
+    /// <summary>El modelo de la unidad del host, o <see langword="null"/> si ni su implementacion ni su contrato llevan <c>[Grain]</c>.</summary>
+    public static GrainModel? Create(ITypeSymbol contract, in ServiceDescriptor service, Compilation compilation)
+    {
+        var classGrain = service.Implementation.Symbol is { } impl ? Grain(impl) : null;
+        var contractGrain = Grain(contract);
+
+        if (classGrain is null && contractGrain is null) return null;
+
+        var name = UnitNameOf(contract);
         var field = "__grains_" + new string((service.MemberName ?? name).Select(ch => char.IsLetterOrDigit(ch) ? ch : '_').ToArray());
         GrainModel model = new(name, field, service.Export.FullName, service.MemberName + (service.MemberIsMethodShaped ? "()" : ""));
-        var unitLocation = impl.Locations.FirstOrDefault();
+        var unitLocation = service.Implementation.Symbol?.Locations.FirstOrDefault() ?? contract.Locations.FirstOrDefault();
 
-        foreach (var arg in grain.NamedArguments)
-        {
-            switch (arg.Key)
-            {
-                case "IdleTimeoutMs" when arg.Value.Value is int idle: model.IdleTimeoutMs = idle; break;
-                case "TurnTimeoutMs" when arg.Value.Value is int turn: model.TurnTimeoutMs = turn; break;
-                case "Reentrant" when arg.Value.Value is bool reentrant: model.Reentrant = reentrant; break;
-            }
-        }
+        // Ajustes del turno: los de la clase si lleva [Grain]; si no, los del contrato. La replicacion, solo del contrato.
+        model.ReadTurn((classGrain ?? contractGrain)!);
+        model.ReadReplication(contractGrain);
+
+        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions") == true)
+            model.Diagnostics.Add(Diagnostic.Create(ReplicationOnClass, unitLocation, name));
 
         if (model.IdleTimeoutMs <= 0 || model.TurnTimeoutMs <= 0)
             model.Diagnostics.Add(Diagnostic.Create(BadTimeouts, unitLocation, name));
@@ -109,18 +170,103 @@ internal sealed class GrainModel
         if (service.AsyncKind is not LslAsyncKind.None)
             model.Diagnostics.Add(Diagnostic.Create(AsyncResolved, unitLocation, name));
 
+        model.ReadContract(contract, unitLocation, compilation, NetworkNode);
+
+        if (model.IsReplicated)
+        {
+            if (model.Reentrant)
+                model.Diagnostics.Add(Diagnostic.Create(ReplicatedInterleave, unitLocation, name));
+
+            model.ReadState(service.Implementation.Symbol, unitLocation);
+        }
+
+        return model;
+    }
+
+    /// <summary>
+    /// Cliente: el modelo del contrato si es una unidad replicada valida (solo reglas del contrato), o <see langword="null"/>. Los
+    /// diagnosticos del contrato los da el host (mismos contratos); aqui solo si falta el runtime de red, que solo el cliente sabe.
+    /// </summary>
+    public static GrainModel? ForClient(ITypeSymbol contract, Compilation compilation, out Diagnostic? missingNetwork)
+    {
+        missingNetwork = null;
+
+        if (Grain(contract) is not { } grain) return null;
+
+        var name = UnitNameOf(contract);
+        GrainModel model = new(name, "__grains_" + name, contract.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), "");
+        model.ReadTurn(grain);
+        model.ReadReplication(grain);
+
+        if (!model.IsReplicated) return null;
+
+        model.ReadContract(contract, contract.Locations.FirstOrDefault(), compilation, "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient");
+
+        missingNetwork = model.Diagnostics.FirstOrDefault(d => d.Id == NetworkMissing.Id);
+
+        return model.IsValid ? model : null;
+    }
+
+    /// <summary>LSLGR012 en una unidad que no es grain replicado (sus operaciones <c>[Durable]</c>).</summary>
+    public static IEnumerable<Diagnostic> DurableOutsideReplication(ITypeSymbol contract) =>
+        Methods(contract).Where(IsDurable).Select(m => Diagnostic.Create(DurableNotReplicated, m.Locations.FirstOrDefault(), UnitNameOf(contract), m.Name));
+
+    private void ReadTurn(AttributeData grain)
+    {
+        foreach (var arg in grain.NamedArguments)
+        {
+            switch (arg.Key)
+            {
+                case "IdleTimeoutMs" when arg.Value.Value is int idle: IdleTimeoutMs = idle; break;
+                case "TurnTimeoutMs" when arg.Value.Value is int turn: TurnTimeoutMs = turn; break;
+                case "Reentrant" when arg.Value.Value is bool reentrant: Reentrant = reentrant; break;
+            }
+        }
+    }
+
+    private void ReadReplication(AttributeData? grain)
+    {
+        foreach (var arg in grain?.NamedArguments ?? [])
+        {
+            switch (arg.Key)
+            {
+                case "Replicas" when arg.Value.Value is int replicas: Replicas = replicas; break;
+                case "Partitions" when arg.Value.Value is int partitions: Partitions = partitions; break;
+            }
+        }
+    }
+
+    /// <summary>Reglas del contrato: claves (LSLGR001/002/005/007) y, si es replicado, las de replicacion (LSLGR008-010, 012-014, 016, 017).</summary>
+    private void ReadContract(ITypeSymbol contract, Location? unitLocation, Compilation compilation, string networkType)
+    {
+        var name = UnitName;
+        var replicated = IsReplicated;
+
+        if (replicated && (Replicas is not (3 or 5) || Partitions <= 0))
+            Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
+
+        if (replicated && compilation.GetTypeByMetadataName(networkType) is null)
+            Diagnostics.Add(Diagnostic.Create(NetworkMissing, unitLocation, name));
+
         ITypeSymbol? keyType = null;
         var mixed = false;
+        // Firma ordinal: el mismo orden en host y cliente sea cual sea el orden de declaracion o de metadatos.
+        var methods = Methods(contract).OrderBy(m => m.ToDisplayString(), System.StringComparer.Ordinal).ToArray();
 
-        foreach (var method in contract.GetMembers().OfType<IMethodSymbol>())
+        foreach (var method in methods)
         {
-            if (method is not { MethodKind: MethodKind.Ordinary, IsStatic: false }) continue;
-
+            var location = method.Locations.FirstOrDefault();
             var keys = method.Parameters.Where(IsKey).ToArray();
+
+            if (!replicated && IsDurable(method))
+                Diagnostics.Add(Diagnostic.Create(DurableNotReplicated, location, name, method.Name));
+
+            if (replicated && IsInterleaved(method))
+                Diagnostics.Add(Diagnostic.Create(ReplicatedInterleave, location ?? unitLocation, name));
 
             if (keys.Length != 1)
             {
-                model.Diagnostics.Add(Diagnostic.Create(KeyCount, method.Locations.FirstOrDefault(), name, method.Name));
+                Diagnostics.Add(Diagnostic.Create(KeyCount, location, name, method.Name));
                 continue;
             }
 
@@ -128,21 +274,136 @@ internal sealed class GrainModel
 
             if (!OnWire(key))
             {
-                model.Diagnostics.Add(Diagnostic.Create(KeyOffWire, key.Locations.FirstOrDefault() ?? method.Locations.FirstOrDefault(), name, method.Name));
+                Diagnostics.Add(Diagnostic.Create(KeyOffWire, key.Locations.FirstOrDefault() ?? location, name, method.Name));
                 continue;
             }
 
             if (keyType is null) keyType = key.Type;
             else if (!SymbolEqualityComparer.Default.Equals(keyType, key.Type)) mixed = true;
+
+            if (replicated) ReadOperation(method, key, location);
         }
 
-        if (mixed) model.Diagnostics.Add(Diagnostic.Create(MixedKeys, unitLocation, name));
+        if (mixed) Diagnostics.Add(Diagnostic.Create(MixedKeys, unitLocation, name));
         else if (keyType is not null && !HasValueEquality(keyType))
-            model.Diagnostics.Add(Diagnostic.Create(ReferenceKey, unitLocation, name, keyType.ToDisplayString()));
+            Diagnostics.Add(Diagnostic.Create(ReferenceKey, unitLocation, name, keyType.ToDisplayString()));
+        else if (replicated && keyType is not null && !Equatable(keyType))
+            Diagnostics.Add(Diagnostic.Create(KeyNotEquatable, unitLocation, name, keyType.ToDisplayString()));
 
-        if (keyType is not null) model.KeyFullName = keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        if (keyType is not null)
+        {
+            KeyType = keyType;
+            KeyFullName = keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        }
 
-        return model;
+        UnitId = StableId(contract.ToDisplayString());
+    }
+
+    private void ReadOperation(IMethodSymbol method, IParameterSymbol key, Location? location)
+    {
+        var durable = IsDurable(method);
+        var (result, awaitable, stream) = Shape(method);
+
+        if (stream)
+        {
+            Diagnostics.Add(Diagnostic.Create(ReplicatedStream, location, UnitName, method.Name));
+            return;
+        }
+
+        if (result is not null && !durable)
+            Diagnostics.Add(Diagnostic.Create(InputReturns, location, UnitName, method.Name));
+
+        IParameterSymbol? token = null;
+        List<IParameterSymbol> wire = [];
+        string? unsupported = HasProcessors(method.GetReturnTypeAttributes()) ? "a processor on its result" : null;
+
+        foreach (var p in method.Parameters)
+        {
+            if (p.RefKind is not RefKind.None) unsupported ??= "the " + p.RefKind.ToString().ToLowerInvariant() + " parameter '" + p.Name + "'";
+            else if (p.Type.ToDisplayString() == CancellationToken)
+            {
+                if (token is null) token = p;
+                else unsupported ??= "a second CancellationToken '" + p.Name + "'";
+            }
+            else if (!OnWire(p)) unsupported ??= "the injected parameter '" + p.Name + "'";
+            else if (HasProcessors(p.GetAttributes())) unsupported ??= "a processor on '" + p.Name + "'";
+            else wire.Add(p);
+        }
+
+        if (unsupported is not null)
+        {
+            Diagnostics.Add(Diagnostic.Create(ReplicatedShape, location, UnitName, method.Name, unsupported));
+            return;
+        }
+
+        Operations.Add(new(method, Operations.Count, durable, key, wire, token, result, awaitable));
+    }
+
+    private void ReadState(ITypeSymbol? impl, Location? unitLocation)
+    {
+        var states = impl?.AllInterfaces.Where(i => i.OriginalDefinition.ToDisplayString() == GrainState).ToArray() ?? [];
+
+        if (states.Length != 1)
+        {
+            Diagnostics.Add(Diagnostic.Create(MissingState, unitLocation, UnitName));
+            return;
+        }
+
+        var state = states[0].TypeArguments[0];
+        StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+        var creatable = state.IsValueType
+            || state is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false } named
+                && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal);
+
+        if (!creatable || Wire.KindOf(state) is not Wire.Kind.Packable)
+            Diagnostics.Add(Diagnostic.Create(BadState, unitLocation, UnitName, state.ToDisplayString()));
+
+        Disposal = impl!.AllInterfaces.Any(i => i.ToDisplayString() == "System.IAsyncDisposable") ? 2
+            : impl.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable") ? 1
+            : 0;
+    }
+
+    /// <summary>Resultado (null si no devuelve), si se espera, y si es un stream (IAsyncEnumerable/IEnumerable, como LSL).</summary>
+    private static (ITypeSymbol? Result, bool Awaitable, bool Stream) Shape(IMethodSymbol method)
+    {
+        var type = method.ReturnType;
+
+        if (method.ReturnsVoid) return (null, false, false);
+
+        if (type is INamedTypeSymbol named)
+        {
+            switch (named.OriginalDefinition.ToDisplayString())
+            {
+                case "System.Threading.Tasks.Task" or "System.Threading.Tasks.ValueTask": return (null, true, false);
+                case "System.Threading.Tasks.Task<TResult>" or "System.Threading.Tasks.ValueTask<TResult>": return (named.TypeArguments[0], true, false);
+                case "System.Collections.Generic.IAsyncEnumerable<T>" or "System.Collections.Generic.IEnumerable<T>": return (null, false, true);
+            }
+        }
+
+        return (type, false, false);
+    }
+
+    private static AttributeData? Grain(ITypeSymbol symbol) =>
+        symbol.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == GrainAttribute);
+
+    private static string UnitNameOf(ITypeSymbol contract) =>
+        contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
+
+    private static IEnumerable<IMethodSymbol> Methods(ITypeSymbol contract) =>
+        contract.GetMembers().OfType<IMethodSymbol>().Where(m => m is { MethodKind: MethodKind.Ordinary, IsStatic: false });
+
+    /// <summary>FNV-1a de 31 bits: estable entre procesos y compilaciones (nunca <c>GetHashCode</c>).</summary>
+    private static int StableId(string text)
+    {
+        unchecked
+        {
+            var hash = 2166136261u;
+
+            foreach (var ch in text) hash = (hash ^ ch) * 16777619u;
+
+            return (int)(hash & 0x7FFFFFFF);
+        }
     }
 
     /// <summary>
@@ -153,20 +414,37 @@ internal sealed class GrainModel
         type.IsValueType
         || type.SpecialType is SpecialType.System_String
         || type.IsRecord
-        || type is { TypeKind: TypeKind.Class } && type.AllInterfaces.Any(i =>
-            i.OriginalDefinition.ToDisplayString() == "System.IEquatable<T>"
-            && SymbolEqualityComparer.Default.Equals(i.TypeArguments[0], type));
+        || type is { TypeKind: TypeKind.Class } && Equatable(type);
+
+    private static bool Equatable(ITypeSymbol type) => type.AllInterfaces.Any(i =>
+        i.OriginalDefinition.ToDisplayString() == "System.IEquatable<T>" && SymbolEqualityComparer.Default.Equals(i.TypeArguments[0], type));
 
     /// <summary>La misma regla que el host aplica para leer un parametro de la peticion.</summary>
     private static bool OnWire(IParameterSymbol p) =>
         p.RefKind is not RefKind.Out
-        && p.Type.ToDisplayString() != "System.Threading.CancellationToken"
+        && p.Type.ToDisplayString() != CancellationToken
         && !(p.Type is INamedTypeSymbol { IsGenericType: true } logger && logger.ConstructedFrom.ToDisplayString() == "Microsoft.Extensions.Logging.ILogger<TCategoryName>")
         && !p.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() is
             "SourceCrafter.DependencyInjection.Attributes.SingletonAttribute"
             or "SourceCrafter.DependencyInjection.Attributes.ScopedAttribute"
             or "SourceCrafter.DependencyInjection.Attributes.TransientAttribute");
 
+    /// <summary>La regla de LSL para <c>[ClientProcessor&lt;T&gt;]</c>/<c>[ServerProcessor&lt;T&gt;]</c> (otra forma de llamada en el cliente).</summary>
+    private static bool HasProcessors(IEnumerable<AttributeData> attributes) => attributes.Any(a =>
+        a.AttributeClass is { IsGenericType: true, Name: "ClientProcessorAttribute" or "ServerProcessorAttribute" } ac
+        && ac.ContainingNamespace?.ToDisplayString() == "SourceCrafter.LiteSpeedLink");
+
     private static bool Has(ISymbol symbol, string attribute) =>
         symbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == attribute);
 }
+
+/// <summary>Operacion de una unidad replicada: su indice <c>op</c>, sus parametros del cable (orden de LSL) y su resultado.</summary>
+internal sealed record ReplicatedOp(
+    IMethodSymbol Method,
+    int Index,
+    bool Durable,
+    IParameterSymbol Key,
+    IReadOnlyList<IParameterSymbol> Wire,
+    IParameterSymbol? Token,
+    ITypeSymbol? Result,
+    bool Awaitable);

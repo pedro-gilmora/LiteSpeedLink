@@ -1,8 +1,10 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
+using SourceCrafter.LiteSpeedLink.Client;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Replication;
 
@@ -100,4 +102,59 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         args.CopyTo(body.AsSpan(head.WrittenCount));
         return body;
     }
+}
+
+/// <summary>
+/// La "conexion" de una operacion replicada en el cliente generado: misma forma que <c>GetRaw(Async)</c> de LSL, asi que el cliente usa
+/// sus propios escritor y lector de la operacion. Los args van a un buffer nuevo por llamada (<c>[op varint][argumentos]</c>), que el
+/// router guarda hasta confirmarlo; la llamada va al lider de la particion de la clave.
+/// </summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public readonly struct GrainCallSite<TKey, TCodec>
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    readonly GrainRouter<TKey, TCodec> _router;
+    readonly TKey _key;
+    readonly int _op;
+    readonly bool _durable;
+
+    public GrainCallSite(GrainRouter<TKey, TCodec> router, TKey key, int op, bool durable)
+    {
+        _router = router;
+        _key = key;
+        _op = op;
+        _durable = durable;
+    }
+
+    /// <summary><paramref name="id"/> (el id de operacion de LSL) no viaja: la unidad y <c>op</c> identifican la operacion.</summary>
+    public ValueTask<TOut> GetRawAsync<TState, TOut>(long id, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token = default)
+    {
+        var args = new ArrayBufferWriter<byte>(64);
+        Varint.Write(args, (ulong)_op);
+        write(args, state);
+        return ReadAsync(_router.CallAsync(_key, _durable, args.WrittenMemory, token), read);
+    }
+
+    /// <summary>Variante sincrona de los contratos sincronos: bloquea, como <c>GetRaw</c> de LSL sobre una conexion async.</summary>
+    public TOut GetRaw<TState, TOut>(long id, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token = default)
+    {
+        ValueTask<TOut> pending = GetRawAsync(id, state, write, read, token);
+        return pending.IsCompletedSuccessfully ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
+    }
+
+    static async ValueTask<TOut> ReadAsync<TOut>(ValueTask<ReadOnlyMemory<byte>> call, RawReader<TOut> read) => read((await call.ConfigureAwait(false)).Span);
+}
+
+[EditorBrowsable(EditorBrowsableState.Never)]
+public static class GrainCallSite
+{
+    /// <summary>
+    /// <paramref name="connection"/> es la conexion LSL de la unidad y no se usa: se pasa para que la clase cliente generada, cuyas
+    /// operaciones van todas al cluster, lea su parametro de constructor (sin CS9113 en codigo generado).
+    /// </summary>
+    public static GrainCallSite<TKey, TCodec> Of<TKey, TCodec, TConnection>(GrainRouter<TKey, TCodec> router, TKey key, int op, bool durable, TConnection connection)
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey>
+        => new(router, key, op, durable);
 }

@@ -1,0 +1,167 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+
+using LiteSpeedLink.Tests;
+
+using MemoryPack;
+
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Grains.Network;
+
+using static LiteSpeedLink.Grains.Tests.ClusterTestKit;
+
+namespace LiteSpeedLink.Grains.Tests;
+
+/// <summary>
+/// Superficie generada de extremo a extremo (cargador real): tres hosts generados, cada uno con su <see cref="GrainsNode"/> en
+/// 127.0.0.1-3 con TLS mutuo, y un cliente generado que enruta por <see cref="GrainsClient"/>. Una sola particion: su lider es el host
+/// que se mata.
+/// </summary>
+[Collection("Cluster")]
+public sealed class ReplicatedEndToEndTest
+{
+    static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Grains E2E CA");
+    static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, 3).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
+    static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
+
+    static string Ip(int i) => $"127.0.0.{i + 1}";
+
+    static int FreePort(string ip)
+    {
+        var probe = new TcpListener(IPAddress.Parse(ip), 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    [NetworkTest.LoopbackAliasFact]
+    public async Task ReplicatedEndToEnd()
+    {
+        int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
+        TestDirectory[] dirs = [new(), new(), new()];
+        var hosts = new (TcpListener Listener, ReplicatedHost Host)?[3];
+
+        GrainsOptions Options(int? self) => new()
+        {
+            Epoch = 1,
+            Self = self,
+            StatePath = self is int i ? dirs[i].File : null,
+            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+        };
+
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                ReplicatedHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca) { Raft = Raft, Host = new GrainsHostOptions { TickIntervalMs = TickIntervalMs } };
+                // El host LSL escucha en cualquier puerto: el cliente generado nunca lo usa para las operaciones replicadas.
+                TcpListener listener = ReplicatedHost.Start(0);
+                hosts[i] = (listener, ReplicatedHost.Last!);
+                Assert.NotNull(ReplicatedHost.Last!.GrainsNode);
+            }
+
+            await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using var link = new ReplicatedLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            ConcurrentQueue<GrainFailover> failovers = new();
+            link.ReplicatedCounterFailover += failovers.Enqueue;
+
+            for (int i = 0; i < 5; i++) await link.ReplicatedCounter.AddAsync(7, 2);
+
+            Assert.Equal(11, await link.ReplicatedCounter.AddAndGetAsync(7, 1));
+            Assert.Equal(11, link.ReplicatedCounter.Get(7));
+            Assert.Equal(1, await link.ReplicatedCounter.AddAndGetAsync(8, 1));
+
+            var failed = await Assert.ThrowsAsync<GrainCallException>(() => link.ReplicatedCounter.FailAsync(7).AsTask());
+            Assert.Equal("fail 7", failed.Message);
+
+            int leader = -1;
+            Eventually(() =>
+            {
+                int[] led = [.. Enumerable.Range(0, 3).Where(i => hosts[i]!.Value.Host.GrainsNode!.LedPartitions == 1)];
+                leader = led.Length == 1 ? led[0] : -1;
+                return leader >= 0;
+            });
+
+            // Parar el host generado para su nodo (onFinalize del servidor) antes de liberar el contenedor.
+            hosts[leader]!.Value.Listener.Stop();
+            Eventually(() => hosts[leader]!.Value.Host.GrainsNode is null);
+
+            // El estado comprometido sobrevive: lo sirve el nuevo lider.
+            Assert.Equal(12, await link.ReplicatedCounter.AddAndGetAsync(7, 1));
+            Assert.Equal(2, await link.ReplicatedCounter.AddAndGetAsync(8, 1));
+            Eventually(() => failovers.Any(f => f.From == leader && f.To != leader));
+        }
+        finally
+        {
+            foreach (var host in hosts)
+            {
+                if (host is not { } h) continue;
+
+                h.Listener.Stop();
+                Eventually(() => h.Host.GrainsNode is null);
+            }
+
+            foreach (TestDirectory dir in dirs) dir.Dispose();
+
+            ReplicatedHost.Next = null;
+            ReplicatedHost.Last = null;
+        }
+    }
+}
+
+[Grain(Replicas = 3, Partitions = 1)]
+public interface IReplicatedCounter : IServiceUnit
+{
+    ValueTask Add([GrainKey] long id, int n);
+
+    [Durable] ValueTask<long> AddAndGet([GrainKey] long id, int n);
+
+    [Durable] long Get([GrainKey] long id);
+
+    [Durable] ValueTask Fail([GrainKey] long id);
+}
+
+[MemoryPackable]
+public sealed partial class ReplicatedCounterState
+{
+    public long Value { get; set; }
+}
+
+public sealed class ReplicatedCounter : IReplicatedCounter, IGrainState<ReplicatedCounterState>
+{
+    public ReplicatedCounterState State { get; set; } = new();
+
+    public ValueTask Add(long id, int n)
+    {
+        State.Value += n;
+        return default;
+    }
+
+    public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+
+    public long Get(long id) => State.Value;
+
+    public ValueTask Fail(long id) => throw new InvalidOperationException("fail " + id);
+}
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true), ServiceProvider(exportTransients: true), Transient<IReplicatedCounter, ReplicatedCounter>]
+public partial class ReplicatedHost
+{
+    // Start crea el contenedor por dentro: la prueba pasa la configuracion del siguiente arranque y recoge el contenedor arrancado.
+    internal static GrainsSetup? Next;
+    internal static ReplicatedHost? Last;
+
+    private partial GrainsSetup ConfigureGrains()
+    {
+        Last = this;
+        return Next ?? throw new InvalidOperationException("No setup for this start.");
+    }
+}
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None), ServiceUnit<IReplicatedCounter>, ServiceProvider]
+public sealed partial class ReplicatedLink;

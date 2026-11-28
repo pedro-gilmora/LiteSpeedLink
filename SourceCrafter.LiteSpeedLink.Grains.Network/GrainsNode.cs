@@ -92,6 +92,10 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
     public long RejectedCalls => Interlocked.Read(ref _rejectedCalls);
 
+    /// <summary>Diagnostico: particiones de todas las unidades cuya replica local se cree lider ahora mismo.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int LedPartitions => _units.Values.Sum(static u => u.LedPartitions);
+
     /// <summary>Unidad replicada con sus operaciones, indexadas por op; antes de <see cref="StartAsync"/>.</summary>
     public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(
         int unitId, GrainUnitOptions options, PartitionOptions partitionOptions, GrainOperation<TKey, TState>[] operations)
@@ -176,6 +180,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
     interface IUnitEndpoint
     {
+        int LedPartitions { get; }
+
         // Lanza sincronamente si el cuerpo esta mal formado o la op no existe.
         ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token);
     }
@@ -186,6 +192,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         where TCodec : struct, IKeyCodec<TKey>
         where TStateCodec : struct, IStateCodec<TState>
     {
+        public int LedPartitions => unit.LedPartitions;
+
         public ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token)
         {
             ReadOnlySpan<byte> source = body;

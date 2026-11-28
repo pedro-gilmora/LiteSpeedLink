@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Raft;
 
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
@@ -39,6 +41,19 @@ public sealed class GrainsOptions
 
         return topology;
     }
+}
+
+/// <summary>
+/// Lo que el host generado necesita para arrancar su <see cref="GrainsNode"/>: lo devuelve el metodo parcial <c>ConfigureGrains()</c>
+/// que el contenedor implementa (desde un <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> y certificados cargados en codigo).
+/// </summary>
+/// <param name="Certificate">El de este host, con clave privada y SAN con el nombre o IP de su direccion en <see cref="GrainsOptions.Hosts"/>.</param>
+/// <param name="ClusterCa">La CA del cluster: unica raiz de confianza.</param>
+public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2 Certificate, X509Certificate2 ClusterCa)
+{
+    public RaftOptions? Raft { get; init; }
+
+    public GrainsHostOptions? Host { get; init; }
 }
 
 public sealed class GrainsHostEntry

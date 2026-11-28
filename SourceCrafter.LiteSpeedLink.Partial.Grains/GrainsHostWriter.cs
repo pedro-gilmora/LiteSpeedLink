@@ -1,27 +1,49 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using SourceCrafter.LiteSpeedLink.Generation;
 
 namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 
 /// <summary>
-/// Unidades <c>[Grain]</c>: un <c>GrainTable</c> por unidad en el contenedor; cada operacion entra en el turno de su clave antes
-/// de la llamada (fuera del middleware y del reintento) y se resuelve con la instancia de esa clave. El resto queda intacto.
+/// Unidades <c>[Grain]</c>:
+/// <list type="bullet">
+/// <item>Un host (<c>Replicas = 1</c>): un <c>GrainTable</c> por unidad en el contenedor; cada operacion entra en el turno de su clave
+/// antes de la llamada (fuera del middleware y del reintento) y se resuelve con la instancia de esa clave.</item>
+/// <item>Replicadas: un <c>GrainsNode</c> por contenedor (archivo <c>.grains</c>) con un handler por operacion, que arranca en el
+/// <c>__Start</c> del host y se para en su <c>onFinalize</c>, antes de liberar el contenedor. Sus operaciones LSL no se sirven: el
+/// cliente generado las enruta al cluster.</item>
+/// </list>
+/// El resto queda intacto.
 /// </summary>
 public sealed class GrainsHostWriter : LslHostWriter
 {
+    private const string Network = "global::SourceCrafter.LiteSpeedLink.Grains.Network.";
+    private const string Cluster = "global::SourceCrafter.LiteSpeedLink.Grains.Cluster.";
+    private const string Memory = "global::System.ReadOnlyMemory<byte>";
+
     // Una instancia por contenedor y pasada: la cache no necesita bloqueos.
     private readonly Dictionary<ITypeSymbol, GrainModel?> models = new(SymbolEqualityComparer.Default);
 
     public override int Priority => 0;
+
+    public override void WriteStart(in ContainerDescriptor c, CodeWriter w)
+    {
+        if (Models(c).Any(m => m is { IsValid: true, IsReplicated: true }))
+            w.Append(WithNode(w.Lower));
+        else
+            base.WriteStart(c, w);
+    }
 
     public override void WriteMembers(in ContainerDescriptor c, CodeWriter w)
     {
         base.WriteMembers(c, w);
 
         foreach (var model in Models(c))
-            if (model.IsValid)
+            if (model is { IsValid: true, IsReplicated: false })
                 w.Line("private readonly global::SourceCrafter.LiteSpeedLink.GrainTable<" + model.KeyFullName + ", " + model.GrainFullName + "> "
                     + model.Field + " = new(" + model.IdleTimeoutMs + ", " + model.TurnTimeoutMs + ");");
     }
@@ -30,7 +52,7 @@ public sealed class GrainsHostWriter : LslHostWriter
     {
         base.WriteBeforeCall(op, w);
 
-        if (Valid(op) is not { } model) return;
+        if (Valid(op, w) is not { IsReplicated: false } model) return;
 
         var key = op.Method.Parameters.First(GrainModel.IsKey).Name;
         var exclusive = !(model.Reentrant || GrainModel.IsInterleaved(op.Method));
@@ -42,28 +64,274 @@ public sealed class GrainsHostWriter : LslHostWriter
 
     public override void WriteResolution(in OperationDescriptor op, CodeWriter w)
     {
-        if (Valid(op) is null)
-            base.WriteResolution(op, w);
-        else
-            w.Append(w.Local("__grain") + ".Grain");
+        switch (Valid(op, w))
+        {
+            case null: base.WriteResolution(op, w); break;
+            case { IsReplicated: false }: w.Append(w.Local("__grain") + ".Grain"); break;
+            // El estado vive en el cluster: servirla aqui la ejecutaria sin turno ni replicacion.
+            case { } model:
+                w.Append("(default(" + model.GrainFullName + ") ?? throw new global::System.NotSupportedException(\"" + model.UnitName
+                    + " is a replicated grain: call it through the generated client (GrainsClient).\"))");
+                break;
+        }
     }
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)
     {
-        foreach (var model in Models(container))
+        List<GrainModel> replicated = [];
+        HashSet<ITypeSymbol> seen = new(SymbolEqualityComparer.Default);
+
+        foreach (var service in container.Services)
         {
+            if (service.Export.Symbol is not { } contract || !GrainModel.IsUnit(contract) || !seen.Add(contract)) continue;
+
+            if (Model(contract, service, container.Compilation) is not { } model)
+            {
+                foreach (var d in GrainModel.DurableOutsideReplication(contract)) output.ReportDiagnostic(d);
+                continue;
+            }
+
             foreach (var d in model.Diagnostics) output.ReportDiagnostic(d);
 
-            if (model.IsValid) output.AddDisposer(model.Field, true);
+            if (!model.IsValid) continue;
+
+            if (model.IsReplicated) replicated.Add(model);
+            else output.AddDisposer(model.Field, true);
+        }
+
+        if (replicated.Count > 0)
+            output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, replicated));
+    }
+
+    /// <summary>
+    /// Arranca el nodo al principio de <c>__Start</c> (antes de escuchar: el host ya sirve al aceptar), lo para si el servidor no
+    /// arranca, y lo para en el <c>onFinalize</c> del servidor antes de liberar el contenedor (sus dependencias siguen vivas).
+    /// </summary>
+    // ponytail: anclas en el texto de LSL (la declaracion de __Start y su onFinalize). Si cambian, lanza: SCLSL028, nunca un host
+    // replicado que arranca sin su nodo.
+    private static string WithNode(string start)
+    {
+        var nl = start.Contains("\r\n") ? "\r\n" : "\n";
+        var declaration = start.LastIndexOf(" __Start", StringComparison.Ordinal);
+        var open = declaration < 0 ? -1 : start.IndexOf(nl + "{" + nl, declaration, StringComparison.Ordinal);
+        var close = start.LastIndexOf('}');
+
+        if (open < 0 || close < open) throw new InvalidOperationException("LSL's __Start was not found in the host's Start aspect");
+
+        open += nl.Length * 2 + 1;
+        var body = start.Substring(open, close - open);
+        var finalize = Regex.Match(body, @"\(\) => (provider\.DisposeAsync\(\)\.GetAwaiter\(\)\.GetResult\(\)|provider\.Dispose\(\)|\{\s*\})");
+
+        if (!finalize.Success) throw new InvalidOperationException("LSL's onFinalize was not found in __Start");
+
+        body = body.Substring(0, finalize.Index)
+            + (finalize.Groups[1].Value.StartsWith("{", StringComparison.Ordinal)
+                ? "() => provider.__grains_Stop()"
+                : "() => { provider.__grains_Stop(); " + finalize.Groups[1].Value + "; }")
+            + body.Substring(finalize.Index + finalize.Length);
+
+        var indented = string.Join(nl, body.TrimEnd().Split([nl], StringSplitOptions.None).Select(l => l.Length == 0 ? l : "    " + l));
+
+        return start.Substring(0, open)
+            + "    provider.__grains_Start(cancelToken);" + nl + nl
+            + "    try" + nl + "    {" + nl + indented + nl + "    }" + nl
+            + "    catch" + nl + "    {" + nl + "        provider.__grains_Stop();" + nl + "        throw;" + nl + "    }" + nl
+            + start.Substring(close);
+    }
+
+    /// <summary>El archivo <c>.grains</c>: el nodo, su arranque y parada, y por unidad sus codecs y un handler por operacion.</summary>
+    private static string Node(in ContainerDescriptor c, List<GrainModel> units)
+    {
+        StringBuilder code = new();
+
+        code.Append("// <auto-generated/>\n#nullable enable annotations\n\n");
+
+        if (c.Namespace is { Length: > 0 } ns) code.Append("namespace ").Append(ns).Append(";\n\n");
+
+        code.Append($$"""
+            partial class {{c.ClassName}}
+            {
+                private {{Network}}GrainsNode? __grains_node;
+
+                /// <summary>
+                /// Topologia, certificados y opciones del nodo de grains replicados de este host; se llama una vez en cada arranque. Por ejemplo,
+                /// <c>new(GrainsSettings, certificate, clusterCa)</c> con <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> en el contenedor.
+                /// </summary>
+                private partial {{Network}}GrainsSetup ConfigureGrains();
+
+                /// <summary>Diagnostico: el nodo en marcha, o null antes de arrancar y despues de pararse.</summary>
+                [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Advanced)]
+                public {{Network}}GrainsNode? GrainsNode => global::System.Threading.Volatile.Read(ref __grains_node);
+
+                private void __grains_Start(global::System.Threading.CancellationToken token)
+                {
+                    var __setup = ConfigureGrains() ?? throw new global::System.InvalidOperationException("ConfigureGrains() returned null.");
+                    var __node = {{Network}}GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host);
+
+                    try
+                    {
+
+            """);
+
+        foreach (var u in units)
+        {
+            code.Append("            __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
+                .Append(u.Field).Append("_State>(").Append(u.UnitId).Append(", new() { Partitions = ").Append(u.Partitions).Append(", Replicas = ").Append(u.Replicas)
+                .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n            [\n");
+
+            foreach (var op in u.Operations)
+                code.Append("                new(").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false").Append("),\n");
+
+            code.Append("            ]);\n");
+        }
+
+        code.Append($$"""
+                        __node.StartAsync(token).GetAwaiter().GetResult();
+                    }
+                    catch
+                    {
+                        __node.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                        throw;
+                    }
+
+                    global::System.Threading.Volatile.Write(ref __grains_node, __node);
+                }
+
+                // Bloquea hasta parar el nodo (lo llama el onFinalize sincrono del servidor); solo entonces GrainsNode pasa a null.
+                private void __grains_Stop()
+                {
+                    if (global::System.Threading.Volatile.Read(ref __grains_node) is not { } __node) return;
+
+                    __node.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    global::System.Threading.Volatile.Write(ref __grains_node, null);
+                }
+
+            """);
+
+        foreach (var u in units) Unit(code, u);
+
+        return code.Append("}\n").ToString().Replace("\r\n", "\n");
+    }
+
+    /// <summary>Fijado en compilacion en host y cliente (<c>PartitionOptions</c>/<c>GrainRouterOptions</c>): deben coincidir.</summary>
+    internal const int DedupRetentionMs = 600_000;
+
+    private static string Handler(GrainModel u, ReplicatedOp op) => u.Field + "_" + op.Method.Name + "_" + op.Index;
+
+    private static void Unit(StringBuilder code, GrainModel u)
+    {
+        var call = Cluster + "GrainCall<" + u.KeyFullName + ", " + u.StateFullName + ">";
+        var state = "global::SourceCrafter.LiteSpeedLink.IGrainState<" + u.StateFullName + ">";
+
+        Wire.KeyCodec(code, u.Field + "_Key", u.KeyType!);
+
+        code.Append($$"""
+
+                private readonly struct {{u.Field}}_State : {{Cluster}}IStateCodec<{{u.StateFullName}}>
+                {
+                    public static {{u.StateFullName}} Create() => new();
+
+                    public static void Write({{Wire.BufferWriter}} writer, {{u.StateFullName}} state)
+                    {
+                        using var __s = {{Wire.WriterPool}}.Rent(null);
+                        var __w = new {{Wire.Writer}}<{{Wire.BufferWriter}}>(ref writer, __s);
+                        __w.WritePackable(state);
+                        __w.Flush();
+                    }
+
+                    public static {{u.StateFullName}} Read(global::System.ReadOnlySpan<byte> source)
+                    {
+                        using var __s = {{Wire.ReaderPool}}.Rent(null);
+                        var __r = new {{Wire.Reader}}(source, __s);
+                        return __r.ReadPackable<{{u.StateFullName}}>()!;
+                    }
+                }
+
+            """);
+
+        foreach (var op in u.Operations)
+        {
+            var name = Handler(u, op);
+            var args = op.Wire.Where(p => !SymbolEqualityComparer.Default.Equals(p, op.Key)).ToList();
+            var isAsync = op.Awaitable || u.Disposal == 2;
+
+            // Los args son la peticion de LSL (todos los parametros del cable, clave incluida); la clave sale de la llamada.
+            if (args.Count > 0)
+            {
+                var tuple = args.Count == 1 ? Wire.Name(args[0].Type) : "(" + string.Join(", ", args.Select(p => Wire.Name(p.Type))) + ")";
+
+                code.Append("\n    private static ").Append(tuple).Append(' ').Append(name).Append("_Args(global::System.ReadOnlySpan<byte> source)\n    {\n")
+                    .Append("        using var __s = ").Append(Wire.ReaderPool).Append(".Rent(null);\n")
+                    .Append("        var __r = new ").Append(Wire.Reader).Append("(source, __s);\n");
+
+                List<string> values = [];
+
+                for (var i = 0; i < op.Wire.Count; i++)
+                {
+                    var p = op.Wire[i];
+
+                    if (SymbolEqualityComparer.Default.Equals(p, op.Key)) code.Append("        _ = ").Append(Wire.Read(p.Type)).Append(";\n");
+                    else
+                    {
+                        code.Append("        var __a").Append(i).Append(" = ").Append(Wire.Read(p.Type)).Append(";\n");
+                        values.Add("__a" + i);
+                    }
+                }
+
+                code.Append("        return ").Append(values.Count == 1 ? values[0] : "(" + string.Join(", ", values) + ")").Append(";\n    }\n");
+            }
+
+            if (op.Result is { } result)
+                code.Append("\n    private static ").Append(Memory).Append(' ').Append(name).Append("_Result(").Append(Wire.Name(result)).Append(" value)\n    {\n")
+                    .Append("        var __buffer = new global::System.Buffers.ArrayBufferWriter<byte>(64);\n")
+                    .Append("        using (var __s = ").Append(Wire.WriterPool).Append(".Rent(null))\n        {\n")
+                    .Append("            var __w = new ").Append(Wire.Writer).Append("<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buffer, __s);\n")
+                    .Append("            ").Append(Wire.Write(result, "value")).Append("\n            __w.Flush();\n        }\n\n")
+                    .Append("        return __buffer.WrittenMemory;\n    }\n");
+
+            var arguments = string.Join(", ", op.Method.Parameters.Select(p =>
+                SymbolEqualityComparer.Default.Equals(p, op.Key) ? "__call.Key"
+                : SymbolEqualityComparer.Default.Equals(p, op.Token) ? "__token"
+                : args.Count == 1 ? "__a"
+                : "__a.Item" + (args.IndexOf(p) + 1)));
+            var invoke = "__grain." + Wire.Identifier(op.Method.Name) + "(" + arguments + ")";
+
+            if (op.Awaitable) invoke = "await " + invoke + ".ConfigureAwait(false)";
+
+            code.Append("\n    private ").Append(isAsync ? "async " : null).Append("global::System.Threading.Tasks.ValueTask<").Append(Memory).Append("> ").Append(name)
+                .Append('(').Append(call).Append(" __call, ").Append(Memory).Append(" __args, global::System.Threading.CancellationToken __token)\n    {\n");
+
+            if (args.Count > 0) code.Append("        var __a = ").Append(name).Append("_Args(__args.Span);\n");
+
+            // Una instancia por llamada: el estado es la activacion viva de la replica; la instancia solo aporta comportamiento y
+            // dependencias, y cualquier campo suyo seria estado sin replicar.
+            code.Append("        var __grain = ").Append(u.MemberCall).Append(";\n")
+                .Append("        var __state = (").Append(state).Append(")__grain;\n")
+                .Append("        __state.State = __call.State;\n\n        try\n        {\n");
+
+            var done = isAsync ? "" : "new(";
+            var doneEnd = isAsync ? "" : ")";
+
+            if (op.Result is not null)
+                code.Append("            var __result = ").Append(invoke).Append(";\n            return ").Append(done).Append(name).Append("_Result(__result)").Append(doneEnd).Append(";\n");
+            else
+                code.Append("            ").Append(invoke).Append(";\n            return default;\n");
+
+            code.Append("        }\n        finally\n        {\n            __call.State = __state.State;\n");
+
+            if (u.Disposal == 2) code.Append("            await ((global::System.IAsyncDisposable)__grain).DisposeAsync().ConfigureAwait(false);\n");
+            else if (u.Disposal == 1) code.Append("            ((global::System.IDisposable)__grain).Dispose();\n");
+
+            code.Append("        }\n    }\n");
         }
     }
 
-    private GrainModel? Valid(in OperationDescriptor op) =>
-        op.Unit is { Contract.Symbol: { } contract, Service: { } service } && Model(contract, service) is { IsValid: true } model ? model : null;
+    private GrainModel? Valid(in OperationDescriptor op, CodeWriter w) =>
+        op.Unit is { Contract.Symbol: { } contract, Service: { } service } && Model(contract, service, w.Container.Compilation) is { IsValid: true } model ? model : null;
 
-    private GrainModel? Model(ITypeSymbol contract, in ServiceDescriptor service)
+    private GrainModel? Model(ITypeSymbol contract, in ServiceDescriptor service, Compilation compilation)
     {
-        if (!models.TryGetValue(contract, out var model)) models[contract] = model = GrainModel.Create(contract, service);
+        if (!models.TryGetValue(contract, out var model)) models[contract] = model = GrainModel.Create(contract, service, compilation);
 
         return model;
     }
@@ -74,7 +342,7 @@ public sealed class GrainsHostWriter : LslHostWriter
         HashSet<ITypeSymbol> seen = new(SymbolEqualityComparer.Default);
 
         foreach (var service in c.Services)
-            if (service.Export.Symbol is { } contract && GrainModel.IsUnit(contract) && seen.Add(contract) && Model(contract, service) is { } model)
+            if (service.Export.Symbol is { } contract && GrainModel.IsUnit(contract) && seen.Add(contract) && Model(contract, service, c.Compilation) is { } model)
                 yield return model;
     }
 }
