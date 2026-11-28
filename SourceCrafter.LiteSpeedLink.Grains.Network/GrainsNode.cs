@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Security.Cryptography.X509Certificates;
 
@@ -8,8 +9,11 @@ using SourceCrafter.LiteSpeedLink.Replication;
 
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
-/// <summary>Operacion de una unidad replicada: su handler y si es <c>[Durable]</c> (fijado en compilacion, no viaja).</summary>
-public readonly record struct GrainOperation<TKey, TState>(GrainHandler<TKey, TState> Handler, bool Durable);
+/// <summary>
+/// Operacion de una unidad replicada: su id (el de LSL: FNV-1a de la firma, estable y sin colisiones por SCLSL026), su handler y si es
+/// <c>[Durable]</c> (fijado en compilacion, no viaja).
+/// </summary>
+public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<TKey, TState> Handler, bool Durable);
 
 /// <summary>
 /// Raiz de composicion de un host de grains replicados: topologia desde <see cref="GrainsOptions"/>, <see cref="FileRaftStateStore"/>
@@ -19,8 +23,10 @@ public readonly record struct GrainOperation<TKey, TState>(GrainHandler<TKey, TS
 /// <item>Identidad: un par es el host cuyo nombre o IP coincide con el SAN de su certificado (validado contra <c>clusterCa</c>); las
 /// tramas de un certificado que no es de ningun host (<see cref="UnidentifiedFrames"/>) o de otro epoch
 /// (<see cref="EpochMismatchFrames"/>) se descartan y se cuentan. Cada host necesita su propio nombre o IP.</item>
-/// <item>Llamadas: cualquier certificado del cluster; el cuerpo es <c>[prefijo][clave][op varint][argumentos]</c> y la op indexa las
-/// <see cref="GrainOperation{TKey, TState}"/> de su unidad. Epoch, unidad u op desconocidos lanzan (<see cref="RejectedCalls"/>).</item>
+/// <item>Llamadas: cualquier certificado del cluster; el cuerpo es <c>[prefijo][clave][id de op, 4 bytes LE][argumentos]</c> y el id
+/// elige la <see cref="GrainOperation{TKey, TState}"/> de su unidad. Un id desconocido (contratos distintos) pasa por la unidad como una
+/// llamada que falla: responde Failed, nunca ejecuta otra operacion. Epoch o unidad desconocidos y cuerpos mal formados lanzan
+/// (<see cref="RejectedCalls"/>).</item>
 /// <item>Ciclo de vida: unidades antes de <see cref="StartAsync"/>; al cerrar, primero deja de aceptar, luego cierra el host (lo
 /// pendiente responde NotLeader(0) y el almacen se libera), espera a las conexiones y por ultimo cierra las colas de salida.</item>
 /// </list>
@@ -96,7 +102,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     public int LedPartitions => _units.Values.Sum(static u => u.LedPartitions);
 
-    /// <summary>Unidad replicada con sus operaciones, indexadas por op; antes de <see cref="StartAsync"/>.</summary>
+    /// <summary>Unidad replicada con sus operaciones, por id; antes de <see cref="StartAsync"/>.</summary>
     public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(
         int unitId, GrainUnitOptions options, PartitionOptions partitionOptions, GrainOperation<TKey, TState>[] operations)
         where TKey : notnull, IEquatable<TKey>
@@ -104,13 +110,15 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         where TStateCodec : struct, IStateCodec<TState>
     {
         ArgumentNullException.ThrowIfNull(operations);
+        var byId = new Dictionary<int, GrainOperation<TKey, TState>>(operations.Length);
         foreach (GrainOperation<TKey, TState> operation in operations)
         {
             if (operation.Handler is null) throw new ArgumentException("Every operation needs a handler.", nameof(operations));
+            if (!byId.TryAdd(operation.Id, operation)) throw new ArgumentException($"Grain operation id {operation.Id} appears twice.", nameof(operations));
         }
 
         GrainUnit<TKey, TCodec, TState, TStateCodec> unit = Host.AddUnit<TKey, TCodec, TState, TStateCodec>(unitId, options, partitionOptions);
-        _units.Add(unitId, new UnitEndpoint<TKey, TCodec, TState, TStateCodec>(unit, [.. operations]));
+        _units.Add(unitId, new UnitEndpoint<TKey, TCodec, TState, TStateCodec>(unit, byId));
         return unit;
     }
 
@@ -172,7 +180,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         }
         catch (Exception)
         {
-            // Cuerpo mal formado u op desconocida (contratos distintos): el router lo trata como perdida de la conexion.
+            // Cuerpo mal formado (contratos distintos o un cliente roto): el router lo trata como perdida de la conexion.
             Interlocked.Increment(ref _rejectedCalls);
             throw;
         }
@@ -182,11 +190,11 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     {
         int LedPartitions { get; }
 
-        // Lanza sincronamente si el cuerpo esta mal formado o la op no existe.
+        // Lanza sincronamente si el cuerpo esta mal formado; una op desconocida responde Failed.
         ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token);
     }
 
-    sealed class UnitEndpoint<TKey, TCodec, TState, TStateCodec>(GrainUnit<TKey, TCodec, TState, TStateCodec> unit, GrainOperation<TKey, TState>[] operations)
+    sealed class UnitEndpoint<TKey, TCodec, TState, TStateCodec>(GrainUnit<TKey, TCodec, TState, TStateCodec> unit, Dictionary<int, GrainOperation<TKey, TState>> operations)
         : IUnitEndpoint
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>
@@ -199,10 +207,15 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             ReadOnlySpan<byte> source = body;
             GrainWire.ReadRequestPrefix(ref source, out ulong clientId, out long seq, out long clientAck);
             TKey key = TCodec.Read(ref source);
-            ulong op = Varint.Read(ref source);
-            if (op >= (ulong)operations.Length) throw new InvalidDataException($"Unknown grain operation {op}.");
+            if (source.Length < sizeof(int)) throw new InvalidDataException("Grain call without an operation id.");
 
-            GrainOperation<TKey, TState> operation = operations[op];
+            int id = BinaryPrimitives.ReadInt32LittleEndian(source);
+            source = source[sizeof(int)..];
+            // Id desconocido (cliente de otra version del contrato): una llamada que falla dentro de la unidad, asi que responde Failed (y
+            // su repeticion, el mismo Failed) y nunca ejecuta otra operacion. Durable: sin resultado guardado responde Expired, nunca Ok.
+            GrainOperation<TKey, TState> operation = operations.TryGetValue(id, out GrainOperation<TKey, TState> known)
+                ? known
+                : new(id, (_, _, _) => throw new InvalidOperationException($"Unknown grain operation {id}."), true);
             // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
             ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
             ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, token);

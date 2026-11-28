@@ -14,7 +14,7 @@ public sealed class GrainAttribute : Attribute
     /// <summary>1 (un host, sin Raft), 3 o 5. Con mas de 1 la clase implementa <see cref="IGrainState{TState}"/>.</summary>
     public int Replicas { get; set; } = 1;
 
-    /// <summary>Particiones de la unidad replicada (fijadas en compilacion en host y cliente).</summary>
+    /// <summary>Particiones de la unidad replicada, de 1 a 65536 (fijadas en compilacion en host y cliente).</summary>
     public int Partitions { get; set; } = 1024;
 }
 

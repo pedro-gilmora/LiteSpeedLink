@@ -11,7 +11,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// <item><see cref="Deliver"/>: tramas de <see cref="Cluster.RaftWire"/> de un par; el remitente es el indice de topologia cuyo nombre
 /// coincide con el SAN del certificado autenticado de la conexion, nunca el contenido. Otro epoch o un certificado que no es de
 /// ningun host: se descarta y se cuenta.</item>
-/// <item><see cref="Invoke"/>: cuerpo <c>[prefijo GrainWire][clave][op varint][argumentos]</c>, respuesta de
+/// <item><see cref="Invoke"/>: cuerpo <c>[prefijo GrainWire][clave][id de op, 4 bytes LE][argumentos]</c>, respuesta de
 /// <see cref="Cluster.GrainWire"/>. Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
 /// </list>
 /// </summary>

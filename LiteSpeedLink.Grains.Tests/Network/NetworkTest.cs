@@ -11,6 +11,8 @@ using LiteSpeedLink.Tests;
 
 using Microsoft.Extensions.Configuration;
 
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.DependencyInjection.MsConfiguration.Metadata;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Grains.Network;
 using SourceCrafter.LiteSpeedLink.Raft;
@@ -47,9 +49,9 @@ public sealed class NetworkTest
     // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta); op 2: Blob ([Durable], suma 1 y devuelve tantos bytes como pida).
     static readonly GrainOperation<long, CounterState>[] Operations =
     [
-        new((call, args, _) => Add(call, args, result: false), Durable: false),
-        new((call, args, _) => Add(call, args, result: true), Durable: true),
-        new((call, args, _) =>
+        new(0, (call, args, _) => Add(call, args, result: false), Durable: false),
+        new(1, (call, args, _) => Add(call, args, result: true), Durable: true),
+        new(2, (call, args, _) =>
         {
             call.State.Shadow = ++call.State.Value;
             return new(new byte[Decode(args)]);
@@ -65,12 +67,12 @@ public sealed class NetworkTest
 
     static string Ip(int i) => $"127.0.0.{i + 1}";
 
-    // [op varint][argumento]: op < 128 ocupa un byte.
+    // [id de op, 4 bytes LE][argumento].
     static byte[] Args(int op, long value)
     {
-        var args = new byte[9];
-        args[0] = (byte)op;
-        BinaryPrimitives.WriteInt64LittleEndian(args.AsSpan(1), value);
+        var args = new byte[12];
+        BinaryPrimitives.WriteInt32LittleEndian(args, op);
+        BinaryPrimitives.WriteInt64LittleEndian(args.AsSpan(4), value);
         return args;
     }
 
@@ -312,6 +314,11 @@ public sealed class NetworkTest
         }));
 
         totals.Should().Equal(Enumerable.Range(1, 16).Select(key => 5L * key + 1));
+
+        // Un id de op desconocido (otra version del contrato) responde Failed, sin ejecutar otra op ni rechazar la conexion.
+        var unknown = await Assert.ThrowsAsync<GrainCallException>(() => router.CallAsync(1, true, Args(99, 1), default).AsTask());
+        unknown.Message.Should().Be("Unknown grain operation 99.");
+        Decode(await router.CallAsync(1, true, Args(1, 0), default)).Should().Be(6);
         cluster.Nodes.Should().AllSatisfy(n => n!.RejectedCalls.Should().Be(0));
     }
 
@@ -339,6 +346,18 @@ public sealed class NetworkTest
         // Un SAN de IP no lleva zona: una IPv6 con zona no puede identificarse.
         options.Hosts = [new() { Address = "[fe80::1%3]:5000" }];
         create.Should().Throw<ArgumentException>().WithMessage("*scope*");
+    }
+
+    /// <summary>El camino del host generado: <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> (MsConfiguration) enlaza tambien el array anidado.</summary>
+    [Fact]
+    public void OptionsBindThroughJsonSetting()
+    {
+        GrainsOptions options = new GrainsSettingsProbe().Settings;
+
+        options.Epoch.Should().Be(7);
+        options.Self.Should().Be(2);
+        options.StatePath.Should().Be("raft.state");
+        options.Hosts.Select(h => (h.Address, h.Zone)).Should().Equal(("10.0.0.1:5000", "a"), ("node-b:5000", null), ("[::1]:5002", "c"));
     }
 
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
@@ -467,3 +486,9 @@ public sealed class NetworkTest
         }
     }
 }
+
+/// <summary>Contenedor con la seccion <c>"Grains"</c> de <c>grains-settings.json</c> (junto a la prueba), como la leeria un host generado.</summary>
+[JsonConfiguration("grains-settings", handleEnviroments: false)]
+[JsonSetting<GrainsOptions>("Grains")]
+[ServiceProvider]
+public sealed partial class GrainsSettingsProbe;

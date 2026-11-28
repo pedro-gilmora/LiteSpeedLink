@@ -1,0 +1,12 @@
+{
+  "Grains": {
+    "Epoch": 7,
+    "Self": 2,
+    "StatePath": "raft.state",
+    "Hosts": [
+      { "Address": "10.0.0.1:5000", "Zone": "a" },
+      { "Address": "node-b:5000" },
+      { "Address": "[::1]:5002", "Zone": "c" }
+    ]
+  }
+}

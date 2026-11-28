@@ -1,4 +1,8 @@
+using System.Text.RegularExpressions;
+
 using LiteSpeedLink.Partials.Tests;
+
+using Microsoft.CodeAnalysis;
 
 namespace LiteSpeedLink.Grains.Tests;
 
@@ -264,6 +268,8 @@ public class GeneratorTest
 
     const string Network = "SourceCrafter.LiteSpeedLink.Grains.Network";
 
+    const string TcpHost = "[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]";
+
     static string Replicated(
         string grain = "[Grain(Replicas = 3, Partitions = 16)]",
         string contract = """
@@ -281,7 +287,8 @@ public class GeneratorTest
         string stateType = "CounterState",
         bool withState = true,
         string bases = "",
-        string extra = "") => $$"""
+        string extra = "",
+        string host = TcpHost) => $$"""
         using MemoryPack;
         using SourceCrafter.DependencyInjection.Attributes;
         using SourceCrafter.LiteSpeedLink;
@@ -320,13 +327,7 @@ public class GeneratorTest
 
         {{extra}}
 
-        [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
-        [ServiceProvider(exportTransients: true)]
-        {{registration}}
-        public partial class Host
-        {
-            private partial GrainsSetup ConfigureGrains() => throw new NotSupportedException();
-        }
+        {{(host.Length == 0 ? "" : host + "\n[ServiceProvider(exportTransients: true)]\n" + registration + "\npublic partial class Host\n{\n    private partial GrainsSetup ConfigureGrains() => throw new NotSupportedException();\n}")}}
 
         [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None), ServiceUnit<ICounter>, ServiceProvider]
         public sealed partial class Link;
@@ -344,7 +345,7 @@ public class GeneratorTest
 
         Assert.True(r.HasDiagnostic(id), id + " expected:\n" + string.Join("\n", r.All));
         Assert.DoesNotContain(r.Sources.Keys, k => k.Contains("Host.grains", StringComparison.Ordinal));
-        Assert.DoesNotContain("__grains_Start", r.Host);
+        Assert.DoesNotContain("StartGrainsAsync", r.Host);
 
         if (contract) Assert.DoesNotContain("GrainCallSite", string.Concat(r.Sources.Values));
     }
@@ -360,17 +361,17 @@ public class GeneratorTest
         Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
         Assert.Contains("__node.AddUnit<long, __grains_Counter_Key, global::Probe.CounterState, __grains_Counter_State>(", node);
         Assert.Contains("new() { Partitions = 16, Replicas = 3 }, new() { DedupRetentionMs = 600000 }", node);
-        // Indice op = orden ordinal de la firma (igual en host y cliente), con su [Durable].
-        Assert.Contains("new(__grains_Counter_Add_0, false),", node);
-        Assert.Contains("new(__grains_Counter_AddAndGet_1, true),", node);
-        Assert.Contains("new(__grains_Counter_Get_2, true),", node);
+        // (id de operacion de LSL, handler, [Durable]); las constantes de id las escribe WriteMembers en el host.
+        Assert.Contains("new(__grains_Counter_Add_0_Id, __grains_Counter_Add_0, false),", node);
+        Assert.Contains("new(__grains_Counter_AddAndGet_1_Id, __grains_Counter_AddAndGet_1, true),", node);
+        Assert.Contains("new(__grains_Counter_Get_2_Id, __grains_Counter_Get_2, true),", node);
         Assert.Contains("__state.State = __call.State;", node);
         Assert.Contains("__call.State = __state.State;", node);
 
         // Arranca antes de escuchar, se para si el servidor no arranca y en su onFinalize, antes de liberar el contenedor.
-        Assert.Contains("provider.__grains_Start(cancelToken);", r.Host);
-        Assert.Contains("() => provider.__grains_Stop(),", r.Host);
-        Assert.Contains("catch\n        {\n            provider.__grains_Stop();\n            throw;", r.Host);
+        AssertStartAnchors(r.Host);
+        Assert.Contains("public async global::System.Threading.Tasks.Task StartGrainsAsync(global::System.Threading.CancellationToken token = default)", node);
+        Assert.Contains("public async global::System.Threading.Tasks.Task StopGrainsAsync()", node);
         Assert.Contains("NotSupportedException", Handler(r.Host, "Add"));
         Assert.DoesNotContain("GrainTable", r.Host);
 
@@ -384,14 +385,14 @@ public class GeneratorTest
         var disposable = RunReplicated(Replicated(registration: "[Transient<ICounter, Counter>, Singleton<Resource>]", bases: ", IDisposable",
             extra: "public sealed class Resource : IAsyncDisposable { public ValueTask DisposeAsync() => default; }"));
         NoErrors(disposable);
-        Assert.Contains("() => { provider.__grains_Stop(); provider.DisposeAsync().GetAwaiter().GetResult(); }", disposable.Host);
+        Assert.Contains("() => { provider.StopGrainsAsync().GetAwaiter().GetResult(); provider.DisposeAsync().GetAwaiter().GetResult(); }", disposable.Host);
         Assert.Contains("__call.State = __state.State;\n            ((global::System.IDisposable)__grain).Dispose();", Generated(disposable, "Host.grains"));
 
         // Cada operacion va por su GrainCallSite y conserva el camino directo de LSL (sin async).
         var client = string.Concat(r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal)).Select(s => s.Value));
-        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, 0, false, __connection).GetRawAsync(", client);
-        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, 1, true, __connection).GetRawAsync(", client);
-        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, 2, true, __connection).GetRaw(", client);
+        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, false, __connection).GetRawAsync(", client);
+        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, true, __connection).GetRawAsync(", client);
+        Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, true, __connection).GetRaw(", client);
         Assert.Contains("public global::System.Threading.Tasks.ValueTask<long> AddAndGetAsync(", client);
     }
 
@@ -440,7 +441,7 @@ public class GeneratorTest
         NoErrors(grains);
         Assert.Contains("EnterAsync", Handler(grains.Host, "Add"));
         Assert.DoesNotContain(grains.Sources.Keys, k => k.Contains(".grains", StringComparison.Ordinal));
-        Assert.DoesNotContain("__grains_Start", grains.Host);
+        Assert.DoesNotContain("StartGrainsAsync", grains.Host);
         Assert.Equal(plainClient.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key), grains.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key));
     }
 
@@ -514,4 +515,141 @@ public class GeneratorTest
 
     [Fact]
     public void ReplicasOnClassReportsLSLGR018() => RejectedReplicated(Replicated(classGrain: "[Grain(Replicas = 3)]"), "LSLGR018", contract: false);
+
+    [Fact]
+    public void PartitionsAbove65536ReportLSLGR008()
+    {
+        RejectedReplicated(Replicated(grain: "[Grain(Replicas = 3, Partitions = 65537)]"), "LSLGR008");
+        NoErrors(RunReplicated(Replicated(grain: "[Grain(Replicas = 3, Partitions = 65536)]")));
+    }
+
+    [Theory]
+    [InlineData("[ClientRetry] ValueTask Add([GrainKey] long id, int n);", "public ValueTask Add(long id, int n) => default;")]
+    [InlineData("[ServerRetry] ValueTask Add([GrainKey] long id, int n);", "public ValueTask Add(long id, int n) => default;")]
+    [InlineData("[Durable, ServerCache(1000)] long Get([GrainKey] long id);", "public long Get(long id) => 0;")]
+    [InlineData("ValueTask Add([GrainKey] long id, [Singleton] Resource resource);", "public ValueTask Add(long id, Resource resource) => default;")]
+    [InlineData("ValueTask Add([GrainKey] long id, CancellationToken a, CancellationToken b);", "public ValueTask Add(long id, CancellationToken a, CancellationToken b) => default;")]
+    public void UnsupportedReplicatedShapeReportsLSLGR014(string contract, string impl) => RejectedReplicated(Replicated(contract: contract, impl: impl,
+        registration: "[Transient<ICounter, Counter>, Singleton<Resource>]", extra: "public sealed class Resource;"), "LSLGR014");
+
+    [Fact]
+    public void ClientOfInvalidReplicatedContractReportsLSLGR019()
+    {
+        // Sin host en la compilacion: el cliente no cae en silencio al camino de LSL.
+        var r = RunReplicated(Replicated(grain: "[Grain(Replicas = 2)]", host: ""));
+
+        var error = Assert.Single(r.All, d => d.Id == "LSLGR019");
+        Assert.Equal(DiagnosticSeverity.Error, error.Severity);
+        Assert.Contains("'Link'", error.GetMessage());
+        Assert.Contains("'Probe.ICounter'", error.GetMessage());
+        Assert.Contains("(LSLGR008)", error.GetMessage());
+        Assert.DoesNotContain("GrainCallSite", string.Concat(r.Sources.Values));
+    }
+
+    [Theory]
+    [InlineData("[Grain]")]
+    [InlineData("")]
+    public void ClientOfDurableWithoutReplicationReportsLSLGR019(string grain)
+    {
+        var r = RunReplicated(Replicated(grain: grain, contract: "[Durable] ValueTask Add([GrainKey] long id, int n);",
+            impl: "public ValueTask Add(long id, int n) => default;", withState: false, host: ""));
+
+        var error = Assert.Single(r.All, d => d.Id == "LSLGR019");
+        Assert.Contains("(LSLGR012)", error.GetMessage());
+    }
+
+    [Fact]
+    public void UnitIdCollisionReportsLSLGR020()
+    {
+        // "Probe.IUnit268724" y "Probe.IUnit698200" dan el mismo FNV-1a de 31 bits (1719487341).
+        var r = RunReplicated(Replicated(registration: "[Transient<IUnit268724, Unit1>, Transient<IUnit698200, Unit2>]", extra: """
+            [Grain(Replicas = 3)] public interface IUnit268724 : IServiceUnit { ValueTask Add([GrainKey] long id); }
+            [Grain(Replicas = 3)] public interface IUnit698200 : IServiceUnit { ValueTask Add([GrainKey] long id); }
+            public sealed class Unit1 : IUnit268724, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            public sealed class Unit2 : IUnit698200, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            """).Replace("ServiceUnit<ICounter>", "ServiceUnit<IUnit268724>, ServiceUnit<IUnit698200>"));
+
+        var collisions = r.All.Where(d => d.Id == "LSLGR020").Select(d => d.GetMessage()).ToArray();
+        Assert.Contains(collisions, m => m.Contains("1719487341") && m.Contains("'Host'"));
+        Assert.Contains(collisions, m => m.Contains("1719487341") && m.Contains("'Link'"));
+        Assert.DoesNotContain(r.Sources.Keys, k => k.Contains(".grains", StringComparison.Ordinal));
+        Assert.DoesNotContain("GrainCallSite", string.Concat(r.Sources.Values));
+    }
+
+    [Fact]
+    public void SameNamedReplicatedContractsDoNotCollideOnTheClient()
+    {
+        var r = RunReplicated("""
+            using SourceCrafter.DependencyInjection.Attributes;
+            using SourceCrafter.LiteSpeedLink;
+
+            namespace A
+            {
+                [Grain(Replicas = 3)]
+                public interface ICounter : IServiceUnit
+                {
+                    ValueTask Add([GrainKey] long id, int n);
+                }
+            }
+
+            namespace B
+            {
+                [Grain(Replicas = 3)]
+                public interface ICounter : IServiceUnit
+                {
+                    ValueTask Put([GrainKey] long id, int n);
+                }
+            }
+
+            namespace Probe
+            {
+                [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None), ServiceUnit<A.ICounter>, ServiceUnit<B.ICounter>, ServiceProvider]
+                public sealed partial class Link;
+            }
+            """);
+
+        // LSL mismo no admite hoy dos unidades con el mismo nombre corto en un cliente (CS0102 en sus .client); los miembros de grains no chocan.
+        Assert.DoesNotContain(r.Errors, e => e.Location.SourceTree?.FilePath.Contains(".grains", StringComparison.Ordinal) == true);
+
+        var routers = Generated(r, "Link.grains");
+        Assert.Contains("__grains_A_ICounter = value.Router<long, __grains_A_ICounter_Key>(", routers);
+        Assert.Contains("__grains_B_ICounter = value.Router<long, __grains_B_ICounter_Key>(", routers);
+        Assert.Contains("A_ICounterFailover", routers);
+        Assert.Contains("B_ICounterFailover", routers);
+    }
+
+    /// <summary>Los ids que el host registra son los del despacho de LSL (FNV-1a de la firma), no un indice que cambia al anadir operaciones.</summary>
+    [Fact]
+    public void ReplicatedOpIdsAreLslOpIds()
+    {
+        var r = RunReplicated(Replicated());
+
+        NoErrors(r);
+
+        foreach (var (method, index) in new[] { ("Add", 0), ("AddAndGet", 1), ("Get", 2) })
+        {
+            var lsl = Regex.Match(r.Host, @"\n\s*(-?\d+) => [^\n]*__" + method + @"_\w*\(__context, __token\)");
+            Assert.True(lsl.Success, method + " not dispatched by LSL:\n" + r.Host);
+            Assert.Contains("private const int __grains_Counter_" + method + "_" + index + "_Id = " + lsl.Groups[1].Value + ";", r.Host);
+        }
+    }
+
+    static void AssertStartAnchors(string host)
+    {
+        // Arranca antes de escuchar, se para si el servidor no arranca y en su onFinalize, antes de liberar el contenedor.
+        Assert.Contains("    provider.StartGrainsAsync(cancelToken).GetAwaiter().GetResult();\n", host);
+        Assert.Matches(@"\(\) => (\{ )?provider\.StopGrainsAsync\(\)\.GetAwaiter\(\)\.GetResult\(\)", host);
+        Assert.Contains("catch\n        {\n            provider.StopGrainsAsync().GetAwaiter().GetResult();\n            throw;", host);
+    }
+
+    [Theory]
+    [InlineData("[ServiceHost(ServiceConnectionType.Quic, AllowUntrustedPeers = true)]")]
+    [InlineData("[ServiceHost(ServiceConnectionType.Local)]")]
+    public void StartAnchorsHoldOnQuicAndLocalHosts(string host)
+    {
+        var r = RunReplicated(Replicated(host: host));
+
+        NoErrors(r);
+        AssertStartAnchors(r.Host);
+    }
 }

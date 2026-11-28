@@ -13,9 +13,10 @@ namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 /// <list type="bullet">
 /// <item>Un host (<c>Replicas = 1</c>): un <c>GrainTable</c> por unidad en el contenedor; cada operacion entra en el turno de su clave
 /// antes de la llamada (fuera del middleware y del reintento) y se resuelve con la instancia de esa clave.</item>
-/// <item>Replicadas: un <c>GrainsNode</c> por contenedor (archivo <c>.grains</c>) con un handler por operacion, que arranca en el
-/// <c>__Start</c> del host y se para en su <c>onFinalize</c>, antes de liberar el contenedor. Sus operaciones LSL no se sirven: el
-/// cliente generado las enruta al cluster.</item>
+/// <item>Replicadas: un <c>GrainsNode</c> por contenedor (archivo <c>.grains</c>) con un handler por operacion, despachado por el id de
+/// operacion de LSL. <c>StartGrainsAsync</c>/<c>StopGrainsAsync</c> (publicos, idempotentes) lo arrancan y paran; el <c>__Start</c> del
+/// host los llama (arranque antes de escuchar, parada en su <c>onFinalize</c>, antes de liberar el contenedor). Sus operaciones LSL no se
+/// sirven: el cliente generado las enruta al cluster.</item>
 /// </list>
 /// El resto queda intacto.
 /// </summary>
@@ -27,6 +28,11 @@ public sealed class GrainsHostWriter : LslHostWriter
 
     // Una instancia por contenedor y pasada: la cache no necesita bloqueos.
     private readonly Dictionary<ITypeSymbol, GrainModel?> models = new(SymbolEqualityComparer.Default);
+
+    // Ids de operacion que LSL da a cada operacion (OperationDescriptor.OpId, su FNV-1a de la firma, comprobado por SCLSL026). El
+    // archivo .grains sale antes (OnContainer) y los referencia por constante; las constantes se escriben en WriteMembers, que LSL
+    // emite despues de todas las operaciones.
+    private readonly Dictionary<IMethodSymbol, long> opIds = new(SymbolEqualityComparer.Default);
 
     public override int Priority => 0;
 
@@ -43,9 +49,20 @@ public sealed class GrainsHostWriter : LslHostWriter
         base.WriteMembers(c, w);
 
         foreach (var model in Models(c))
+        {
             if (model is { IsValid: true, IsReplicated: false })
                 w.Line("private readonly global::SourceCrafter.LiteSpeedLink.GrainTable<" + model.KeyFullName + ", " + model.GrainFullName + "> "
                     + model.Field + " = new(" + model.IdleTimeoutMs + ", " + model.TurnTimeoutMs + ");");
+            else if (model is { IsValid: true })
+                foreach (var op in model.Operations)
+                {
+                    // Sin el id de LSL no hay despacho correcto posible: lanza (SCLSL028) en vez de inventarlo.
+                    if (!opIds.TryGetValue(op.Method, out var id))
+                        throw new InvalidOperationException("LSL described no operation id for " + model.UnitName + "." + op.Method.Name + " before its members");
+
+                    w.Line("private const int " + Handler(model, op) + "_Id = " + checked((int)id) + ";");
+                }
+        }
     }
 
     public override void WriteBeforeCall(in OperationDescriptor op, CodeWriter w)
@@ -70,6 +87,7 @@ public sealed class GrainsHostWriter : LslHostWriter
             case { IsReplicated: false }: w.Append(w.Local("__grain") + ".Grain"); break;
             // El estado vive en el cluster: servirla aqui la ejecutaria sin turno ni replicacion.
             case { } model:
+                opIds[op.Method] = op.OpId;
                 w.Append("(default(" + model.GrainFullName + ") ?? throw new global::System.NotSupportedException(\"" + model.UnitName
                     + " is a replicated grain: call it through the generated client (GrainsClient).\"))");
                 break;
@@ -99,6 +117,11 @@ public sealed class GrainsHostWriter : LslHostWriter
             else output.AddDisposer(model.Field, true);
         }
 
+        foreach (var d in GrainModel.CheckUnitIds(replicated, container.Symbol)) output.ReportDiagnostic(d);
+
+        // Las que chocan quedan invalidas: tampoco se parchea __Start ni se tocan sus operaciones.
+        replicated.RemoveAll(m => !m.IsValid);
+
         if (replicated.Count > 0)
             output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, replicated));
     }
@@ -126,16 +149,16 @@ public sealed class GrainsHostWriter : LslHostWriter
 
         body = body.Substring(0, finalize.Index)
             + (finalize.Groups[1].Value.StartsWith("{", StringComparison.Ordinal)
-                ? "() => provider.__grains_Stop()"
-                : "() => { provider.__grains_Stop(); " + finalize.Groups[1].Value + "; }")
+                ? "() => provider.StopGrainsAsync().GetAwaiter().GetResult()"
+                : "() => { provider.StopGrainsAsync().GetAwaiter().GetResult(); " + finalize.Groups[1].Value + "; }")
             + body.Substring(finalize.Index + finalize.Length);
 
         var indented = string.Join(nl, body.TrimEnd().Split([nl], StringSplitOptions.None).Select(l => l.Length == 0 ? l : "    " + l));
 
         return start.Substring(0, open)
-            + "    provider.__grains_Start(cancelToken);" + nl + nl
+            + "    provider.StartGrainsAsync(cancelToken).GetAwaiter().GetResult();" + nl + nl
             + "    try" + nl + "    {" + nl + indented + nl + "    }" + nl
-            + "    catch" + nl + "    {" + nl + "        provider.__grains_Stop();" + nl + "        throw;" + nl + "    }" + nl
+            + "    catch" + nl + "    {" + nl + "        provider.StopGrainsAsync().GetAwaiter().GetResult();" + nl + "        throw;" + nl + "    }" + nl
             + start.Substring(close);
     }
 
@@ -153,9 +176,18 @@ public sealed class GrainsHostWriter : LslHostWriter
             {
                 private {{Network}}GrainsNode? __grains_node;
 
+                // Serializa arranque y parada: los dos son idempotentes y nunca se cruzan.
+                private readonly global::System.Threading.SemaphoreSlim __grains_gate = new(1, 1);
+
                 /// <summary>
-                /// Topologia, certificados y opciones del nodo de grains replicados de este host; se llama una vez en cada arranque. Por ejemplo,
-                /// <c>new(GrainsSettings, certificate, clusterCa)</c> con <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> en el contenedor.
+                /// Topologia, certificados y opciones del nodo de grains replicados de este host; se llama en cada arranque del nodo. Por
+                /// ejemplo, <c>new(GrainsSettings, certificate, clusterCa)</c> con <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> en el
+                /// contenedor.
+                /// <para>
+                /// <c>Start</c> arranca el nodo con <see cref="StartGrainsAsync"/> antes de escuchar y lo para con <see cref="StopGrainsAsync"/>
+                /// antes de liberar el contenedor. Un host servido por <c>ServeAsync</c> (Kestrel, <c>AddLiteSpeedLink</c>) no pasa por
+                /// <c>Start</c>: llamar a los dos desde <c>IHostApplicationLifetime</c> (<c>ApplicationStarted</c> y <c>ApplicationStopping</c>).
+                /// </para>
                 /// </summary>
                 private partial {{Network}}GrainsSetup ConfigureGrains();
 
@@ -163,47 +195,75 @@ public sealed class GrainsHostWriter : LslHostWriter
                 [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Advanced)]
                 public {{Network}}GrainsNode? GrainsNode => global::System.Threading.Volatile.Read(ref __grains_node);
 
-                private void __grains_Start(global::System.Threading.CancellationToken token)
+                /// <summary>Arranca el nodo de grains replicados (<see cref="ConfigureGrains"/>); si ya esta en marcha no hace nada.</summary>
+                public async global::System.Threading.Tasks.Task StartGrainsAsync(global::System.Threading.CancellationToken token = default)
                 {
-                    var __setup = ConfigureGrains() ?? throw new global::System.InvalidOperationException("ConfigureGrains() returned null.");
-                    var __node = {{Network}}GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host);
+                    await __grains_gate.WaitAsync(token).ConfigureAwait(false);
 
                     try
                     {
+                        if (__grains_node is not null) return;
+
+                        var __setup = ConfigureGrains() ?? throw new global::System.InvalidOperationException("ConfigureGrains() returned null.");
+                        var __node = {{Network}}GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host);
+
+                        try
+                        {
 
             """);
 
         foreach (var u in units)
         {
-            code.Append("            __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
+            code.Append("                __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
                 .Append(u.Field).Append("_State>(").Append(u.UnitId).Append(", new() { Partitions = ").Append(u.Partitions).Append(", Replicas = ").Append(u.Replicas)
-                .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n            [\n");
+                .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n                [\n");
 
+            // (id de operacion de LSL, handler, [Durable]): el nodo despacha por id; uno desconocido responde Failed.
             foreach (var op in u.Operations)
-                code.Append("                new(").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false").Append("),\n");
+                code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false").Append("),\n");
 
-            code.Append("            ]);\n");
+            code.Append("                ]);\n");
         }
 
         code.Append($$"""
-                        __node.StartAsync(token).GetAwaiter().GetResult();
-                    }
-                    catch
-                    {
-                        __node.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                        throw;
-                    }
+                            await __node.StartAsync(token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            await __node.DisposeAsync().ConfigureAwait(false);
+                            throw;
+                        }
 
-                    global::System.Threading.Volatile.Write(ref __grains_node, __node);
+                        global::System.Threading.Volatile.Write(ref __grains_node, __node);
+                    }
+                    finally
+                    {
+                        __grains_gate.Release();
+                    }
                 }
 
-                // Bloquea hasta parar el nodo (lo llama el onFinalize sincrono del servidor); solo entonces GrainsNode pasa a null.
-                private void __grains_Stop()
+                /// <summary>Para el nodo y espera a que se cierre; solo entonces <see cref="GrainsNode"/> pasa a null. Sin nodo no hace nada.</summary>
+                public async global::System.Threading.Tasks.Task StopGrainsAsync()
                 {
-                    if (global::System.Threading.Volatile.Read(ref __grains_node) is not { } __node) return;
+                    await __grains_gate.WaitAsync().ConfigureAwait(false);
 
-                    __node.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                    global::System.Threading.Volatile.Write(ref __grains_node, null);
+                    try
+                    {
+                        if (__grains_node is not { } __node) return;
+
+                        try
+                        {
+                            await __node.DisposeAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            global::System.Threading.Volatile.Write(ref __grains_node, null);
+                        }
+                    }
+                    finally
+                    {
+                        __grains_gate.Release();
+                    }
                 }
 
             """);
@@ -287,7 +347,8 @@ public sealed class GrainsHostWriter : LslHostWriter
                     .Append("        using (var __s = ").Append(Wire.WriterPool).Append(".Rent(null))\n        {\n")
                     .Append("            var __w = new ").Append(Wire.Writer).Append("<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buffer, __s);\n")
                     .Append("            ").Append(Wire.Write(result, "value")).Append("\n            __w.Flush();\n        }\n\n")
-                    .Append("        return __buffer.WrittenMemory;\n    }\n");
+                    .Append("        // Copia exacta: el resultado queda guardado en el estado de dedup hasta retirarse.\n")
+                    .Append("        return __buffer.WrittenSpan.ToArray();\n    }\n");
 
             var arguments = string.Join(", ", op.Method.Parameters.Select(p =>
                 SymbolEqualityComparer.Default.Equals(p, op.Key) ? "__call.Key"

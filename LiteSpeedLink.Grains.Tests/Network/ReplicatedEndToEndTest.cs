@@ -65,6 +65,11 @@ public sealed class ReplicatedEndToEndTest
                 Assert.NotNull(ReplicatedHost.Last!.GrainsNode);
             }
 
+            // Idempotente: con el nodo en marcha no vuelve a configurar ni crea otro.
+            GrainsNode running = hosts[0]!.Value.Host.GrainsNode!;
+            await hosts[0]!.Value.Host.StartGrainsAsync();
+            Assert.Same(running, hosts[0]!.Value.Host.GrainsNode);
+
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
             await using var link = new ReplicatedLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
             ConcurrentQueue<GrainFailover> failovers = new();
@@ -76,8 +81,10 @@ public sealed class ReplicatedEndToEndTest
             Assert.Equal(11, link.ReplicatedCounter.Get(7));
             Assert.Equal(1, await link.ReplicatedCounter.AddAndGetAsync(8, 1));
 
+            // Un fallo conserva lo que el handler muto antes de lanzar (spec: las mutaciones se mantienen y se replican).
             var failed = await Assert.ThrowsAsync<GrainCallException>(() => link.ReplicatedCounter.FailAsync(7).AsTask());
             Assert.Equal("fail 7", failed.Message);
+            Assert.Equal(111, link.ReplicatedCounter.Get(7));
 
             int leader = -1;
             Eventually(() =>
@@ -90,10 +97,17 @@ public sealed class ReplicatedEndToEndTest
             // Parar el host generado para su nodo (onFinalize del servidor) antes de liberar el contenedor.
             hosts[leader]!.Value.Listener.Stop();
             Eventually(() => hosts[leader]!.Value.Host.GrainsNode is null);
+            await hosts[leader]!.Value.Host.StopGrainsAsync();
 
-            // El estado comprometido sobrevive: lo sirve el nuevo lider.
-            Assert.Equal(12, await link.ReplicatedCounter.AddAndGetAsync(7, 1));
+            // El estado comprometido sobrevive, con la mutacion del fallo: lo sirve el nuevo lider.
+            Assert.Equal(111, link.ReplicatedCounter.Get(7));
+            Assert.Equal(112, await link.ReplicatedCounter.AddAndGetAsync(7, 1));
             Assert.Equal(2, await link.ReplicatedCounter.AddAndGetAsync(8, 1));
+
+            // Repetir Fail en el nuevo lider da el mismo fallo y tambien conserva su mutacion.
+            failed = await Assert.ThrowsAsync<GrainCallException>(() => link.ReplicatedCounter.FailAsync(7).AsTask());
+            Assert.Equal("fail 7", failed.Message);
+            Assert.Equal(212, link.ReplicatedCounter.Get(7));
             Eventually(() => failovers.Any(f => f.From == leader && f.To != leader));
         }
         finally
@@ -146,7 +160,11 @@ public sealed class ReplicatedCounter : IReplicatedCounter, IGrainState<Replicat
 
     public long Get(long id) => State.Value;
 
-    public ValueTask Fail(long id) => throw new InvalidOperationException("fail " + id);
+    public ValueTask Fail(long id)
+    {
+        State.Value += 100;
+        throw new InvalidOperationException("fail " + id);
+    }
 }
 
 [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true), ServiceProvider(exportTransients: true), Transient<IReplicatedCounter, ReplicatedCounter>]

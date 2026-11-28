@@ -33,10 +33,11 @@ public sealed class GrainsClientWriter : LslClientWriter
     {
         var method = op.Method;
 
+        // El id de operacion no se escribe aqui: GrainCallSite lo recibe de LSL en GetRaw(Async) y es el que viaja.
         if (op.Unit.Contract.Symbol is { } contract
-            && Model(contract, w.Container.Compilation) is { } model
+            && models.TryGetValue(contract, out var model) && model is { IsValid: true }
             && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed)
-            w.Append(Network + "GrainCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + routed.Index + ", "
+            w.Append(Network + "GrainCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
                 + (routed.Durable ? "true" : "false") + ", " + w.Lower + ")");
         else
             base.WriteConnectionChoice(op, w);
@@ -44,15 +45,34 @@ public sealed class GrainsClientWriter : LslClientWriter
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)
     {
-        List<GrainModel> replicated = [];
-
-        foreach (var contract in container.Symbol.GetAttributes()
+        var contracts = container.Symbol.GetAttributes()
             .Where(a => a.AttributeClass is { IsGenericType: true } ac && ac.ConstructedFrom.ToDisplayString() == ServiceUnitAttribute)
             .Select(a => a.AttributeClass!.TypeArguments[0])
-            .Distinct<ITypeSymbol>(SymbolEqualityComparer.Default))
+            .Distinct<ITypeSymbol>(SymbolEqualityComparer.Default)
+            .ToArray();
+
+        // Dos contratos replicados con el mismo nombre corto (A.ICounter, B.ICounter): sus miembros llevan el nombre completo.
+        var shortNames = contracts.Where(GrainModel.IsReplicatedContract).GroupBy(GrainModel.UnitNameOf).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        List<GrainModel> replicated = [];
+
+        foreach (var contract in contracts)
         {
-            if (Model(contract, container.Compilation, output) is { } model) replicated.Add(model);
+            var name = GrainModel.UnitNameOf(contract);
+            var alias = shortNames.Contains(name)
+                ? new string(contract.ToDisplayString().Select(ch => char.IsLetterOrDigit(ch) ? ch : '_').ToArray())
+                : name;
+
+            models[contract] = GrainModel.ForClient(contract, container.Compilation, alias, container.Symbol, out var error);
+
+            if (error is not null) output.ReportDiagnostic(error);
+
+            if (models[contract] is { } model) replicated.Add(model);
         }
+
+        foreach (var d in GrainModel.CheckUnitIds(replicated, container.Symbol)) output.ReportDiagnostic(d);
+
+        // Las que chocan quedan invalidas (WriteConnectionChoice tampoco las enruta).
+        replicated.RemoveAll(m => !m.IsValid);
 
         if (replicated.Count == 0) return;
 
@@ -100,8 +120,8 @@ public sealed class GrainsClientWriter : LslClientWriter
         {
             code.Append($$"""
 
-                    /// <summary>Cambio de lider de una particion de {{u.UnitName}} (ver <c>GrainRouter.Failover</c>).</summary>
-                    public event global::System.Action<{{Cluster}}GrainFailover>? {{u.UnitName}}Failover
+                    /// <summary>Cambio de lider de una particion de {{u.ContractName}} (ver <c>GrainRouter.Failover</c>).</summary>
+                    public event global::System.Action<{{Cluster}}GrainFailover>? {{u.Alias}}Failover
                     {
                         add => {{u.Field}}.Failover += value;
                         remove => {{u.Field}}.Failover -= value;
@@ -113,17 +133,5 @@ public sealed class GrainsClientWriter : LslClientWriter
         }
 
         return code.Append("}\n").ToString().Replace("\r\n", "\n");
-    }
-
-    private GrainModel? Model(ITypeSymbol contract, Compilation compilation, PartialOutput? output = null)
-    {
-        if (!models.TryGetValue(contract, out var model))
-        {
-            models[contract] = model = GrainModel.ForClient(contract, compilation, out var missingNetwork);
-
-            if (missingNetwork is not null) output?.ReportDiagnostic(missingNetwork);
-        }
-
-        return model;
     }
 }

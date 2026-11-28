@@ -23,3 +23,5 @@ LSLGR015 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid replicated grain
 LSLGR016 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated [GrainKey] type without IEquatable<T>
 LSLGR017 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grains need the network runtime
 LSLGR018 | SourceCrafter.LiteSpeedLink.Grains | Error | Replication declared on the grain class
+LSLGR019 | SourceCrafter.LiteSpeedLink.Grains | Error | Client of an invalid grain contract
+LSLGR020 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain unit id collision

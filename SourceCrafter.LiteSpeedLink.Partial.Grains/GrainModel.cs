@@ -46,7 +46,7 @@ internal sealed class GrainModel
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor BadReplication = new("LSLGR008", "Invalid grain replication",
-        "Grain unit '{0}' has Replicas = {1} and Partitions = {2}: Replicas must be 1, 3 or 5 and Partitions positive.", Category, DiagnosticSeverity.Error, true);
+        "Grain unit '{0}' has Replicas = {1} and Partitions = {2}: Replicas must be 1, 3 or 5 and Partitions between 1 and 65536.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor InputReturns = new("LSLGR009", "Replicated input returns a value",
         "Operation '{1}' of replicated grain unit '{0}' returns a value but is not [Durable]: a replicated input returns no value (ValueTask, Task or void).",
@@ -66,7 +66,7 @@ internal sealed class GrainModel
         "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicatedShape = new("LSLGR014", "Unsupported replicated operation shape",
-        "Operation '{1}' of replicated grain unit '{0}' has {2}; replicated operations take by-value wire parameters and an optional CancellationToken.",
+        "Operation '{1}' of replicated grain unit '{0}' has {2}; replicated operations take by-value wire parameters and an optional CancellationToken, without processors, retries or a server cache.",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor BadState = new("LSLGR015", "Invalid replicated grain state",
@@ -82,11 +82,23 @@ internal sealed class GrainModel
         "Grain '{0}' sets Replicas or Partitions on its class; declare them on the contract's [Grain], which is what the generated client sees.",
         Category, DiagnosticSeverity.Error, true);
 
+    private static readonly DiagnosticDescriptor ClientRule = new("LSLGR019", "Client of an invalid grain contract",
+        "Client '{0}' can't route grain contract '{1}': {2} ({3})", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor UnitIdCollision = new("LSLGR020", "Grain unit id collision",
+        "Replicated grain contracts '{0}' and '{1}' hash to the same unit id ({2}) in '{3}': rename one of them.", Category, DiagnosticSeverity.Error, true);
+
     private GrainModel(string unitName, string field, string grainFullName, string memberCall) =>
-        (UnitName, Field, GrainFullName, MemberCall) = (unitName, field, grainFullName, memberCall);
+        (UnitName, Field, GrainFullName, MemberCall, Alias) = (unitName, field, grainFullName, memberCall, unitName);
 
     /// <summary>El nombre de la unidad: el del contrato sin la <c>I</c> inicial (como <c>UnitDescriptor.Name</c>).</summary>
     public string UnitName { get; }
+
+    /// <summary>Cliente: nombre de sus miembros (<c>&lt;Alias&gt;Failover</c>), unico entre las unidades replicadas del contenedor.</summary>
+    public string Alias { get; private set; }
+
+    /// <summary>Nombre completo del contrato (sin <c>global::</c>): de el sale <see cref="UnitId"/>.</summary>
+    public string ContractName { get; private set; } = "";
 
     /// <summary>
     /// Tipo de la instancia en la tabla: el contrato expuesto, que es el tipo del miembro del contenedor y el que LSL invoca
@@ -114,7 +126,7 @@ internal sealed class GrainModel
     /// <summary>Id de la unidad en el cluster: hash estable del nombre del contrato (igual en host y cliente).</summary>
     public int UnitId { get; private set; }
 
-    /// <summary>Operaciones replicadas, en el orden de su indice <c>op</c> (firma ordinal: igual en host y cliente).</summary>
+    /// <summary>Operaciones replicadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
     public List<ReplicatedOp> Operations { get; } = [];
 
     public ITypeSymbol? KeyType { get; private set; }
@@ -184,27 +196,60 @@ internal sealed class GrainModel
     }
 
     /// <summary>
-    /// Cliente: el modelo del contrato si es una unidad replicada valida (solo reglas del contrato), o <see langword="null"/>. Los
-    /// diagnosticos del contrato los da el host (mismos contratos); aqui solo si falta el runtime de red, que solo el cliente sabe.
+    /// Cliente: el modelo del contrato si es una unidad replicada valida (solo reglas del contrato), o <see langword="null"/>. Nunca cae
+    /// en silencio al camino de LSL: un contrato replicado invalido, o un <c>[Durable]</c> sin replicacion, da LSLGR019 en
+    /// <paramref name="client"/> con la primera regla rota (el detalle lo da el host).
     /// </summary>
-    public static GrainModel? ForClient(ITypeSymbol contract, Compilation compilation, out Diagnostic? missingNetwork)
+    /// <param name="alias">Nombre de los miembros del cliente (<c>__grains_&lt;alias&gt;</c>, <c>&lt;alias&gt;Failover</c>), unico en el contenedor.</param>
+    public static GrainModel? ForClient(ITypeSymbol contract, Compilation compilation, string alias, INamedTypeSymbol client, out Diagnostic? error)
     {
-        missingNetwork = null;
+        error = null;
+        GrainModel model = new(UnitNameOf(contract), "__grains_" + alias, contract.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), "") { Alias = alias };
 
-        if (Grain(contract) is not { } grain) return null;
+        if (Grain(contract) is { } grain)
+        {
+            model.ReadTurn(grain);
+            model.ReadReplication(grain);
+        }
 
-        var name = UnitNameOf(contract);
-        GrainModel model = new(name, "__grains_" + name, contract.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), "");
-        model.ReadTurn(grain);
-        model.ReadReplication(grain);
+        if (model.IsReplicated) model.ReadContract(contract, contract.Locations.FirstOrDefault(), compilation, "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient");
+        else if (DurableOutsideReplication(contract).FirstOrDefault() is { } durable) model.Diagnostics.Add(durable);
 
-        if (!model.IsReplicated) return null;
+        if (model.Diagnostics.FirstOrDefault() is { } first)
+            error = Diagnostic.Create(ClientRule, client.Locations.FirstOrDefault(), client.Name, contract.ToDisplayString(), first.GetMessage(), first.Id);
 
-        model.ReadContract(contract, contract.Locations.FirstOrDefault(), compilation, "SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient");
+        return model.IsReplicated && model.IsValid ? model : null;
+    }
 
-        missingNetwork = model.Diagnostics.FirstOrDefault(d => d.Id == NetworkMissing.Id);
+    /// <summary>Si el <c>[Grain]</c> del contrato lo replica (<c>Replicas</c> distinto de 1).</summary>
+    public static bool IsReplicatedContract(ITypeSymbol contract) =>
+        Grain(contract)?.NamedArguments.Any(a => a.Key == "Replicas" && a.Value.Value is int replicas && replicas != 1) == true;
 
-        return model.IsValid ? model : null;
+    /// <summary>Nombre de la unidad: el del contrato sin la <c>I</c> inicial.</summary>
+    public static string UnitNameOf(ITypeSymbol contract) =>
+        contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
+
+    /// <summary>
+    /// LSLGR020: dos unidades replicadas del mismo contenedor con el mismo id (hash de 31 bits del nombre del contrato). Las dos quedan
+    /// invalidas: una llamada de una ejecutaria la otra.
+    /// </summary>
+    public static IEnumerable<Diagnostic> CheckUnitIds(IEnumerable<GrainModel> models, INamedTypeSymbol container)
+    {
+        Dictionary<int, GrainModel> seen = [];
+
+        foreach (var model in models)
+        {
+            if (!seen.TryGetValue(model.UnitId, out var other))
+            {
+                seen[model.UnitId] = model;
+                continue;
+            }
+
+            var d = Diagnostic.Create(UnitIdCollision, container.Locations.FirstOrDefault(), other.ContractName, model.ContractName, model.UnitId, container.Name);
+            other.Diagnostics.Add(d);
+            model.Diagnostics.Add(d);
+            yield return d;
+        }
     }
 
     /// <summary>LSLGR012 en una unidad que no es grain replicado (sus operaciones <c>[Durable]</c>).</summary>
@@ -242,7 +287,7 @@ internal sealed class GrainModel
         var name = UnitName;
         var replicated = IsReplicated;
 
-        if (replicated && (Replicas is not (3 or 5) || Partitions <= 0))
+        if (replicated && (Replicas is not (3 or 5) || Partitions is <= 0 or > 65536))
             Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
 
         if (replicated && compilation.GetTypeByMetadataName(networkType) is null)
@@ -250,7 +295,7 @@ internal sealed class GrainModel
 
         ITypeSymbol? keyType = null;
         var mixed = false;
-        // Firma ordinal: el mismo orden en host y cliente sea cual sea el orden de declaracion o de metadatos.
+        // Orden ordinal de la firma: nombres generados estables sea cual sea el orden de declaracion o de metadatos.
         var methods = Methods(contract).OrderBy(m => m.ToDisplayString(), System.StringComparer.Ordinal).ToArray();
 
         foreach (var method in methods)
@@ -296,7 +341,7 @@ internal sealed class GrainModel
             KeyFullName = keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         }
 
-        UnitId = StableId(contract.ToDisplayString());
+        UnitId = StableId(ContractName = contract.ToDisplayString());
     }
 
     private void ReadOperation(IMethodSymbol method, IParameterSymbol key, Location? location)
@@ -315,7 +360,7 @@ internal sealed class GrainModel
 
         IParameterSymbol? token = null;
         List<IParameterSymbol> wire = [];
-        string? unsupported = HasProcessors(method.GetReturnTypeAttributes()) ? "a processor on its result" : null;
+        string? unsupported = HasProcessors(method.GetReturnTypeAttributes()) ? "a processor on its result" : NotReplicable(method);
 
         foreach (var p in method.Parameters)
         {
@@ -387,9 +432,6 @@ internal sealed class GrainModel
     private static AttributeData? Grain(ITypeSymbol symbol) =>
         symbol.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == GrainAttribute);
 
-    private static string UnitNameOf(ITypeSymbol contract) =>
-        contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
-
     private static IEnumerable<IMethodSymbol> Methods(ITypeSymbol contract) =>
         contract.GetMembers().OfType<IMethodSymbol>().Where(m => m is { MethodKind: MethodKind.Ordinary, IsStatic: false });
 
@@ -434,11 +476,23 @@ internal sealed class GrainModel
         a.AttributeClass is { IsGenericType: true, Name: "ClientProcessorAttribute" or "ServerProcessorAttribute" } ac
         && ac.ContainingNamespace?.ToDisplayString() == "SourceCrafter.LiteSpeedLink");
 
+    /// <summary>
+    /// <c>[ClientRetry]</c> repetiria la llamada con otro seq (la mutacion se aplicaria dos veces); <c>[ServerRetry]</c> y
+    /// <c>[ServerCache]</c> nunca corren, porque el host LSL no sirve la operacion.
+    /// </summary>
+    private static string? NotReplicable(IMethodSymbol method) =>
+        method.GetAttributes().Select(a => a.AttributeClass?.ToDisplayString()).FirstOrDefault(n => n is
+            "SourceCrafter.LiteSpeedLink.ClientRetryAttribute" or "SourceCrafter.LiteSpeedLink.ServerRetryAttribute" or "SourceCrafter.LiteSpeedLink.ServerCacheAttribute")
+            is { } name ? "[" + name.Substring(name.LastIndexOf('.') + 1).Replace("Attribute", "") + "]" : null;
+
     private static bool Has(ISymbol symbol, string attribute) =>
         symbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == attribute);
 }
 
-/// <summary>Operacion de una unidad replicada: su indice <c>op</c>, sus parametros del cable (orden de LSL) y su resultado.</summary>
+/// <summary>
+/// Operacion de una unidad replicada: <c>Index</c> (solo para nombrar sus miembros generados), sus parametros del cable (orden de LSL) y
+/// su resultado. Su id en el cable es el de LSL (<c>OperationDescriptor.OpId</c>).
+/// </summary>
 internal sealed record ReplicatedOp(
     IMethodSymbol Method,
     int Index,

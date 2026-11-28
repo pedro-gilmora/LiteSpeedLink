@@ -15,7 +15,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// (TLS mutuo con <c>certificate</c>; cada host se valida contra <c>clusterCa</c> y su nombre en la topologia). Los routers se
 /// liberan antes que el cliente.
 /// <para>
-/// Contrato de <see cref="GrainRouter{TKey, TCodec}.CallAsync"/>: <c>args</c> = <c>[op varint][argumentos]</c>, en un buffer nuevo por
+/// Contrato de <see cref="GrainRouter{TKey, TCodec}.CallAsync"/>: <c>args</c> = <c>[id de op, 4 bytes LE][argumentos]</c>, en un buffer nuevo por
 /// llamada (el router lo guarda sin copiar hasta confirmarlo).
 /// </para>
 /// </summary>
@@ -106,8 +106,8 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
 
 /// <summary>
 /// La "conexion" de una operacion replicada en el cliente generado: misma forma que <c>GetRaw(Async)</c> de LSL, asi que el cliente usa
-/// sus propios escritor y lector de la operacion. Los args van a un buffer nuevo por llamada (<c>[op varint][argumentos]</c>), que el
-/// router guarda hasta confirmarlo; la llamada va al lider de la particion de la clave.
+/// sus propios escritor y lector de la operacion. Los args van a un buffer nuevo por llamada (<c>[id de op, 4 bytes LE][argumentos]</c>),
+/// que el router guarda hasta confirmarlo; la llamada va al lider de la particion de la clave.
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public readonly struct GrainCallSite<TKey, TCodec>
@@ -116,22 +116,24 @@ public readonly struct GrainCallSite<TKey, TCodec>
 {
     readonly GrainRouter<TKey, TCodec> _router;
     readonly TKey _key;
-    readonly int _op;
     readonly bool _durable;
 
-    public GrainCallSite(GrainRouter<TKey, TCodec> router, TKey key, int op, bool durable)
+    public GrainCallSite(GrainRouter<TKey, TCodec> router, TKey key, bool durable)
     {
         _router = router;
         _key = key;
-        _op = op;
         _durable = durable;
     }
 
-    /// <summary><paramref name="id"/> (el id de operacion de LSL) no viaja: la unidad y <c>op</c> identifican la operacion.</summary>
+    /// <summary>
+    /// <paramref name="id"/> es el id de operacion de LSL (FNV-1a de la firma, 32 bits): viaja y el host despacha por el, asi que anadir o
+    /// renombrar operaciones nunca hace que un cliente viejo ejecute otra.
+    /// </summary>
     public ValueTask<TOut> GetRawAsync<TState, TOut>(long id, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token = default)
     {
         var args = new ArrayBufferWriter<byte>(64);
-        Varint.Write(args, (ulong)_op);
+        BinaryPrimitives.WriteInt32LittleEndian(args.GetSpan(sizeof(int)), checked((int)id));
+        args.Advance(sizeof(int));
         write(args, state);
         return ReadAsync(_router.CallAsync(_key, _durable, args.WrittenMemory, token), read);
     }
@@ -153,8 +155,8 @@ public static class GrainCallSite
     /// <paramref name="connection"/> es la conexion LSL de la unidad y no se usa: se pasa para que la clase cliente generada, cuyas
     /// operaciones van todas al cluster, lea su parametro de constructor (sin CS9113 en codigo generado).
     /// </summary>
-    public static GrainCallSite<TKey, TCodec> Of<TKey, TCodec, TConnection>(GrainRouter<TKey, TCodec> router, TKey key, int op, bool durable, TConnection connection)
+    public static GrainCallSite<TKey, TCodec> Of<TKey, TCodec, TConnection>(GrainRouter<TKey, TCodec> router, TKey key, bool durable, TConnection connection)
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>
-        => new(router, key, op, durable);
+        => new(router, key, durable);
 }
