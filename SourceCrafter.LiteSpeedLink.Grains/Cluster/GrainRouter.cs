@@ -13,6 +13,11 @@ public readonly record struct GrainFailover(int Partition, int From, int To, int
 /// buffer de la clave ante NotLeader, Electing, Retry, timeout o perdida de conexion; evento <see cref="Failover"/>; y un timer que
 /// confirma lo no confirmado de las claves inactivas.
 /// <para>
+/// Plazo vencido frente a perdida de conexion: un intento que vence solo repite su clave, que evita ese host hasta su siguiente
+/// respuesta (las demas claves y particiones del host siguen igual: puede ser un handler lento). Una excepcion del conector es
+/// perdida del host: todas las particiones cacheadas en el repiten y pasan a la siguiente replica.
+/// </para>
+/// <para>
 /// Hilos: thread-safe. Un unico cerrojo guarda la sesion y el estado del router; nunca se mantiene durante un await ni durante la
 /// llamada al conector. Por clave, un solo hilo a la vez envia (bandera Pumping), en orden de seq y con a lo sumo
 /// <see cref="GrainRouterOptions.MaxInFlightPerKey"/> en vuelo; la repeticion va antes que las llamadas nuevas. Las respuestas a
@@ -44,6 +49,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         public int Epoch;
         // Redirecciones o perdidas seguidas sin progreso; pasada una vuelta de replicas, se espera RedirectBackoffMs.
         public int Misses;
+        // Host cuyo intento actual vencio: la clave no lo usa hasta su siguiente respuesta actual. -1 = ninguno.
+        public int Avoid = -1;
         public bool Pumping;
         public bool Holding;
         public bool Tracked;
@@ -227,7 +234,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 state.InFlight++;
                 state.LastActivity = Now;
                 state.MaxSent = Math.Max(state.MaxSent, item.Request.Seq);
-                host = TargetOf(state.Partition);
+                host = TargetOf(state);
                 epoch = state.Epoch;
             }
 
@@ -265,22 +272,26 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
 
     async Task AwaitReply(KeyState state, long seq, int host, int epoch, ValueTask<GrainReply> pending, CancellationTokenSource attempt)
     {
-        GrainReply reply;
+        GrainReply reply = default;
+        bool failed = false, timedOut = false;
         try
         {
             reply = await pending.AsTask().WaitAsync(attempt.Token).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            OnLost(state, host, epoch);
-            return;
+            failed = true;
+            // Vencio el plazo del intento (no el cierre del router): solo esta clave. Cualquier otro fallo es perdida de conexion.
+            timedOut = attempt.IsCancellationRequested && !_stopping.IsCancellationRequested;
         }
         finally
         {
             attempt.Dispose();
         }
 
-        OnReply(state, seq, host, epoch, reply);
+        if (timedOut) OnTimeout(state, host, epoch);
+        else if (failed) OnLost(state, host, epoch);
+        else OnReply(state, seq, host, epoch, reply);
     }
 
     void OnReply(KeyState state, long seq, int host, int epoch, GrainReply reply)
@@ -307,12 +318,12 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.Expired:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     state.Waiters.Remove(seq, out waiter);
-                    // Solo un lider responde un estado final: aprenderlo si no se conocia. Un intento de una epoca anterior puede
-                    // venir del lider ya descartado.
+                    // Solo un lider responde un estado final: aprenderlo si no se conocia, o si la clave evitaba el cacheado tras un plazo
+                    // vencido (lo encontro en otra replica). Un intento de una epoca anterior puede venir del lider ya descartado.
                     if (current)
                     {
                         state.Misses = 0;
-                        if (partition.Leader < 0) partition.Leader = host;
+                        if (partition.Leader < 0 || partition.Leader == state.Avoid) partition.Leader = host;
                     }
                     break;
                 case CallStatus.Pending when current:
@@ -343,6 +354,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     holdMs = Redirect(state, countFailover: false);
                     break;
             }
+
+            // Una respuesta actual dice donde seguir: la clave deja de evitar el host de su ultimo plazo vencido.
+            if (current) state.Avoid = -1;
 
             // Cualquier respuesta con watermark puede vaciar el buffer de la clave.
             if (state.Tracked && _session.Buffered(state.Key) == 0)
@@ -376,8 +390,33 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         Raise(failover);
     }
 
-    // Timeout o excepcion del conector: el host queda sospechoso; las particiones cacheadas en el repiten todo lo bufferado de
-    // sus claves y pasan a la siguiente replica.
+    // Plazo vencido de un intento: solo su clave. Si era actual, repite todo su buffer evitando ese host hasta la siguiente
+    // respuesta; el lider cacheado de la particion, las demas claves y la sospecha del host no cambian (puede ser un handler lento).
+    void OnTimeout(KeyState state, int host, int epoch)
+    {
+        int holdMs = -1;
+        lock (_gate)
+        {
+            if (_disposed) return;
+
+            state.InFlight--;
+            state.LastActivity = Now;
+            if (epoch == state.Epoch && !state.Holding)
+            {
+                // Sin lider conocido se estaba sondeando: el cursor pasa a la siguiente replica, o dos replicas colgadas se alternarian
+                // sin probar la tercera. Con lider conocido no se toca (las demas claves siguen con el).
+                if (state.Partition.Leader < 0) Forget(state.Partition, host);
+                state.Avoid = host;
+                holdMs = Redirect(state, countFailover: true);
+            }
+        }
+
+        if (holdMs >= 0) _ = HoldThenReplay(state, holdMs, countFailover: true);
+        Pump(state);
+    }
+
+    // Excepcion del conector (perdida de conexion): el host queda sospechoso; las particiones cacheadas en el repiten todo lo
+    // bufferado de sus claves y pasan a la siguiente replica.
     void OnLost(KeyState state, int host, int epoch)
     {
         List<KeyState>? pumps = null;
@@ -514,19 +553,25 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         else queue.Insert(low, item);
     }
 
-    // Lider cacheado; si no, la primera replica no sospechosa desde el cursor (o la del cursor si todas lo son).
-    int TargetOf(PartitionState partition)
+    // Lider cacheado salvo que la clave lo evite; si no, la primera replica no evitada ni sospechosa desde el cursor (o la primera no
+    // evitada si todas lo son).
+    int TargetOf(KeyState state)
     {
-        if (partition.Leader >= 0) return partition.Leader;
+        PartitionState partition = state.Partition;
+        int avoid = state.Avoid;
+        if (partition.Leader >= 0 && partition.Leader != avoid) return partition.Leader;
 
         int[] replicas = partition.Replicas;
         long now = Now;
+        int fallback = -1;
         for (int i = 0; i < replicas.Length; i++)
         {
             int host = replicas[(partition.Cursor + i) % replicas.Length];
+            if (host == avoid) continue;
             if (_suspectUntil[host] <= now) return host;
+            if (fallback < 0) fallback = host;
         }
-        return replicas[partition.Cursor];
+        return fallback >= 0 ? fallback : replicas[partition.Cursor];
     }
 
     // El host ya no sirve la particion: lider desconocido y cursor a la replica siguiente. Si ya se cacheo otro lider, no cambia.

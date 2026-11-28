@@ -222,6 +222,44 @@ public class GrainRouterTest
     }
 
     [Fact]
+    public async Task SingleTimeoutReplaysOnlyThatKey()
+    {
+        const int partitions = 16;
+        static int PartitionOf(long key) => Placement.Partition<long, LongCodec>(key, partitions);
+        static int[] RanksIn(int partition)
+        {
+            var ranks = new int[3];
+            Placement.Replicas(Topology, Unit, partition, ranks);
+            return ranks;
+        }
+
+        long slow = 1;
+        int leader = RanksIn(PartitionOf(slow))[0], next = RanksIn(PartitionOf(slow))[1];
+        long sibling = Enumerable.Range(2, 1000).First(k => PartitionOf(k) != PartitionOf(slow) && RanksIn(PartitionOf(k))[0] == leader);
+        int hang = 0;
+        var connector = new ScriptedConnector((host, request, _, token) =>
+        {
+            // El lider sigue vivo: solo la llamada seq 2 de la clave lenta no responde; la siguiente replica la sirve.
+            if (request.Key == slow && request.Seq == 2 && host == leader && Interlocked.Exchange(ref hang, 1) == 0) return Hang(token);
+            if (request.Key == slow && Volatile.Read(ref hang) == 1) return host == next ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: next + 1);
+            return host == RanksIn(PartitionOf(request.Key))[0] ? Ok(0, request.Seq) : Reply(CallStatus.NotLeader, hint: RanksIn(PartitionOf(request.Key))[0] + 1);
+        });
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, partitions, 3, connector, new GrainRouterOptions { AttemptTimeoutMs = 200 }, clientId: 7);
+
+        foreach (long key in new[] { slow, sibling }) await router.CallAsync(key, false, Encode(key), default);
+        Decode(await router.CallAsync(slow, false, Encode(2), default)).Should().Be(2);
+        Decode(await router.CallAsync(sibling, false, Encode(2), default)).Should().Be(2);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        // La clave lenta repite seq 1 y 2 en la siguiente replica; la hermana (otra particion del mismo host) ni se repite ni se mueve.
+        sent.Where(s => s.Key == slow && s.Host == next).Select(s => s.Seq).Should().Equal(1, 2);
+        sent.Where(s => s.Key == sibling).Select(s => (s.Seq, s.Host)).Should().Equal((1, leader), (2, leader));
+        router.Buffered(sibling).Should().Be(2);
+        router.CachedLeader(PartitionOf(sibling)).Should().Be(leader);
+        router.CachedLeader(PartitionOf(slow)).Should().Be(next);
+    }
+
+    [Fact]
     public async Task NotLeaderBurstReplaysOnce()
     {
         int first = Ranks[0], second = Ranks[1];

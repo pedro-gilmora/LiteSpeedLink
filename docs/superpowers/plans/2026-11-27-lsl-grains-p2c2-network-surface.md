@@ -105,6 +105,24 @@ partition leader. Kill-the-leader over real sockets proves it, and a benchmark c
 
 **Commit:** `[Grains] Network: cluster peer contract over mutual TLS, per-peer queues, JSON topology`.
 
+**As built (deviations from the plan above, recorded for Task 2):**
+- LSL change (approved by the user, separate commit `[LSL] Client: optional X509ChainPolicy ...`): Tcp clients with
+  `Check = Chain/ChainOrPinned` take an optional `X509ChainPolicy? chainPolicy`. Without it the generated client could only trust
+  the machine store or a single pinned certificate.
+- `GrainsNode.Create(options, certificate, clusterCa, raft?, hostOptions?)`; the cluster CA is the only trust root on both sides.
+- `GrainsClient` is an instance (`Create(options, certificate, clusterCa)`, `IAsyncDisposable`) that owns one connection per host
+  shared by its routers; `client.Router<TKey, TCodec>(unit, partitions, replicas, routerOptions)`. A static factory would leak
+  the connections (the router does not own its connector).
+- `GrainsNode.AddUnit` also takes `GrainOperation<TKey, TState>[]` (handler + `Durable`), indexed by op. The op travels as the
+  first varint of the router args: `args = [op varint][operation arguments]`; `Invoke(epoch, unit, body)` with
+  `body = [GrainWire prefix][key][op][arguments]`. `Deliver(epoch, frames[])` batches the frames queued for a peer.
+- Identity: the SAN carries no port, so every host needs its own name or IP (`GrainsOptions` rejects duplicates). Tests use
+  127.0.0.1-3. Host certificates need both serverAuth and clientAuth EKUs.
+- Server side: own accept loop (`PeerListener.cs`, extra file) with `Server.MaxConnections`, `Server.MaxConnectionsPerAddress`
+  and `Server.TlsHandshakeTimeoutMs`, then the generated `ServeAsync` on a per-connection host instance.
+- Own package `SourceCrafter.LiteSpeedLink.Grains.Network` (Grains stays free of LSL client/server/hosting/TLS). It also needs
+  `Microsoft.Extensions.Logging.Console` (the generated host creates a console logger factory).
+
 ### Task 2: Developer surface and generator integration
 
 **Files:**

@@ -2,7 +2,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 
 public sealed class GrainRouterOptions
 {
-    // Un intento sin respuesta en este plazo cuenta como host perdido.
+    // Un intento sin respuesta en este plazo repite solo su clave, que evita ese host hasta su siguiente respuesta (no es perdida
+    // del host: esa solo con perdida de conexion).
     public int AttemptTimeoutMs { get; init; } = 4000;
 
     public int MaxInFlightPerKey { get; init; } = 16;

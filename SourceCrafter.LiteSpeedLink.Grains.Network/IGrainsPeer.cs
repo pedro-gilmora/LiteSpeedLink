@@ -1,0 +1,78 @@
+using System.ComponentModel;
+
+using SourceCrafter.DependencyInjection.Attributes;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Network;
+
+/// <summary>
+/// Contrato del propio cluster, fuera del host LSL del usuario: tramas Raft entre hosts y llamadas de grain de los clientes. TCP con
+/// TLS mutuo y validacion por cadena contra la CA del cluster (politica de cadena propia, no el almacen de la maquina).
+/// <list type="bullet">
+/// <item><see cref="Deliver"/>: tramas de <see cref="Cluster.RaftWire"/> de un par; el remitente es el indice de topologia cuyo nombre
+/// coincide con el SAN del certificado autenticado de la conexion, nunca el contenido. Otro epoch o un certificado que no es de
+/// ningun host: se descarta y se cuenta.</item>
+/// <item><see cref="Invoke"/>: cuerpo <c>[prefijo GrainWire][clave][op varint][argumentos]</c>, respuesta de
+/// <see cref="Cluster.GrainWire"/>. Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
+/// </list>
+/// </summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public interface IGrainsPeer : IServiceUnit
+{
+    [MaxMessageSize(Framing.MaxMessageSize)]
+    ValueTask Deliver(long epoch, byte[][] frames);
+
+    [MaxMessageSize(Framing.MaxMessageSize)]
+    ValueTask<byte[]> Invoke(long epoch, int unit, byte[] body);
+}
+
+/// <summary>
+/// Host generado del contrato. No se arranca con <c>Start</c>: <see cref="PeerListener"/> acepta y autentica cada conexion y la sirve
+/// con una instancia propia (<see cref="Session"/> lleva la identidad del par). Publicos solo porque el generador los emite asi:
+/// infraestructura del paquete, no API (arrancado con <c>Start</c> no tiene sesion y cada llamada lanza).
+/// </summary>
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual, Check = CertificateCheck.Chain), ServiceProvider, Transient<IGrainsPeer, PeerEndpoint>]
+[EditorBrowsable(EditorBrowsableState.Never)]
+public partial class GrainsPeerHost
+{
+    internal PeerSession? Session { get; init; }
+}
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual, Check = CertificateCheck.Chain), ServiceUnit<IGrainsPeer>, ServiceProvider]
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed partial class GrainsPeerLink;
+
+// Transitorio: una instancia por llamada. Si el host generado abre un ambito por llamada, la sesion esta en su raiz (la instancia
+// de la conexion), no en el ambito.
+internal sealed class PeerEndpoint(GrainsPeerHost host) : IGrainsPeer
+{
+    public ValueTask Deliver(long epoch, byte[][] frames)
+    {
+        PeerSession session = Session();
+        session.Sink.OnDeliver(session.Peer, epoch, frames);
+        return default;
+    }
+
+    public ValueTask<byte[]> Invoke(long epoch, int unit, byte[] body) => Session().Sink.OnInvokeAsync(epoch, unit, body);
+
+    PeerSession Session() => host.Root.Session ?? throw new InvalidOperationException("GrainsPeerHost is served by GrainsNode only.");
+}
+
+// Peer: indice de topologia del certificado del par, o -1 si no es el de ningun host (un cliente).
+internal sealed record PeerSession(IPeerSink Sink, int Peer);
+
+// byte[][] sin MakeGenericType (Native AOT): el formateador se registra antes de usar el contrato en cualquiera de los dos lados.
+internal static class PeerWire
+{
+    static PeerWire() => MemoryPack.MemoryPackFormatterProvider.Register(new MemoryPack.Formatters.ArrayFormatter<byte[]>());
+
+    internal static void Ensure()
+    {
+    }
+}
+
+internal interface IPeerSink
+{
+    void OnDeliver(int peer, long epoch, byte[][] frames);
+
+    ValueTask<byte[]> OnInvokeAsync(long epoch, int unit, byte[] body);
+}

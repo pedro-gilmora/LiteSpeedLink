@@ -1,0 +1,212 @@
+using System.Buffers;
+using System.ComponentModel;
+using System.Security.Cryptography.X509Certificates;
+
+using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Network;
+
+/// <summary>Operacion de una unidad replicada: su handler y si es <c>[Durable]</c> (fijado en compilacion, no viaja).</summary>
+public readonly record struct GrainOperation<TKey, TState>(GrainHandler<TKey, TState> Handler, bool Durable);
+
+/// <summary>
+/// Raiz de composicion de un host de grains replicados: topologia desde <see cref="GrainsOptions"/>, <see cref="FileRaftStateStore"/>
+/// en <see cref="GrainsOptions.StatePath"/>, <see cref="GrainsHost"/>, el listener de <see cref="IGrainsPeer"/> en la direccion de
+/// <see cref="GrainsOptions.Self"/> y un <see cref="LslRaftTransport"/> hacia los demas hosts.
+/// <list type="bullet">
+/// <item>Identidad: un par es el host cuyo nombre o IP coincide con el SAN de su certificado (validado contra <c>clusterCa</c>); las
+/// tramas de un certificado que no es de ningun host (<see cref="UnidentifiedFrames"/>) o de otro epoch
+/// (<see cref="EpochMismatchFrames"/>) se descartan y se cuentan. Cada host necesita su propio nombre o IP.</item>
+/// <item>Llamadas: cualquier certificado del cluster; el cuerpo es <c>[prefijo][clave][op varint][argumentos]</c> y la op indexa las
+/// <see cref="GrainOperation{TKey, TState}"/> de su unidad. Epoch, unidad u op desconocidos lanzan (<see cref="RejectedCalls"/>).</item>
+/// <item>Ciclo de vida: unidades antes de <see cref="StartAsync"/>; al cerrar, primero deja de aceptar, luego cierra el host (lo
+/// pendiente responde NotLeader(0) y el almacen se libera), espera a las conexiones y por ultimo cierra las colas de salida.</item>
+/// </list>
+/// </summary>
+public sealed class GrainsNode : IAsyncDisposable, IPeerSink
+{
+    readonly LslRaftTransport _transport;
+    readonly PeerListener _listener;
+    readonly long _epoch;
+    // Solo se escribe antes de Start (lo exige GrainsHost.AddUnit); despues solo se lee.
+    readonly Dictionary<int, IUnitEndpoint> _units = new();
+    readonly CancellationTokenSource _lifetime = new();
+    int _disposed;
+    long _epochMismatchFrames;
+    long _unidentifiedFrames;
+    long _rejectedCalls;
+
+    GrainsNode(GrainsHost host, LslRaftTransport transport, X509Certificate2 certificate, X509Certificate2 clusterCa)
+    {
+        Host = host;
+        _transport = transport;
+        _epoch = host.Topology.Epoch;
+        _listener = new PeerListener(host.Topology, host.SelfIndex, certificate, clusterCa, this);
+    }
+
+    /// <summary>
+    /// <paramref name="certificate"/>: el de este host (con clave privada; su SAN es el nombre o IP de su direccion en
+    /// <see cref="GrainsOptions.Hosts"/>; EKU de servidor y de cliente, porque se presenta en los dos papeles). <paramref name="clusterCa"/>:
+    /// la CA que firma los certificados del cluster; es la unica raiz de confianza.
+    /// </summary>
+    public static GrainsNode Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(certificate);
+        ArgumentNullException.ThrowIfNull(clusterCa);
+        if (!certificate.HasPrivateKey) throw new ArgumentException($"The host certificate '{certificate.Subject}' has no private key.", nameof(certificate));
+
+        GrainTopology topology = options.ToTopology();
+        int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
+        if ((uint)self >= (uint)topology.Count) throw new ArgumentOutOfRangeException(nameof(options), $"Grains.Self {self} is not an index of Grains.Hosts.");
+        if (string.IsNullOrWhiteSpace(options.StatePath)) throw new ArgumentException("Grains.StatePath is required on a host.", nameof(options));
+
+        var transport = new LslRaftTransport(topology, self, certificate, clusterCa);
+        var store = new FileRaftStateStore(options.StatePath);
+        try
+        {
+            var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
+            return new GrainsNode(host, transport, certificate, clusterCa);
+        }
+        catch
+        {
+            // Nada arranco aun: solo el archivo de estado esta abierto.
+            store.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
+    }
+
+    /// <summary>Diagnostico: el host de grains (unidades, contadores de Raft y de mensajes descartados).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public GrainsHost Host { get; }
+
+    /// <summary>Diagnostico: contadores de envio por par.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public LslRaftTransport Transport => _transport;
+
+    public long EpochMismatchFrames => Interlocked.Read(ref _epochMismatchFrames);
+
+    public long UnidentifiedFrames => Interlocked.Read(ref _unidentifiedFrames);
+
+    public long RejectedCalls => Interlocked.Read(ref _rejectedCalls);
+
+    /// <summary>Unidad replicada con sus operaciones, indexadas por op; antes de <see cref="StartAsync"/>.</summary>
+    public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(
+        int unitId, GrainUnitOptions options, PartitionOptions partitionOptions, GrainOperation<TKey, TState>[] operations)
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey>
+        where TStateCodec : struct, IStateCodec<TState>
+    {
+        ArgumentNullException.ThrowIfNull(operations);
+        foreach (GrainOperation<TKey, TState> operation in operations)
+        {
+            if (operation.Handler is null) throw new ArgumentException("Every operation needs a handler.", nameof(operations));
+        }
+
+        GrainUnit<TKey, TCodec, TState, TStateCodec> unit = Host.AddUnit<TKey, TCodec, TState, TStateCodec>(unitId, options, partitionOptions);
+        _units.Add(unitId, new UnitEndpoint<TKey, TCodec, TState, TStateCodec>(unit, [.. operations]));
+        return unit;
+    }
+
+    /// <summary>Arranca el host (encarnacion, enlace del transporte, timer) y despues el listener.</summary>
+    public Task StartAsync(CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        Host.Start();
+        _listener.Start();
+        return Task.CompletedTask;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        _listener.Stop();
+        _lifetime.Cancel();
+        await Host.DisposeAsync().ConfigureAwait(false);
+        await _listener.DisposeAsync().ConfigureAwait(false);
+        await _transport.DisposeAsync().ConfigureAwait(false);
+        _lifetime.Dispose();
+    }
+
+    void IPeerSink.OnDeliver(int peer, long epoch, byte[][] frames)
+    {
+        frames ??= [];
+        if (epoch != _epoch)
+        {
+            Interlocked.Add(ref _epochMismatchFrames, frames.Length);
+            return;
+        }
+
+        if (peer < 0)
+        {
+            Interlocked.Add(ref _unidentifiedFrames, frames.Length);
+            return;
+        }
+
+        foreach (byte[] frame in frames)
+        {
+            if (frame is not null) _transport.Receive(peer, frame);
+        }
+    }
+
+    ValueTask<byte[]> IPeerSink.OnInvokeAsync(long epoch, int unit, byte[] body)
+    {
+        if (epoch != _epoch || body is null || !_units.TryGetValue(unit, out IUnitEndpoint? endpoint))
+        {
+            Interlocked.Increment(ref _rejectedCalls);
+            throw new InvalidOperationException(epoch != _epoch ? $"Grains epoch {epoch} does not match this host's {_epoch}." : $"Unknown grain unit {unit}.");
+        }
+
+        try
+        {
+            return endpoint.InvokeAsync(body, _lifetime.Token);
+        }
+        catch (Exception)
+        {
+            // Cuerpo mal formado u op desconocida (contratos distintos): el router lo trata como perdida de la conexion.
+            Interlocked.Increment(ref _rejectedCalls);
+            throw;
+        }
+    }
+
+    interface IUnitEndpoint
+    {
+        // Lanza sincronamente si el cuerpo esta mal formado o la op no existe.
+        ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token);
+    }
+
+    sealed class UnitEndpoint<TKey, TCodec, TState, TStateCodec>(GrainUnit<TKey, TCodec, TState, TStateCodec> unit, GrainOperation<TKey, TState>[] operations)
+        : IUnitEndpoint
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey>
+        where TStateCodec : struct, IStateCodec<TState>
+    {
+        public ValueTask<byte[]> InvokeAsync(byte[] body, CancellationToken token)
+        {
+            ReadOnlySpan<byte> source = body;
+            GrainWire.ReadRequestPrefix(ref source, out ulong clientId, out long seq, out long clientAck);
+            TKey key = TCodec.Read(ref source);
+            ulong op = Varint.Read(ref source);
+            if (op >= (ulong)operations.Length) throw new InvalidDataException($"Unknown grain operation {op}.");
+
+            GrainOperation<TKey, TState> operation = operations[op];
+            // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
+            ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
+            ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, token);
+            return pending.IsCompletedSuccessfully ? new ValueTask<byte[]>(Encode(pending.Result)) : AwaitAsync(pending);
+        }
+
+        static async ValueTask<byte[]> AwaitAsync(ValueTask<GrainReply> pending) => Encode(await pending.ConfigureAwait(false));
+
+        static byte[] Encode(in GrainReply reply)
+        {
+            var writer = new ArrayBufferWriter<byte>(16 + reply.Result.Length);
+            GrainWire.WriteResponse(writer, reply);
+            return writer.WrittenSpan.ToArray();
+        }
+    }
+}
