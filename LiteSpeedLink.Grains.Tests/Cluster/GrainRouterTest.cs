@@ -248,6 +248,39 @@ public class GrainRouterTest
     }
 
     [Fact]
+    public async Task LiveLeaderIsRetriedAfterTheSuspectWindow()
+    {
+        // Una sola caida de conexion con un lider vivo; los seguidores lo siguen nombrando. Mientras es sospechoso la clave espera (lider
+        // desconocido, sin repetir cada RedirectBackoffMs) y vuelve a el en SuspectMs + RedirectBackoffMs.
+        const int suspectMs = 300, backoffMs = 50;
+        int leader = Ranks[0];
+        int dropped = 0;
+        long droppedAt = 0;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            if (host != leader) return Reply(CallStatus.NotLeader, hint: leader + 1);
+            if (request.Seq == 2 && Interlocked.Exchange(ref dropped, 1) == 0)
+            {
+                Volatile.Write(ref droppedAt, Stopwatch.GetTimestamp());
+                throw new IOException("connection reset");
+            }
+
+            return Ok(request.Seq, request.Seq);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { SuspectMs = suspectMs, RedirectBackoffMs = backoffMs });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        ScriptedConnector.Sent back = sent.Last();
+        back.Host.Should().Be(leader);
+        Ms(Volatile.Read(ref droppedAt), back.At).Should().BeLessThan(ClusterTime.Ms(suspectMs + backoffMs) + 50);
+        sent.Count(s => s.Host != leader).Should().BeLessThanOrEqualTo(4, "followers naming a suspect host hold the key instead of a replay per backoff");
+        router.CachedLeader(0).Should().Be(leader);
+    }
+
+    [Fact]
     public async Task SingleTimeoutReplaysOnlyThatKey()
     {
         const int partitions = 16;

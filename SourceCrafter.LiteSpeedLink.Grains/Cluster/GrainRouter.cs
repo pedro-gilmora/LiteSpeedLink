@@ -15,7 +15,9 @@ public readonly record struct GrainFailover(int Partition, int From, int To, int
 /// <para>
 /// Plazo vencido frente a perdida de conexion: un intento que vence solo repite su clave, que evita ese host hasta su siguiente
 /// respuesta (las demas claves y particiones del host siguen igual: puede ser un handler lento). Una excepcion del conector es
-/// perdida del host: todas las particiones cacheadas en el repiten y pasan a la siguiente replica.
+/// perdida del host: todas las particiones cacheadas en el repiten y pasan a la siguiente replica, y el host queda sospechoso
+/// <see cref="GrainRouterOptions.SuspectMs"/> o hasta su siguiente respuesta (no se elige, y una pista hacia el es lider desconocido:
+/// la clave espera como en Electing).
 /// </para>
 /// <para>
 /// Hilos: thread-safe. Un unico cerrojo guarda la sesion y el estado del router; nunca se mantiene durante un await ni durante la
@@ -106,6 +108,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ConfirmIntervalMs, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ConfirmIntervalMs, options.DedupRetentionMs / 8);
         ArgumentOutOfRangeException.ThrowIfNegative(options.RedirectBackoffMs);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SuspectMs);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.SuspectHintHoldMs, 1);
 
         _topology = topology;
         _unit = unit;
@@ -344,11 +348,21 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.NotLeader when current:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
                     int hint = HostOf(reply.LeaderHint);
-                    // Una pista hacia un host recien perdido es vieja (el que responde aun no supo de su caida): no se sigue mientras
-                    // es sospechoso, como hace TargetOf; reconectar con un host caido cuesta hasta el plazo del intento.
-                    if (hint >= 0 && hint != host && !Suspect(hint)) partition.Leader = hint;
-                    else Forget(partition, host);
-                    holdMs = Redirect(state, countFailover: true);
+                    if (hint >= 0 && hint != host && Suspect(hint))
+                    {
+                        // Una pista hacia un host recien perdido es vieja (el que responde aun no supo de su caida) o, si ese lider sigue
+                        // vivo, inutil hasta que acabe la sospecha (TargetOf no lo elige): lider desconocido, como Electing sin lider. Se
+                        // retiene la clave en vez de repetir cada RedirectBackoffMs.
+                        state.Misses = 0;
+                        Forget(partition, host);
+                        holdMs = Hold(state, (int)Math.Clamp(_suspectUntil[hint] - Now, 1, _options.SuspectHintHoldMs));
+                    }
+                    else
+                    {
+                        if (hint >= 0 && hint != host) partition.Leader = hint;
+                        else Forget(partition, host);
+                        holdMs = Redirect(state, countFailover: true);
+                    }
                     countReplay = true;
                     break;
                 case CallStatus.Retry when current:
@@ -429,7 +443,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
 
             state.InFlight--;
             state.LastActivity = Now;
-            _suspectUntil[host] = Now + _options.AttemptTimeoutMs;
+            _suspectUntil[host] = Now + _options.SuspectMs;
             foreach (PartitionState? partition in _states)
             {
                 if (partition is null || partition.Leader != host) continue;
@@ -594,7 +608,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     // Hint de nodo Raft (indice + 1, 0 = desconocido) a indice de host, o -1.
     int HostOf(int hint) => hint > 0 && hint <= _topology.Count ? hint - 1 : -1;
 
-    // Perdida de conexion hace menos de AttemptTimeoutMs y sin respuesta suya desde entonces. Bajo _gate.
+    // Perdida de conexion hace menos de SuspectMs y sin respuesta suya desde entonces. Bajo _gate.
     bool Suspect(int host) => _suspectUntil[host] > Now;
 
     // Un evento por cambio de lider conocido a otro conocido, con lo repetido desde que se perdio el anterior.

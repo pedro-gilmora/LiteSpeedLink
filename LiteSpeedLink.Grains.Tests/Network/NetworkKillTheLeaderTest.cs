@@ -114,16 +114,16 @@ public sealed class NetworkKillTheLeaderTest(ITestOutputHelper output)
 
             var load = new NetworkLoad(links, keys, seed);
             await load.At(1000);
-            int victim = -1, most = 0, total = 0;
+            // Las particiones se crean al tocarlas: los lideres cuentan las particiones con carga (plazo escalado: en una maquina lenta las
+            // elecciones de las 48 claves pueden no haber acabado al segundo 1).
+            Eventually(() => hosts.Sum(h => h!.GrainsNode!.LedPartitions) > 16, 5000);
+            int victim = -1, most = 0;
             for (int i = 0; i < HostCount; i++)
             {
                 int led = hosts[i]!.GrainsNode!.LedPartitions;
-                total += led;
                 if (led > most) (victim, most) = (i, led);
             }
 
-            // Las particiones se crean al tocarlas: los lideres cuentan las particiones con carga.
-            total.Should().BeGreaterThan(16, "the keys spread over many partitions");
             victim.Should().BeGreaterThanOrEqualTo(0, "some host leads partitions under load");
             // Muerte: el nodo se libera sin traspaso (deja de aceptar, cierra sus conexiones y su almacen; la memoria se pierde).
             await hosts[victim]!.StopGrainsAsync();
@@ -160,7 +160,7 @@ public sealed class NetworkKillTheLeaderTest(ITestOutputHelper output)
                     }
                 }
 
-                LoadLedgerState state = await links[0].LoadLedger.ReadAsync(key);
+                LoadLedgerState state = await links[0].LoadLedger.ReadAsync(key).AsTask().WaitAsync(TimeSpan.FromMilliseconds(ClusterTime.Ms(10_000)));
                 state.Violations.Should().Be(0, $"key {key}: every (client, call) is applied once and in order");
                 state.Applied.Should().Equal(Enumerable.Range(0, Clients).Select(c => (long)load.Calls(c, key).Count), $"key {key}: every issued call is committed and nothing beyond");
                 state.Count.Should().Be(count, $"key {key}: committed count equals the sum of the successful adds");
@@ -168,7 +168,7 @@ public sealed class NetworkKillTheLeaderTest(ITestOutputHelper output)
             }
 
             failovers.Should().Contain(f => f.From == victim, "the routers saw the killed leader's partitions move");
-            foreach (LoadLedgerHost? host in hosts) host!.GrainsNode!.Host.Fault.Should().BeNull("no host fail-stops");
+            foreach (LoadLedgerHost? host in hosts) host!.GrainsNode!.Fault.Should().BeNull("no host fail-stops");
             output.WriteLine($"round {round} (seed {seed}): killed {victim} (led {most}), {load.Issued} calls in {load.Stopwatch.ElapsedMilliseconds} ms, {failovers.Count} failovers");
         }
         finally

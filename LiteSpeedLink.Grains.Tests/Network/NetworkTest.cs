@@ -108,9 +108,9 @@ public sealed class NetworkTest
             node.UnidentifiedFrames.Should().Be(0);
             node.EpochMismatchFrames.Should().Be(0);
             // El remitente sale del certificado: cada mensaje cuadra con el y ninguno se descarta.
-            node.Host.MalformedFrames.Should().Be(0);
-            node.Host.DroppedMessages.Should().Be(0);
-            Enumerable.Range(0, 3).Where(peer => peer != i).Sum(peer => node.Transport.Stats(peer).Sent).Should().BeGreaterThan(0, $"host {i}");
+            node.MalformedFrames.Should().Be(0);
+            node.DroppedMessages.Should().Be(0);
+            Enumerable.Range(0, 3).Where(peer => peer != i).Sum(peer => node.PeerStats(peer).Sent).Should().BeGreaterThan(0, $"host {i}");
         }
     }
 
@@ -126,7 +126,7 @@ public sealed class NetworkTest
         {
             impostor.Bind(2, static (_, _) => { });
             await impostor.SendAsync(0, PreVote(3, 1), default);
-            Eventually(() => node.Host.DroppedMessages == 1);
+            Eventually(() => node.DroppedMessages == 1);
         }
 
         // Un certificado del cluster que no es de ningun host no entrega tramas.
@@ -147,7 +147,7 @@ public sealed class NetworkTest
             Eventually(() => cluster.Units[0]!.LiveReplicas == 1);
         }
 
-        node.Host.DroppedMessages.Should().Be(1);
+        node.DroppedMessages.Should().Be(1);
         node.UnidentifiedFrames.Should().Be(1);
     }
 
@@ -198,17 +198,17 @@ public sealed class NetworkTest
 
         GrainsNode node = cluster.Nodes[0]!;
         // Los envios a los dos pares salen en el mismo ciclo: el host 2 ya recibe mientras el primero al host 1 sigue colgado.
-        Eventually(() => node.Transport.Stats(2).Sent > 0 && stuck.Accepted > 0);
-        node.Transport.Stats(1).Timeouts.Should().Be(0);
+        Eventually(() => node.PeerStats(2).Sent > 0 && stuck.Accepted > 0);
+        node.PeerStats(1).Timeouts.Should().Be(0);
         Eventually(cluster.AllLed);
 
         // Cada plazo vencido libera la conexion atascada (y su socket) antes de abrir otra: el par atascado no acumula sockets
         // (uno abierto por emisor, hosts 0 y 2).
-        Eventually(() => node.Transport.Stats(1).Timeouts >= 3, 20_000);
+        Eventually(() => node.PeerStats(1).Timeouts >= 3, 20_000);
         Eventually(() => stuck.Open <= 2);
         stuck.Accepted.Should().BeGreaterThanOrEqualTo(4);
-        node.Transport.Stats(1).Sent.Should().Be(0);
-        node.Transport.Stats(2).Failed.Should().Be(0);
+        node.PeerStats(1).Sent.Should().Be(0);
+        node.PeerStats(2).Failed.Should().Be(0);
     }
 
     [LoopbackAliasFact]
@@ -227,7 +227,7 @@ public sealed class NetworkTest
 
         outsider.Stats(0).Sent.Should().Be(0);
         node.UnidentifiedFrames.Should().Be(0);
-        node.Host.DroppedMessages.Should().Be(0);
+        node.DroppedMessages.Should().Be(0);
         cluster.Units[0]!.LiveReplicas.Should().Be(0);
     }
 
@@ -250,7 +250,7 @@ public sealed class NetworkTest
             Eventually(() => node.UnidentifiedFrames == expected);
         }
 
-        node.Host.DroppedMessages.Should().Be(0);
+        node.DroppedMessages.Should().Be(0);
         cluster.Units[0]!.LiveReplicas.Should().Be(0);
     }
 
@@ -282,7 +282,7 @@ public sealed class NetworkTest
             await Task.Delay(50);
         }
 
-        foreach (int i in new[] { 0, 2 }) cluster.Nodes[i]!.Transport.Stats(1).OversizeFrames.Should().Be(0);
+        foreach (int i in new[] { 0, 2 }) cluster.Nodes[i]!.PeerStats(1).OversizeFrames.Should().Be(0);
 
         async Task<bool> CaughtUp()
         {

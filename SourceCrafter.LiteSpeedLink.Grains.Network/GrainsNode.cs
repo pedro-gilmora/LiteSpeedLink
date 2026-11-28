@@ -26,13 +26,15 @@ public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<
 /// <item>Llamadas: cualquier certificado del cluster; el cuerpo es <c>[prefijo][clave][id de op, 4 bytes LE][argumentos]</c> y el id
 /// elige la <see cref="GrainOperation{TKey, TState}"/> de su unidad. Un id desconocido (contratos distintos) pasa por la unidad como una
 /// llamada que falla: responde Failed, nunca ejecuta otra operacion. Epoch o unidad desconocidos y cuerpos mal formados lanzan
-/// (<see cref="RejectedCalls"/>).</item>
+/// (<see cref="RejectedCalls"/>). Un handler que lanza responde Failed con <c>ex.Message</c> (UTF-8) al cliente del cluster: no poner
+/// secretos ni datos internos en los mensajes de excepcion de los grains.</item>
 /// <item>Ciclo de vida: unidades antes de <see cref="StartAsync"/>; al cerrar, primero deja de aceptar, luego cierra el host (lo
 /// pendiente responde NotLeader(0) y el almacen se libera), espera a las conexiones y por ultimo cierra las colas de salida.</item>
 /// </list>
 /// </summary>
 public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 {
+    readonly GrainsHost _host;
     readonly LslRaftTransport _transport;
     readonly PeerListener _listener;
     readonly long _epoch;
@@ -46,7 +48,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
     GrainsNode(GrainsHost host, LslRaftTransport transport, X509Certificate2 certificate, X509Certificate2 clusterCa)
     {
-        Host = host;
+        _host = host;
         _transport = transport;
         _epoch = host.Topology.Epoch;
         _listener = new PeerListener(host.Topology, host.SelfIndex, certificate, clusterCa, this);
@@ -84,13 +86,24 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         }
     }
 
-    /// <summary>Diagnostico: el host de grains (unidades, contadores de Raft y de mensajes descartados).</summary>
-    [EditorBrowsable(EditorBrowsableState.Advanced)]
-    public GrainsHost Host { get; }
+    // Diagnosticos de solo lectura: el host y el transporte no se exponen (AddUnit, Start, Bind o SendAsync desde fuera romperian el
+    // ciclo de vida del nodo).
 
-    /// <summary>Diagnostico: contadores de envio por par.</summary>
+    /// <summary>Diagnostico: la excepcion que paro el host (fail-stop del almacen), o null.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
-    public LslRaftTransport Transport => _transport;
+    public Exception? Fault => _host.Fault;
+
+    /// <summary>Diagnostico: tramas Raft entrantes mal formadas (descartadas).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long MalformedFrames => _host.MalformedFrames;
+
+    /// <summary>Diagnostico: mensajes Raft bien formados descartados (unidad desconocida, particion ajena, remitente o destino que no cuadra).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long DroppedMessages => _host.DroppedMessages;
+
+    /// <summary>Diagnostico: envios a <paramref name="peer"/> (tramas entregadas, tiradas, perdidas, plazos vencidos y demasiado grandes).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public PeerSendStats PeerStats(int peer) => _transport.Stats(peer);
 
     public long EpochMismatchFrames => Interlocked.Read(ref _epochMismatchFrames);
 
@@ -117,7 +130,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             if (!byId.TryAdd(operation.Id, operation)) throw new ArgumentException($"Grain operation id {operation.Id} appears twice.", nameof(operations));
         }
 
-        GrainUnit<TKey, TCodec, TState, TStateCodec> unit = Host.AddUnit<TKey, TCodec, TState, TStateCodec>(unitId, options, partitionOptions);
+        GrainUnit<TKey, TCodec, TState, TStateCodec> unit = _host.AddUnit<TKey, TCodec, TState, TStateCodec>(unitId, options, partitionOptions);
         _units.Add(unitId, new UnitEndpoint<TKey, TCodec, TState, TStateCodec>(unit, byId));
         return unit;
     }
@@ -127,7 +140,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     {
         token.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        Host.Start();
+        _host.Start();
         _listener.Start();
         return Task.CompletedTask;
     }
@@ -138,7 +151,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
         _listener.Stop();
         _lifetime.Cancel();
-        await Host.DisposeAsync().ConfigureAwait(false);
+        await _host.DisposeAsync().ConfigureAwait(false);
         await _listener.DisposeAsync().ConfigureAwait(false);
         await _transport.DisposeAsync().ConfigureAwait(false);
         _lifetime.Dispose();
@@ -154,7 +167,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         }
 
         // Un par con el certificado de este mismo host no es un par: se cuenta como sin identidad.
-        if (peer < 0 || peer == Host.SelfIndex)
+        if (peer < 0 || peer == _host.SelfIndex)
         {
             Interlocked.Add(ref _unidentifiedFrames, frames.Length);
             return;

@@ -23,4 +23,16 @@ public sealed class GrainRouterOptions
 
     // Espera tras una vuelta completa de redirecciones o perdidas sin progreso en una clave, para no girar en caliente.
     public int RedirectBackoffMs { get; init; } = 50;
+
+    // Tras una perdida de conexion el host queda sospechoso este tiempo (o hasta su siguiente respuesta): la clave no lo elige y una
+    // pista hacia el cuenta como lider desconocido. Igual al ElectionTimeoutMaxMs por defecto: los seguidores siguen nombrando a un
+    // lider caido como mucho hasta que vence su timeout de eleccion, asi que una pista vieja no sobrevive a la ventana; mas corta,
+    // el router volveria al host caido (un connect rechazado tarda ~2 s en Windows); mas larga, tardaria mas en volver a un lider
+    // vivo cuya conexion se corto una vez.
+    public int SuspectMs { get; init; } = 2000;
+
+    // Espera de una clave cuyo seguidor nombra a un host sospechoso (lider desconocido, como Electing sin lider): en vez de repetir
+    // cada RedirectBackoffMs, se sondea al ritmo del Electing sin lider (HeartbeatIntervalMs por defecto de Raft). Nunca pasa del
+    // fin de la sospecha.
+    public int SuspectHintHoldMs { get; init; } = 200;
 }

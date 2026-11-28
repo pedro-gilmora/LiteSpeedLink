@@ -100,9 +100,11 @@ public sealed class PartitionMachine<TKey, TCodec>
         RaftOptions raft = Node.Options;
         if (!_leading)
         {
+            // Sin lider conocido el cliente sondea al ritmo de un latido: la eleccion puede acabar en cualquier momento y esperar un
+            // ElectionTimeoutMinMs anadia hasta ese tiempo al failover.
             return Node.Leader != 0
                 ? Reject(CallStatus.NotLeader, 0, Node.Leader, 0)
-                : Reject(CallStatus.Electing, 0, 0, raft.ElectionTimeoutMinMs);
+                : Reject(CallStatus.Electing, 0, 0, raft.HeartbeatIntervalMs);
         }
 
         // Lider aun sin lectura por lease: el cliente reintenta aqui mismo tras un latido.
@@ -513,11 +515,10 @@ public sealed class PartitionMachine<TKey, TCodec>
     {
         ActivationEpoch++;
 
-        // Como en Admit: lider conocido, NotLeader(hint); si no, Electing. Reelegido este nodo (hint = si mismo): Electing tras un
-        // latido con hint = si mismo, para que el cliente reintente aqui sin perder el lider cacheado.
+        // Como en Admit: lider conocido, NotLeader(hint); si no, Electing tras un latido. Reelegido este nodo (hint = si mismo): Electing
+        // tras un latido con hint = si mismo, para que el cliente reintente aqui sin perder el lider cacheado.
         int hint = Node.Leader;
-        (CallStatus status, int retryAfterMs) = hint == 0 ? (CallStatus.Electing, Node.Options.ElectionTimeoutMinMs)
-            : hint == Node.Id ? (CallStatus.Electing, Node.Options.HeartbeatIntervalMs)
+        (CallStatus status, int retryAfterMs) = hint == 0 || hint == Node.Id ? (CallStatus.Electing, Node.Options.HeartbeatIntervalMs)
             : (CallStatus.NotLeader, 0);
         foreach (long ticket in _tickets.Keys)
         {

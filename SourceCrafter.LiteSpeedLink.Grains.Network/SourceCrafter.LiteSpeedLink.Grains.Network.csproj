@@ -19,8 +19,12 @@
 
 	<ItemGroup>
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
-		<!-- El host generado crea su ILoggerFactory con consola. -->
-		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.0" />
+		<!--
+			El host generado de IGrainsPeer crea su ILoggerFactory (LoggerFactory.Create) porque Hosting trae ILogger; sin
+			Logging.Console el generador no anade AddConsole: una factoria sin proveedores, que no escribe nada (como NullLoggerFactory).
+			Un paquete de libreria no debe escribir en la consola de la app; el host LSL no admite hoy un logger del contenedor.
+		-->
+		<PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.0" />
 		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" PrivateAssets="all" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />

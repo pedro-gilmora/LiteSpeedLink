@@ -477,10 +477,11 @@ public class PartitionMachineTest
         c.Run(3000);
         machine.Node.Role.Should().NotBe(RaftRole.Leader);
 
-        // Aislado no conoce lider: el cercado publica Electing, como Admit.
+        // Aislado no conoce lider: el cercado publica Electing tras un latido, como Admit.
         var fenced = c.PublicationsOf(l, input.Ticket).Should().ContainSingle().Subject;
         fenced.Status.Should().Be(CallStatus.Electing);
-        fenced.RetryAfterMs.Should().Be(c.Raft.Options.ElectionTimeoutMinMs);
+        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+        c.Admit(l, 1, 1, 2).RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
         machine.ActivationEpoch.Should().Be(epoch + 1);
     }
 
