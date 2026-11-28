@@ -9,6 +9,25 @@ public class RaftLogTest
     static RaftEntry Entry(long index, long term) => new(term, index, RaftEntryKind.Normal, default);
 
     [Fact]
+    public void SliceStopsAtTheByteBudgetButTakesAtLeastOne()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, [.. Enumerable.Range(1, 3).Select(i => new RaftEntry(1, i, RaftEntryKind.Normal, new byte[600]))]);
+        var slice = new List<RaftEntry>();
+
+        log.Slice(1, 10, slice, maxBytes: 1200);
+        slice.Select(e => e.Index).Should().Equal(1, 2);
+
+        slice.Clear();
+        log.Slice(2, 10, slice, maxBytes: 100);
+        slice.Select(e => e.Index).Should().Equal(2);
+
+        slice.Clear();
+        log.Slice(1, 2, slice);
+        slice.Select(e => e.Index).Should().Equal(1, 2);
+    }
+
+    [Fact]
     public void EmptyLogMatchesZero()
     {
         var log = new RaftLog();

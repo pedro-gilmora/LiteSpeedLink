@@ -78,8 +78,9 @@ public sealed class RaftLog
         _entries.Add(entry with { Index = LastIndex + 1 });
     }
 
-    // Vacio si from ya esta compactado: en ese caso el lider debe enviar el snapshot.
-    public void Slice(long from, int max, List<RaftEntry> into)
+    // Vacio si from ya esta compactado: en ese caso el lider debe enviar el snapshot. Hasta max entries y maxBytes bytes de datos;
+    // siempre al menos uno aunque pase de maxBytes (si no, un entry grande no saldria nunca).
+    public void Slice(long from, int max, List<RaftEntry> into, int maxBytes = int.MaxValue)
     {
         if (from < FirstIndex)
         {
@@ -88,9 +89,17 @@ public sealed class RaftLog
 
         long index = from;
         long end = Math.Min(LastIndex, index + max - 1);
+        long bytes = 0;
         for (; index <= end; index++)
         {
-            into.Add(_entries[(int)(index - _baseIndex - 1)]);
+            RaftEntry entry = _entries[(int)(index - _baseIndex - 1)];
+            bytes += entry.Data.Length;
+            if (bytes > maxBytes && index > from)
+            {
+                break;
+            }
+
+            into.Add(entry);
         }
     }
 

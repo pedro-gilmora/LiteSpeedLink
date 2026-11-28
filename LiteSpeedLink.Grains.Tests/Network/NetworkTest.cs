@@ -22,7 +22,8 @@ namespace LiteSpeedLink.Grains.Tests;
 
 /// <summary>
 /// Runtime de red sobre sockets reales: hosts en 127.0.0.1-3 (cada uno con su IP, que es su identidad: el SAN no lleva puerto), TLS
-/// mutuo con una CA creada en la prueba y certificados con SAN de su IP; el cliente lleva un SAN que no es de ningun host.
+/// mutuo con una CA creada en la prueba y certificados con SAN de su IP; el cliente lleva un SAN que no es de ningun host y solo el EKU
+/// de cliente.
 /// </summary>
 [Collection("Cluster")]
 public sealed class NetworkTest
@@ -30,15 +31,29 @@ public sealed class NetworkTest
     const int Unit = 1;
     const int Partitions = 8;
 
+    /// <summary>Hosts en 127.0.0.2 y 127.0.0.3: macOS solo enruta 127.0.0.1 en lo0 si no se crean alias.</summary>
+    public sealed class LoopbackAliasFactAttribute : FactAttribute
+    {
+        public LoopbackAliasFactAttribute()
+        {
+            if (OperatingSystem.IsMacOS()) Skip = "macOS routes only 127.0.0.1 on lo0 by default; these tests bind 127.0.0.2 and 127.0.0.3 (one IP per host identity).";
+        }
+    }
+
     static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Grains Test CA");
     static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, 3).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
-    static readonly X509Certificate2 ClientCert = TestCertificates.CreateLeaf(Ca, "client", "grains-client");
+    static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
 
-    // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta).
+    // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta); op 2: Blob ([Durable], suma 1 y devuelve tantos bytes como pida).
     static readonly GrainOperation<long, CounterState>[] Operations =
     [
         new((call, args, _) => Add(call, args, result: false), Durable: false),
         new((call, args, _) => Add(call, args, result: true), Durable: true),
+        new((call, args, _) =>
+        {
+            call.State.Shadow = ++call.State.Value;
+            return new(new byte[Decode(args)]);
+        }, Durable: true),
     ];
 
     static ValueTask<ReadOnlyMemory<byte>> Add(GrainCall<long, CounterState> call, ReadOnlyMemory<byte> args, bool result)
@@ -76,7 +91,7 @@ public sealed class NetworkTest
         return writer.WrittenSpan.ToArray();
     }
 
-    [Fact]
+    [LoopbackAliasFact]
     public async Task PeersExchangeRaftOverMutualTls()
     {
         await using var cluster = new NetworkCluster();
@@ -97,7 +112,7 @@ public sealed class NetworkTest
         }
     }
 
-    [Fact]
+    [LoopbackAliasFact]
     public async Task FrameFromWrongIdentityIsDropped()
     {
         await using var cluster = new NetworkCluster();
@@ -134,7 +149,7 @@ public sealed class NetworkTest
         node.UnidentifiedFrames.Should().Be(1);
     }
 
-    [Fact]
+    [LoopbackAliasFact]
     public async Task FrameFromOtherEpochIsDropped()
     {
         await using var cluster = new NetworkCluster();
@@ -169,7 +184,7 @@ public sealed class NetworkTest
         await abandoned.Should().ThrowAsync<OperationCanceledException>();
     }
 
-    [Fact]
+    [LoopbackAliasFact]
     public async Task StuckPeerDoesNotDelayOthers()
     {
         // El host 1 acepta TCP y nunca contesta: cada envio hacia el se queda en el handshake hasta su plazo (2 s).
@@ -177,21 +192,111 @@ public sealed class NetworkTest
         await using var cluster = new NetworkCluster(port1: stuck.Port);
         await cluster.StartAsync(0);
         await cluster.StartAsync(2);
-
         cluster.Kick(0);
-        Eventually(cluster.AllLed);
 
         GrainsNode node = cluster.Nodes[0]!;
-        // Los hosts 0 y 2 eligen lideres (commits del estado duro y envios incluidos) mientras el primer envio al host 1 sigue colgado.
+        // Los envios a los dos pares salen en el mismo ciclo: el host 2 ya recibe mientras el primero al host 1 sigue colgado.
+        Eventually(() => node.Transport.Stats(2).Sent > 0 && stuck.Accepted > 0);
         node.Transport.Stats(1).Timeouts.Should().Be(0);
-        node.Transport.Stats(2).Sent.Should().BeGreaterThan(0);
+        Eventually(cluster.AllLed);
 
-        Eventually(() => node.Transport.Stats(1).Timeouts >= 1);
+        // Cada plazo vencido libera la conexion atascada (y su socket) antes de abrir otra: el par atascado no acumula sockets
+        // (uno abierto por emisor, hosts 0 y 2).
+        Eventually(() => node.Transport.Stats(1).Timeouts >= 3, 20_000);
+        Eventually(() => stuck.Open <= 2);
+        stuck.Accepted.Should().BeGreaterThanOrEqualTo(4);
         node.Transport.Stats(1).Sent.Should().Be(0);
         node.Transport.Stats(2).Failed.Should().Be(0);
     }
 
-    [Fact]
+    [LoopbackAliasFact]
+    public async Task ClientFromAnotherCaIsRejected()
+    {
+        await using var cluster = new NetworkCluster();
+        GrainsNode node = await cluster.StartAsync(0);
+        using X509Certificate2 otherCa = TestCertificates.CreateAuthority("CN=Other CA");
+        using X509Certificate2 forged = TestCertificates.CreateLeaf(otherCa, "host-1", Ip(1));
+
+        // Valida al host 0 con la CA buena; el host 0 rechaza su certificado en el handshake y la trama nunca llega.
+        await using var outsider = new LslRaftTransport(cluster.Topology(epoch: 1), 1, forged, Ca);
+        outsider.Bind(1, static (_, _) => { });
+        await outsider.SendAsync(0, PreVote(2, 1), default);
+        Eventually(() => outsider.Stats(0).Failed >= 1);
+
+        outsider.Stats(0).Sent.Should().Be(0);
+        node.UnidentifiedFrames.Should().Be(0);
+        node.Host.DroppedMessages.Should().Be(0);
+        cluster.Units[0]!.LiveReplicas.Should().Be(0);
+    }
+
+    [LoopbackAliasFact]
+    public async Task AmbiguousOrClientCertificatesAreUnidentified()
+    {
+        await using var cluster = new NetworkCluster();
+        GrainsNode node = await cluster.StartAsync(0);
+        using X509Certificate2 twoHosts = TestCertificates.CreateLeaf(Ca, "hosts-1-2", Ip(1), Ip(2));
+        // SAN de un host pero sin serverAuth: un certificado de cliente nunca es un par.
+        using X509Certificate2 clientAsHost = TestCertificates.CreateClient(Ca, "client-1", Ip(1));
+
+        int expected = 0;
+        foreach (X509Certificate2 certificate in new[] { twoHosts, clientAsHost })
+        {
+            await using var sender = new LslRaftTransport(cluster.Topology(epoch: 1), 1, certificate, Ca);
+            sender.Bind(1, static (_, _) => { });
+            await sender.SendAsync(0, PreVote(2, 1), default);
+            expected++;
+            Eventually(() => node.UnidentifiedFrames == expected);
+        }
+
+        node.Host.DroppedMessages.Should().Be(0);
+        cluster.Units[0]!.LiveReplicas.Should().Be(0);
+    }
+
+    [LoopbackAliasFact]
+    public async Task LargeBacklogCatchesUpAcrossPartitions()
+    {
+        const int partitions = 24, calls = 4, blob = 256 * 1024;
+        // Sin snapshots, el host que vuelve recibe ~24 MB de log en Appends de hasta MaxAppendBytes (1 MB) por particion, en tramas del
+        // pump de hasta ~4 MB: ninguna pasa del tope de un Deliver (OversizeFrames = 0) y todas las particiones se ponen al dia.
+        await using var cluster = new NetworkCluster(partitions: partitions, partitionOptions: new PartitionOptions { SnapshotMinBytes = 1 << 30 });
+        await cluster.StartAsync(0);
+        await cluster.StartAsync(2);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, partitions, 3, new GrainRouterOptions());
+
+        GrainUnit<long, LongCodec, CounterState, CounterCodec> unit0 = cluster.Units[0]!;
+        long[] keys = [.. Enumerable.Range(0, partitions).Select(p => (long)Enumerable.Range(1, 100_000).First(k => unit0.PartitionOf(k) == p))];
+        await Task.WhenAll(keys.Select(async key =>
+        {
+            for (int i = 0; i < calls; i++) (await router.CallAsync(key, true, Args(2, blob), default)).Length.Should().Be(blob);
+        }));
+
+        await cluster.StartAsync(1);
+        GrainUnit<long, LongCodec, CounterState, CounterCodec> unit1 = cluster.Units[1]!;
+        long deadline = Environment.TickCount64 + ClusterTime.Ms(60_000);
+        while (!await CaughtUp())
+        {
+            if (Environment.TickCount64 > deadline) throw new TimeoutException("Host 1 did not catch up.");
+            await Task.Delay(50);
+        }
+
+        foreach (int i in new[] { 0, 2 }) cluster.Nodes[i]!.Transport.Stats(1).OversizeFrames.Should().Be(0);
+
+        async Task<bool> CaughtUp()
+        {
+            for (int p = 0; p < partitions; p++)
+            {
+                long key = keys[p];
+                if (unit1.Replica(p) is not { } replica) return false;
+                long value = await replica.ReadStateAsync(s => s.TryGetState(key, out ReadOnlyMemory<byte> state) ? BinaryPrimitives.ReadInt64LittleEndian(state.Span) : -1);
+                if (value != calls) return false;
+            }
+
+            return true;
+        }
+    }
+
+    [LoopbackAliasFact]
     public async Task RouterCallsThroughTheNetwork()
     {
         await using var cluster = new NetworkCluster();
@@ -230,15 +335,17 @@ public sealed class NetworkTest
         options.Hosts = [new() { Address = "10.0.0.1:5000" }, new() { Address = "10.0.0.1:5001" }];
         var create = () => GrainsNode.Create(options, HostCerts[0], Ca);
         create.Should().Throw<ArgumentException>().WithMessage("*appears twice*");
+
+        // Un SAN de IP no lleva zona: una IPv6 con zona no puede identificarse.
+        options.Hosts = [new() { Address = "[fe80::1%3]:5000" }];
+        create.Should().Throw<ArgumentException>().WithMessage("*scope*");
     }
 
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
-    sealed class NetworkCluster : IAsyncDisposable
+    sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null) : IAsyncDisposable
     {
-        readonly int[] _ports;
+        readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2))];
         readonly TestDirectory[] _dirs = [new(), new(), new()];
-
-        public NetworkCluster(int? port1 = null) => _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2))];
 
         public GrainsNode?[] Nodes { get; } = new GrainsNode?[3];
 
@@ -257,7 +364,7 @@ public sealed class NetworkTest
         public async Task<GrainsNode> StartAsync(int i)
         {
             GrainsNode node = GrainsNode.Create(Options(i), HostCerts[i], Ca, ClusterTestKit.Raft, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs });
-            Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = Partitions, Replicas = 3 }, new PartitionOptions(), Operations);
+            Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3 }, partitionOptions ?? new PartitionOptions(), Operations);
             await node.StartAsync();
             return Nodes[i] = node;
         }
@@ -267,14 +374,14 @@ public sealed class NetworkTest
         public void Kick(int i)
         {
             GrainUnit<long, LongCodec, CounterState, CounterCodec> unit = Units[i]!;
-            for (int partition = 0; partition < Partitions; partition++)
+            for (int partition = 0; partition < partitions; partition++)
             {
                 long key = Enumerable.Range(1, 1000).First(k => unit.PartitionOf(k) == partition);
                 _ = unit.InvokeAsync(new CallRequest<long>(99, key, 1, 0, false), Operations[0].Handler, Encode(0), default).AsTask();
             }
         }
 
-        public bool AllLed() => Enumerable.Range(0, Partitions).All(p => Units.Any(u => u?.Replica(p) is { IsLeader: true }));
+        public bool AllLed() => Enumerable.Range(0, partitions).All(p => Units.Any(u => u?.Replica(p) is { IsLeader: true }));
 
         public async ValueTask DisposeAsync()
         {
@@ -287,12 +394,17 @@ public sealed class NetworkTest
         }
     }
 
-    /// <summary>Acepta conexiones y nunca lee ni escribe: un par vivo para TCP pero atascado.</summary>
+    /// <summary>
+    /// Acepta conexiones, lee y tira lo que llega y nunca escribe: un par vivo para TCP pero atascado en el handshake. Cuenta las
+    /// conexiones aceptadas y las que el cliente ya cerro.
+    /// </summary>
     sealed class StuckListener : IDisposable
     {
         readonly TcpListener _listener;
         readonly List<Socket> _held = new();
         readonly CancellationTokenSource _stop = new();
+        int _accepted;
+        int _closed;
 
         public StuckListener(string ip)
         {
@@ -304,6 +416,11 @@ public sealed class NetworkTest
 
         public int Port { get; }
 
+        public int Accepted => Volatile.Read(ref _accepted);
+
+        // Conexiones que el cliente aun no ha cerrado.
+        public int Open => Accepted - Volatile.Read(ref _closed);
+
         async Task AcceptAsync()
         {
             try
@@ -312,12 +429,31 @@ public sealed class NetworkTest
                 {
                     Socket socket = await _listener.AcceptSocketAsync(_stop.Token);
                     lock (_held) _held.Add(socket);
+                    Interlocked.Increment(ref _accepted);
+                    _ = DrainAsync(socket);
                 }
             }
             catch (Exception)
             {
                 // Parada.
             }
+        }
+
+        async Task DrainAsync(Socket socket)
+        {
+            var buffer = new byte[4096];
+            try
+            {
+                while (await socket.ReceiveAsync(buffer, SocketFlags.None, _stop.Token) > 0)
+                {
+                }
+            }
+            catch (Exception)
+            {
+                // Reset del cliente o parada.
+            }
+
+            Interlocked.Increment(ref _closed);
         }
 
         public void Dispose()

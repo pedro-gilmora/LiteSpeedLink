@@ -133,6 +133,11 @@ public sealed class RaftNode
             throw new ArgumentException("MaxEntriesPerAppend must be positive.", nameof(options));
         }
 
+        if (options.MaxAppendBytes <= 0)
+        {
+            throw new ArgumentException("MaxAppendBytes must be positive.", nameof(options));
+        }
+
         if (options.MaxUncommittedEntries <= 0)
         {
             throw new ArgumentException("MaxUncommittedEntries must be positive.", nameof(options));
@@ -862,7 +867,7 @@ public sealed class RaftNode
 
         Log.TryTerm(next - 1, out long prevTerm);
         _slice.Clear();
-        Log.Slice(next, max, _slice);
+        Log.Slice(next, max, _slice, _options.MaxAppendBytes);
         Send(new RaftMessage
         {
             Type = RaftMessageType.Append,

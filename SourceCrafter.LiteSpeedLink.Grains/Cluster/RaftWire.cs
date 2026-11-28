@@ -16,10 +16,24 @@ public static class RaftWire
         Varint.Write(writer, (ulong)envelopes.Length);
         foreach (RaftEnvelope envelope in envelopes)
         {
-            GrainWire.WriteLong(writer, envelope.Unit);
-            GrainWire.WriteLong(writer, envelope.Partition);
-            WriteMessage(writer, envelope.Message);
+            WriteEnvelope(writer, envelope);
         }
+    }
+
+    // Un sobre sin el contador del lote: el pump los acumula y parte el lote de un par en tramas de tamano acotado (WriteFrame).
+    internal static void WriteEnvelope(IBufferWriter<byte> writer, in RaftEnvelope envelope)
+    {
+        GrainWire.WriteLong(writer, envelope.Unit);
+        GrainWire.WriteLong(writer, envelope.Partition);
+        WriteMessage(writer, envelope.Message);
+    }
+
+    // Lote con count sobres ya escritos con WriteEnvelope: mismo formato que WriteBatch.
+    internal static void WriteFrame(IBufferWriter<byte> writer, int count, ReadOnlySpan<byte> envelopes)
+    {
+        Varint.Write(writer, (ulong)count);
+        envelopes.CopyTo(writer.GetSpan(envelopes.Length));
+        writer.Advance(envelopes.Length);
     }
 
     public static void ReadBatch(ReadOnlyMemory<byte> data, List<RaftEnvelope> into)

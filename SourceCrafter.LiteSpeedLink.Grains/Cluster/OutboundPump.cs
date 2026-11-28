@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
 
 using SourceCrafter.LiteSpeedLink.Raft;
 
@@ -14,7 +13,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// <item>si el almacen tiene algo staged, un <see cref="IRaftStateStore.CommitAsync"/>: como cada replica hace Stage antes de
 /// encolar, todo estado duro de los mensajes tomados queda durable antes de que salga ninguno (lo encolado despues espera a un
 /// commit posterior);</item>
-/// <item>agrupa por par y envia una trama por par; un envio fallido se descarta (Raft reintenta).</item>
+/// <item>agrupa por par y envia el lote de cada par en orden, partido en tramas de hasta ~<see cref="MaxFrameBytes"/> (un sobre
+/// mayor va solo en su trama); un envio fallido se descarta (Raft reintenta).</item>
 /// </list>
 /// Si el commit falla el almacen queda inutil (fail-stop): el pump se cierra sin reintentar y avisa al host.
 /// </summary>
@@ -22,8 +22,12 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
 {
     public const int MaxMessagesPerCycle = 4096;
 
-    // Una trama enorme (snapshot) no deja el buffer retenido para siempre.
-    const int MaxRetainedFrameBytes = 4 * 1024 * 1024;
+    // Presupuesto de bytes de una trama: el transporte de red tiene un tope por mensaje (16 MB en LSL) y un lote de muchas particiones
+    // (cada Append hasta RaftOptions.MaxAppendBytes) lo pasaria entero.
+    public const int MaxFrameBytes = 4 * 1024 * 1024;
+
+    // Una trama enorme (snapshot) no deja los buffers retenidos para siempre.
+    const int MaxRetainedFrameBytes = 2 * MaxFrameBytes;
 
     readonly IRaftStateStore _store;
     readonly IRaftTransport _transport;
@@ -34,6 +38,8 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
     // Solo desde el ciclo en curso.
     readonly List<RaftEnvelope>[] _byPeer;
     readonly List<int> _peers = new();
+    // Sobres del par en curso (sin contador) y la trama que se envia.
+    ArrayBufferWriter<byte> _items = new();
     ArrayBufferWriter<byte> _writer = new();
 
     readonly TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -167,24 +173,28 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
             foreach (int peer in _peers)
             {
                 List<RaftEnvelope> bucket = _byPeer[peer];
-                _writer.ResetWrittenCount();
-                RaftWire.WriteBatch(_writer, CollectionsMarshal.AsSpan(bucket));
-                try
+                _items.ResetWrittenCount();
+                int count = 0;
+                for (int i = 0; i < bucket.Count; i++)
                 {
-                    await _transport.SendAsync(peer, _writer.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
-                    Interlocked.Increment(ref _framesSent);
-                    Interlocked.Add(ref _messagesSent, bucket.Count);
-                }
-                catch
-                {
-                    // Par caido o red rota: la trama se pierde y Raft reintenta en el siguiente latido.
-                    Interlocked.Increment(ref _sendFailures);
+                    int mark = _items.WrittenCount;
+                    RaftWire.WriteEnvelope(_items, bucket[i]);
+                    if (count > 0 && _items.WrittenCount > MaxFrameBytes)
+                    {
+                        // Este sobre no cabe: sale la trama con los anteriores y el pasa al principio de la siguiente.
+                        await SendFrameAsync(peer, count, mark).ConfigureAwait(false);
+                        byte[] tail = _items.WrittenSpan[mark..].ToArray();
+                        _items.ResetWrittenCount();
+                        _items.Write(tail);
+                        count = 0;
+                    }
+
+                    count++;
                 }
 
-                if (_writer.Capacity > MaxRetainedFrameBytes)
-                {
-                    _writer = new ArrayBufferWriter<byte>();
-                }
+                await SendFrameAsync(peer, count, _items.WrittenCount).ConfigureAwait(false);
+                if (_items.Capacity > MaxRetainedFrameBytes) _items = new ArrayBufferWriter<byte>();
+                if (_writer.Capacity > MaxRetainedFrameBytes) _writer = new ArrayBufferWriter<byte>();
             }
         }
         finally
@@ -195,6 +205,24 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
             }
 
             _peers.Clear();
+        }
+    }
+
+    // Trama con los count primeros sobres de _items (sus length primeros bytes).
+    async ValueTask SendFrameAsync(int peer, int count, int length)
+    {
+        _writer.ResetWrittenCount();
+        RaftWire.WriteFrame(_writer, count, _items.WrittenSpan[..length]);
+        try
+        {
+            await _transport.SendAsync(peer, _writer.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+            Interlocked.Increment(ref _framesSent);
+            Interlocked.Add(ref _messagesSent, count);
+        }
+        catch
+        {
+            // Par caido o red rota: la trama se pierde y Raft reintenta en el siguiente latido.
+            Interlocked.Increment(ref _sendFailures);
         }
     }
 

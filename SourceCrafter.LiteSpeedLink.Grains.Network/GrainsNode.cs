@@ -141,7 +141,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             return;
         }
 
-        if (peer < 0)
+        // Un par con el certificado de este mismo host no es un par: se cuenta como sin identidad.
+        if (peer < 0 || peer == Host.SelfIndex)
         {
             Interlocked.Add(ref _unidentifiedFrames, frames.Length);
             return;

@@ -29,7 +29,7 @@ public sealed class GrainsOptions
         var topology = new GrainTopology(Epoch, Array.ConvertAll(Hosts, h => new GrainHostInfo(h?.Address!, h?.Zone)));
 
         // La identidad de un par es el SAN de su certificado (nombre o IP), sin puerto: dos hosts con el mismo nombre no se distinguen.
-        var names = new HashSet<string>(StringComparer.Ordinal);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (GrainHostInfo host in topology.Hosts)
         {
             string name = GrainsAddress.Parse(host.Address).Host;
@@ -62,6 +62,8 @@ internal static class GrainsAddress
         else if (host.Contains(':')) throw new ArgumentException($"Grains host address '{address}': IPv6 goes in brackets ([::1]:5000).");
 
         if (host.Length == 0) throw new ArgumentException($"Grains host address '{address}' has no host.");
+        // Un SAN de IP no lleva zona: con zona (fe80::1%eth0) la identidad del certificado no podria coincidir.
+        if (host.Contains('%')) throw new ArgumentException($"Grains host address '{address}': IPv6 scope ids are not supported.");
         return (host, port);
     }
 }

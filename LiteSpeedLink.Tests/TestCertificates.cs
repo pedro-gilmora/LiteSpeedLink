@@ -23,14 +23,24 @@ public static class TestCertificates
         return Reload(created);
     }
 
-    /// <summary>Hoja firmada por <paramref name="authority"/>; cada SAN es una IP si se puede leer como tal, si no un nombre DNS.</summary>
+    /// <summary>
+    /// Hoja firmada por <paramref name="authority"/> con EKU de servidor y de cliente; cada SAN es una IP si se puede leer como tal, si no
+    /// un nombre DNS.
+    /// </summary>
     public static X509Certificate2 CreateLeaf(X509Certificate2 authority, string name, params string[] subjectAlternativeNames)
+        => Create(authority, name, [ServerAuth, ClientAuth], subjectAlternativeNames);
+
+    /// <summary>Como <see cref="CreateLeaf"/> pero solo con el EKU de cliente.</summary>
+    public static X509Certificate2 CreateClient(X509Certificate2 authority, string name, params string[] subjectAlternativeNames)
+        => Create(authority, name, [ClientAuth], subjectAlternativeNames);
+
+    static X509Certificate2 Create(X509Certificate2 authority, string name, OidCollection usages, string[] subjectAlternativeNames)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=" + name, key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
-        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([ServerAuth, ClientAuth], false));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(usages, false));
         if (subjectAlternativeNames.Length > 0)
         {
             var san = new SubjectAlternativeNameBuilder();
@@ -58,6 +68,7 @@ public static class TestCertificates
         {
             TrustMode = X509ChainTrustMode.CustomRootTrust,
             RevocationMode = X509RevocationMode.NoCheck,
+            DisableCertificateDownloads = true,
         };
         policy.CustomTrustStore.Add(authority);
         return policy;

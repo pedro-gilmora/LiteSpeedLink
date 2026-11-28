@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
@@ -17,6 +18,9 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// </summary>
 internal sealed class PeerListener : IAsyncDisposable
 {
+    // Espera tras un fallo de accept del SO (sin handles o buffers) antes de volver a aceptar.
+    const int AcceptRetryDelayMs = 100;
+
     readonly TcpListener _listener;
     readonly SslServerAuthenticationOptions _tls;
     readonly (string? Name, IPAddress? Ip)[] _hosts;
@@ -84,8 +88,24 @@ internal sealed class PeerListener : IAsyncDisposable
                 await _slots.WaitAsync(token).ConfigureAwait(false);
 
                 TcpClient client;
-                try { client = await _listener.AcceptTcpClientAsync(token).ConfigureAwait(false); }
-                catch { _slots.Release(); throw; }
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                }
+                catch (SocketException ex) when (!token.IsCancellationRequested)
+                {
+                    // Fallo de una conexion pendiente (reset antes del accept) o del SO (sin handles ni buffers): se sigue; en el
+                    // segundo caso tras una espera corta, para no girar en caliente mientras falten recursos.
+                    _slots.Release();
+                    if (ex.SocketErrorCode is not (SocketError.ConnectionReset or SocketError.ConnectionAborted))
+                        await Task.Delay(AcceptRetryDelayMs, token).ConfigureAwait(false);
+                    continue;
+                }
+                catch
+                {
+                    _slots.Release();
+                    throw;
+                }
 
                 IPAddress? address;
                 try
@@ -108,10 +128,9 @@ internal sealed class PeerListener : IAsyncDisposable
                 _ = ServeAsync(client, address, token);
             }
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || token.IsCancellationRequested)
         {
-            // Parada (cancelacion o socket cerrado por Stop). ponytail: cualquier otro fallo de accept tambien acaba el bucle, sin
-            // reintento: el host deja de recibir y sus pares lo ven caido. Mejora: reintentar con espera si aparece en la practica.
+            // Parada: cancelacion o socket cerrado por Stop.
         }
         finally
         {
@@ -128,8 +147,18 @@ internal sealed class PeerListener : IAsyncDisposable
             var ssl = new SslStream(client.GetStream(), false);
             await using (ssl.ConfigureAwait(false))
             {
-                // Al vencer, el using cierra el socket y aborta el handshake pendiente.
-                await ssl.AuthenticateAsServerAsync(_tls, token).WaitAsync(TimeSpan.FromMilliseconds(Server.TlsHandshakeTimeoutMs), token).ConfigureAwait(false);
+                // Al vencer, el using cierra el socket y aborta el handshake pendiente; su tarea abandonada se observa.
+                Task handshake = ssl.AuthenticateAsServerAsync(_tls, token);
+                try
+                {
+                    await handshake.WaitAsync(TimeSpan.FromMilliseconds(Server.TlsHandshakeTimeoutMs), token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    _ = handshake.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    throw;
+                }
 
                 var host = new GrainsPeerHost { Session = new PeerSession(_sink, ClusterTrust.IdentityOf(ssl.RemoteCertificate, _hosts)) };
                 await host.ServeAsync(PipeReader.Create(ssl), PipeWriter.Create(ssl), token).ConfigureAwait(false);
@@ -153,17 +182,28 @@ internal sealed class PeerListener : IAsyncDisposable
     }
 }
 
-/// <summary>Confianza e identidad del cluster: CA propia (no el almacen de la maquina) y SAN del certificado -> indice de topologia.</summary>
+/// <summary>
+/// Confianza e identidad del cluster: CA propia (no el almacen de la maquina) y SAN del certificado -> indice de topologia.
+/// <para>
+/// Regla de emision de la CA del cluster: el certificado de un host lleva como SAN su nombre o IP de la topologia y los EKU serverAuth
+/// y clientAuth (se presenta en los dos papeles); el de un cliente lleva solo clientAuth. Un certificado sin serverAuth nunca es un
+/// host, aunque su SAN coincida: un cliente no puede hacerse pasar por par.
+/// </para>
+/// </summary>
 internal static class ClusterTrust
 {
     const string SubjectAlternativeNameOid = "2.5.29.17";
+    const string EnhancedKeyUsageOid = "2.5.29.37";
+    const string ServerAuthOid = "1.3.6.1.5.5.7.3.1";
 
+    // Solo la CA del cluster, sin revocacion (no publica CRL) y sin descargar certificados (AIA): validar no sale a la red.
     public static X509ChainPolicy Policy(X509Certificate2 clusterCa)
     {
         var policy = new X509ChainPolicy
         {
             TrustMode = X509ChainTrustMode.CustomRootTrust,
             RevocationMode = X509RevocationMode.NoCheck,
+            DisableCertificateDownloads = true,
         };
         policy.CustomTrustStore.Add(clusterCa);
         return policy;
@@ -176,8 +216,9 @@ internal static class ClusterTrust
     }
 
     /// <summary>
-    /// Indice del host cuyo nombre (DNS exacto, sin comodines) o IP coincide con un SAN del certificado; -1 si ninguno coincide o si
-    /// coinciden varios hosts (un certificado de varios hosts no identifica a ninguno).
+    /// Indice del host cuyo nombre (DNS exacto, sin comodines) o IP coincide con un SAN del certificado, si este lleva el EKU
+    /// serverAuth; -1 si no lo lleva, si ninguno coincide o si coinciden varios hosts (un certificado de varios hosts no identifica a
+    /// ninguno).
     /// </summary>
     public static int IdentityOf(X509Certificate? remote, (string? Name, IPAddress? Ip)[] hosts)
     {
@@ -186,8 +227,11 @@ internal static class ClusterTrust
         X509Certificate2? loaded = remote is X509Certificate2 ? null : X509CertificateLoader.LoadCertificate(remote.GetRawCertData());
         try
         {
+            X509ExtensionCollection extensions = (loaded ?? (X509Certificate2)remote).Extensions;
+            if (!HasServerAuth(extensions)) return -1;
+
             int found = -1;
-            foreach (X509Extension extension in (loaded ?? (X509Certificate2)remote).Extensions)
+            foreach (X509Extension extension in extensions)
             {
                 if (extension.Oid?.Value != SubjectAlternativeNameOid) continue;
 
@@ -215,6 +259,22 @@ internal static class ClusterTrust
         {
             loaded?.Dispose();
         }
+    }
+
+    static bool HasServerAuth(X509ExtensionCollection extensions)
+    {
+        foreach (X509Extension extension in extensions)
+        {
+            if (extension.Oid?.Value != EnhancedKeyUsageOid) continue;
+
+            var usages = extension as X509EnhancedKeyUsageExtension ?? new X509EnhancedKeyUsageExtension(extension, extension.Critical);
+            foreach (Oid usage in usages.EnhancedKeyUsages)
+            {
+                if (usage.Value == ServerAuthOid) return true;
+            }
+        }
+
+        return false;
     }
 
     // false si ya coincidia otro host.

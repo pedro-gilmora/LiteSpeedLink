@@ -1270,6 +1270,22 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Almacen en Linux y prueba de humo de NativeAOT antes de publicar.
     - CI: `GRAINS_TEST_TIME_SCALE` para escalar las cotas de los tests de Cluster en maquinas lentas.
     - Generador, atributos, `IGrainContext`, contrato `IRaft` de LSL, TCP, TLS mutuo, certificados y enlace JSON. Snapshots asincronos en P3.
+- [ ] **P2c2. Red, superficie del desarrollador y extremo a extremo** (plan `docs/superpowers/plans/2026-11-27-lsl-grains-p2c2-network-surface.md`; en curso).
+  - [x] Tarea 1, runtime de red (paquete propio `SourceCrafter.LiteSpeedLink.Grains.Network`; el de grains no arrastra LSL ni TLS):
+    - Contrato `IGrainsPeer` (`Deliver(epoch, frames[])`, `Invoke(epoch, unit, body)`) generado por LSL sobre TCP con TLS mutuo; la CA del cluster es la unica raiz (politica de cadena propia, sin revocacion ni descargas).
+    - `PeerListener`: bucle de aceptacion propio (limites de `StartTcpServer`: 1024 conexiones, 64 por direccion, handshake 10 s; sigue ante fallos de accept) y `ServeAsync` del host generado con una instancia por conexion. Remitente = host cuyo nombre o IP coincide con el SAN del certificado, con EKU serverAuth; sin coincidencia, con varias o con el propio host: trama descartada y contada. Otro epoch: descartada y contada; llamada rechazada.
+    - `LslRaftTransport`: una cola por par (1024 tramas y 64 MB, se tiran las mas viejas), un Deliver en vuelo, plazo 2 s y conexion nueva tras un fallo; tramas mayores que un Deliver se cuentan (`OversizeFrames`) sin enviar.
+    - Pump: el lote de un par se parte en tramas de ~4 MB, en orden; `RaftOptions.MaxAppendBytes` (1 MB, siempre al menos un entry) acota cada Append.
+    - `GrainsNode` (raiz de composicion desde `GrainsOptions`) y `GrainsClient` (una conexion por host compartida por sus routers; args = `[op varint][argumentos]`).
+    - Router: un plazo vencido repite solo su clave (que evita ese host hasta su siguiente respuesta); la perdida del host, solo con perdida de conexion.
+    - Cambios en LSL (aprobados): `chainPolicy` opcional en clientes Tcp con `Check = Chain/ChainOrPinned`; plazo de connect + handshake (`connectTimeoutMs`, 10 s), liberar a mitad de conexion cierra el socket, sobrecargas de compatibilidad binaria. Publicar DI y luego LSL.
+    - Desviaciones del plan: `clusterCa` en `Create`; `GrainsClient` es instancia; op dentro de los args; una IP o nombre por host (el SAN no lleva puerto; las pruebas usan 127.0.0.1-3 y se saltan en macOS).
+    - Pruebas: `NetworkTest` (9), `PumpSplitsAPeerBatchAtTheFrameBudget`, `SliceStopsAtTheByteBudgetButTakesAtLeastOne`, `SingleTimeoutReplaysOnlyThatKey`; en LSL `TcpChainPolicyTrustsOnlyTheGivenAuthority`, `DisposeWhileConnectingClosesTheSocket`, `ConnectToASilentHostTimesOut` y el caso dorado `TcpChainPolicy`.
+    - Aplazado:
+      - P3: trocear snapshots. Hoy un snapshot viaja en un solo sobre: techo de ~16 MB de estado por particion (por encima se cuenta en `OversizeFrames` y ese seguidor solo se recupera por Append si el log aun no se compacto).
+      - Escalado de un host medio abierto (acepta y no responde): hoy cada envio vence a los 2 s y reconecta; valorar en la Tarea 3 marcarlo caido tras varios plazos seguidos.
+  - [ ] Tarea 2, superficie y generador.
+  - [ ] Tarea 3, extremo a extremo bajo carga sobre sockets y comparativa con Orleans.
 - [ ] **G2. Varios hosts desde JSON** (mismo paquete).
   - `"Grains": { "Hosts": ["10.0.0.1:5000", ...] }`. Enrutador generado con un cliente por direccion (mismos `Tls`/`Check`).
   - Colocacion: jump consistent hash (Lamping-Veach) sobre un hash estable de la clave (no `GetHashCode`, aleatorio por proceso en `string`): sin memoria, O(log N), y al anadir un host solo se mueve 1/N de las claves (con modulo se moverian casi todas).

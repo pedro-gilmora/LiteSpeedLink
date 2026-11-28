@@ -440,6 +440,73 @@ public class GrainsHostTest
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
+    [Fact]
+    public async Task PumpSplitsAPeerBatchAtTheFrameBudget()
+    {
+        const int messages = 10, bytes = 1024 * 1024;
+        var transport = new GatedTransport();
+        var pump = new OutboundPump(new MemoryRaftStateStore(), transport, selfIndex: 0, hostCount: 2, onFault: _ => { });
+        static RaftMessage Append(int bytes) => new()
+        {
+            Type = RaftMessageType.Append, From = 1, To = 2, Term = 1,
+            Entries = [new RaftEntry(1, 1, RaftEntryKind.Normal, new byte[bytes])],
+        };
+
+        // El primer envio queda retenido: los diez siguientes se acumulan y salen juntos en el ciclo siguiente, ~10 MB para un par.
+        pump.Send(2, 1, 0, Append(0));
+        await transport.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int partition = 1; partition <= messages; partition++) pump.Send(2, 1, partition, Append(bytes));
+        transport.Release();
+
+        var envelopes = new List<RaftEnvelope>();
+        List<int> partitions = [];
+        Eventually(() =>
+        {
+            partitions.Clear();
+            foreach (byte[] frame in transport.Frames())
+            {
+                RaftWire.ReadBatch(frame, envelopes);
+                partitions.AddRange(envelopes.Select(e => e.Partition));
+            }
+
+            return partitions.Count == messages + 1;
+        });
+
+        // En orden, y ninguna trama pasa del presupuesto mas un sobre (el que la desborda abre la siguiente).
+        partitions.Should().Equal(Enumerable.Range(0, messages + 1));
+        byte[][] frames = transport.Frames();
+        frames.Length.Should().BeGreaterThanOrEqualTo(4);
+        frames.Should().AllSatisfy(f => f.Length.Should().BeLessThanOrEqualTo(OutboundPump.MaxFrameBytes + bytes + 64));
+        await pump.CloseAsync();
+    }
+
+    // Retiene el primer envio hasta Release; guarda una copia de cada trama.
+    sealed class GatedTransport : IRaftTransport
+    {
+        readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly List<byte[]> _frames = new();
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public byte[][] Frames()
+        {
+            lock (_frames) return [.. _frames];
+        }
+
+        public void Release() => _gate.TrySetResult();
+
+        public void Bind(int selfIndex, Action<int, ReadOnlyMemory<byte>> receive)
+        {
+        }
+
+        public async ValueTask SendAsync(int toHostIndex, ReadOnlyMemory<byte> frame, CancellationToken token)
+        {
+            lock (_frames) _frames.Add(frame.ToArray());
+            Entered.TrySetResult();
+            await _gate.Task;
+        }
+    }
+
     // Transporte espia: al enviar, cada mensaje que no es PreVote (cuyo termino es el propuesto, no uno adoptado) debe llevar un
     // termino ya durable en el almacen de su host, y un voto concedido debe estar durable para ese candidato. Si el durable ya va
     // por un termino mayor (un Stage posterior entro en el mismo commit), el voto del termino viejo ya no puede repetirse: vale.
