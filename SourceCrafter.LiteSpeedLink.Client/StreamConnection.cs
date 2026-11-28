@@ -15,6 +15,9 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     private Task<MultiplexedChannel>? _connecting;
     private MultiplexedChannel? _channel;
     private Stream? _stream;
+    // Cancela la conexion en curso (connect y handshake) al liberar; con _disposed bajo _gate, ninguna conexion se engancha despues.
+    private readonly CancellationTokenSource _disposing = new();
+    private bool _disposed;
 
     private readonly bool _coalesce;
     private readonly Func<long, int>? _maxMessageSize;
@@ -26,17 +29,40 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     private protected StreamConnection(bool coalesceStreams = true, Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async)
         => (_coalesce, _maxMessageSize, _continuations) = (coalesceStreams, maxMessageSize, continuations);
 
-    /// <summary>Abre el flujo ya conectado (y autenticado, si aplica). <c>name</c> identifica al remoto en errores.</summary>
-    private protected abstract Task<(Stream Stream, string Name)> OpenAsync();
+    /// <summary>
+    /// Abre el flujo ya conectado (y autenticado, si aplica). <c>name</c> identifica al remoto en errores. <paramref name="token"/> se
+    /// cancela al liberar la conexion: aborta el connect y el handshake, y quien abre libera lo que tenga a medias.
+    /// </summary>
+    private protected abstract Task<(Stream Stream, string Name)> OpenAsync(CancellationToken token);
 
     /// <summary>Cierra el recurso de transporte antes de liberar el canal.</summary>
     private protected abstract void Close();
 
+    /// <summary>
+    /// Cancela la conexion en curso y espera a que termine (si llego a abrirse, no se engancha y se libera); luego cierra el canal y
+    /// el flujo. Las llamadas posteriores lanzan <see cref="ObjectDisposedException"/> en vez de reconectar.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
+        Task<MultiplexedChannel>? connecting;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            connecting = _connecting;
+        }
+
+        _disposing.Cancel();
         Close();
+        if (connecting is not null)
+        {
+            try { await connecting.ConfigureAwait(false); }
+            catch { /* Cancelada o fallida: ya libero lo suyo. */ }
+        }
+
         if (_channel is not null) await _channel.DisposeAsync().ConfigureAwait(false);
         if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false);
+        _disposing.Dispose();
     }
 
     private protected ValueTask<MultiplexedChannel> GetChannelAsync(CancellationToken token)
@@ -46,8 +72,11 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
         // Una sola conexion en curso; si fallo, se cancelo o la ya abierta se cerro (trama de cierre del host, corte), la siguiente
         // llamada reconecta.
         lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_connecting is null or { IsFaulted: true } or { IsCanceled: true } || _connecting is { IsCompletedSuccessfully: true, Result.IsUsable: false })
                 _connecting = ConnectAsync();
+        }
 
         return new(_connecting.WaitAsync(token));
     }
@@ -55,8 +84,23 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     private async Task<MultiplexedChannel> ConnectAsync()
     {
         var (previous, previousStream) = (_channel, _stream);
-        var (stream, name) = await OpenAsync().ConfigureAwait(false);
-        _stream = stream;
+        var (stream, name) = await OpenAsync(_disposing.Token).ConfigureAwait(false);
+
+        // Liberada mientras se abria: el flujo nuevo no se engancha. Sin await entre la comprobacion y la asignacion, DisposeAsync (que
+        // espera a esta tarea) ve el canal ya enganchado.
+        bool attach;
+        lock (_gate)
+        {
+            attach = !_disposed;
+            if (attach) _stream = stream;
+        }
+
+        if (!attach)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
         var channel = new MultiplexedChannel(PipeReader.Create(stream), PipeWriter.Create(stream), name, _coalesce, _maxMessageSize,
             _reconnect ??= GetChannelAsync, _continuations);
         Volatile.Write(ref _channel, channel);

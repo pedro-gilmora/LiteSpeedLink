@@ -3,6 +3,7 @@ using System.IO.Pipelines;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -95,6 +96,74 @@ public class SecurityHardeningTest
             .Should().Contain(Cert + " certificate, global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null)")
             .And.Contain("chainPolicy: chainPolicy");
         ClientOf(Generate("Tcp", ", Tls = TlsMode.Mutual")).Should().NotContain("chainPolicy");
+    }
+
+    // Lee del socket del host hasta fin de flujo (o reset): true si el cliente cerro su lado antes del plazo.
+    static async Task<bool> ClosedByClient(Socket server)
+    {
+        var buffer = new byte[4096];
+        using var deadline = new CancellationTokenSource(5000);
+        try
+        {
+            while (await server.ReceiveAsync(buffer, SocketFlags.None, deadline.Token) > 0) { }
+            return true;
+        }
+        catch (SocketException) { return true; }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    /// <summary>
+    /// Liberar la conexion a mitad del handshake (host que acepta y nunca responde) cierra el socket que se abria y la llamada falla; las
+    /// llamadas posteriores no reconectan.
+    /// </summary>
+    [Fact]
+    public async Task DisposeWhileConnectingClosesTheSocket()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var endpoint = (IPEndPoint)listener.LocalEndpoint;
+            var connection = endpoint.AsTcpConnection(tls: TlsMode.Server, check: CertificateCheck.Chain);
+            var call = connection.GetAsync<int, int>(0, 1).AsTask();
+            using Socket server = await listener.AcceptSocketAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            // Llega el ClientHello: el cliente esta dentro del handshake.
+            (await server.ReceiveAsync(new byte[4096], SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5))).Should().BeGreaterThan(0);
+
+            await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+            (await ClosedByClient(server)).Should().BeTrue();
+            await call.Invoking(c => c).Should().ThrowAsync<Exception>();
+            var after = async () => await connection.GetAsync<int, int>(0, 1);
+            await after.Should().ThrowAsync<ObjectDisposedException>();
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>Connect + handshake con plazo: contra un host que acepta y calla, la llamada lanza TimeoutException y el socket se cierra.</summary>
+    [Fact]
+    public async Task ConnectToASilentHostTimesOut()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            await using var connection = ((IPEndPoint)listener.LocalEndpoint).AsTcpConnection(tls: TlsMode.Server, check: CertificateCheck.Chain, connectTimeoutMs: 300);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var call = connection.GetAsync<int, int>(0, 1).AsTask();
+            using Socket server = await listener.AcceptSocketAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            await call.Invoking(c => c).Should().ThrowAsync<TimeoutException>();
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(3));
+            (await ClosedByClient(server)).Should().BeTrue();
+        }
+        finally
+        {
+            listener.Stop();
+        }
     }
 
     /// <summary>Hallazgo 1: el cliente QUIC aceptaba cualquier certificado; ahora valida el host y el host exige el del cliente.</summary>

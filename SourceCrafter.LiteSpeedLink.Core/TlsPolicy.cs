@@ -41,7 +41,9 @@ public static class TlsPolicy
     /// <c>null</c> = sin TLS. <paramref name="certificate"/> es el pin y, en <see cref="TlsMode.Mutual"/>, el certificado del cliente.
     /// <paramref name="chainPolicy"/>: politica de cadena propia (p. ej. <see cref="X509ChainTrustMode.CustomRootTrust"/> con la CA de un
     /// cluster) con la que se calcula el resultado de cadena que validan <see cref="CertificateCheck.Chain"/> y
-    /// <see cref="CertificateCheck.ChainOrPinned"/>; sin ella, el almacen de la maquina.
+    /// <see cref="CertificateCheck.ChainOrPinned"/>; sin ella, el almacen de la maquina. Si se pasa, manda entera: sustituye a los valores
+    /// por defecto de revocacion (aqui <see cref="X509RevocationMode.NoCheck"/>) y de descarga de certificados, asi que fije en ella
+    /// <see cref="X509ChainPolicy.RevocationMode"/> y <see cref="X509ChainPolicy.DisableCertificateDownloads"/>.
     /// </summary>
     public static SslClientAuthenticationOptions? ForClient(EndPoint endpoint, X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols, List<SslApplicationProtocol>? applicationProtocols = null,
         X509ChainPolicy? chainPolicy = null)
@@ -73,6 +75,11 @@ public static class TlsPolicy
             RemoteCertificateValidationCallback = Validator(certificate, check)
         };
     }
+
+    /// <summary>Firma anterior a <c>chainPolicy</c>, conservada por compatibilidad binaria.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public static SslClientAuthenticationOptions? ForClient(EndPoint endpoint, X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols, List<SslApplicationProtocol>? applicationProtocols)
+        => ForClient(endpoint, certificate, tls, check, protocols, applicationProtocols, null);
 
     /// <summary>Validacion del certificado remoto segun <paramref name="check"/>; el pin se calcula aqui, una vez.</summary>
     public static RemoteCertificateValidationCallback Validator(X509Certificate2? pinned, CertificateCheck check)

@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.CompilerServices;
 using static System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes;
@@ -37,8 +38,14 @@ public static partial class ClientExtensions
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert = null, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null)
-        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy);
+        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.Async, X509ChainPolicy? chainPolicy = null,
+        int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs);
+
+    /// <summary>Firma anterior a <c>chainPolicy</c>/<c>connectTimeoutMs</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert, TlsMode tls, CertificateCheck check, Func<long, int>? maxMessageSize, ClientContinuations continuations)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations);
 
     // Miembros sincronos del contrato sobre transportes de red (Tcp/Udp/Quic): comparten socket con un read loop
     // async y correlacion por corrId, asi que no hay ruta sincrona nativa. Solo Memory (RpcBuffer) es sincrono de

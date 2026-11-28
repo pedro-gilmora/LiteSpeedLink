@@ -1,4 +1,4 @@
-﻿using System.Net.Sockets;
+using System.Net.Sockets;
 
 namespace SourceCrafter.LiteSpeedLink.Client;
 
@@ -8,12 +8,12 @@ public sealed class UdsConnection(string path, bool coalesceStreams = true, Func
 {
     private Socket? _socket;
 
-    private protected override async Task<(Stream, string)> OpenAsync()
+    private protected override async Task<(Stream, string)> OpenAsync(CancellationToken token)
     {
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
-            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path)).ConfigureAwait(false);
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), token).ConfigureAwait(false);
         }
         catch
         {
