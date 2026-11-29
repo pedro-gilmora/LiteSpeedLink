@@ -13,7 +13,8 @@ public sealed record RaftSimulationSettings(
 
 // Failure: primera violacion de invariante (con semilla, paso y tiempo real). LivenessFailure solo si hubo curacion.
 public sealed record RaftSimulationResult(
-    string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled);
+    string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled,
+    int Unreachable = 0);
 
 /// <summary>
 /// Capa de aplicacion sobre <see cref="RaftSimulation"/> (P2b: particion y clientes). Sustituye la carga de P2a, los pasos 3-5 del
@@ -54,7 +55,7 @@ public sealed class RaftSimulation
     public const int TickMs = 10;
     public const int CompactEvery = 100;
 
-    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll, App }
+    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll, App, Unreachable }
 
     readonly record struct SimEvent(Kind Kind, int Node, long Epoch, RaftMessage? Message, object? Payload = null);
 
@@ -91,7 +92,7 @@ public sealed class RaftSimulation
     readonly RaftRole[] _lastRole;
     readonly int[] _candidates;
     long _partitionEpoch, _incarnations, _payloadSeq, _firstSeqAfterHeal;
-    int _restarts, _installs;
+    int _restarts, _installs, _unreachable;
 
     // Oraculos globales.
     readonly Dictionary<long, int> _leaders = new();
@@ -233,7 +234,7 @@ public sealed class RaftSimulation
         }
 
         string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? _app is null ? CheckLiveness() : _app.Liveness() : null;
-        return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs);
+        return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable);
     }
 
     void Process(SimEvent ev)
@@ -301,6 +302,29 @@ public sealed class RaftSimulation
                 break;
             case Kind.HealAll:
                 HealAll();
+                break;
+            case Kind.Unreachable:
+                // Aviso de conexion perdida con el lider (Epoch = su id), como el del transporte en red; puede llegar tarde o ser falso.
+                if (_nodes[ev.Node] is { } follower && !_paused[ev.Node])
+                {
+                    int leader = (int)ev.Epoch, rank = 0;
+                    for (int id = 1; id <= _n && id != ev.Node + 1; id++)
+                    {
+                        if (id != leader)
+                        {
+                            rank++;
+                        }
+                    }
+
+                    if (follower is { Role: RaftRole.Follower, Recovering: false } && follower.Leader == leader)
+                    {
+                        _unreachable++;
+                    }
+
+                    follower.LeaderUnreachable(leader, Local(ev.Node), rank);
+                    AfterInput(ev.Node);
+                }
+
                 break;
         }
     }
@@ -437,6 +461,30 @@ public sealed class RaftSimulation
 
         _partitioned = true;
         Schedule(_now + _rng.Next(500, 6001), Kind.HealPartition, -1, ++_partitionEpoch);
+
+        // Un enlace cortado con el lider puede llegar como conexion perdida a sus seguidores al otro lado.
+        for (int a = 0; a < _n; a++)
+        {
+            for (int b = 0; b < _n; b++)
+            {
+                if (a != b && (_cut[a * _n + b] || _cut[b * _n + a]) && _nodes[b] is { } follower && follower.Leader == a + 1 && _rng.NextDouble() < 0.5)
+                {
+                    Schedule(_now + Delay(), Kind.Unreachable, b, a + 1);
+                }
+            }
+        }
+    }
+
+    // Aviso de conexion perdida con el nodo i a cada seguidor suyo (con probabilidad p), tras un retardo de red.
+    void NotifyUnreachable(int i, double p)
+    {
+        for (int j = 0; j < _n; j++)
+        {
+            if (j != i && _nodes[j] is { } follower && follower.Leader == i + 1 && _rng.NextDouble() < p)
+            {
+                Schedule(_now + Delay(), Kind.Unreachable, j, i + 1);
+            }
+        }
     }
 
     void HealPartition()
@@ -453,6 +501,8 @@ public sealed class RaftSimulation
             int i = (start + k) % _n;
             if (_nodes[i] is not null && !_paused[i])
             {
+                // Aviso falso: el lider pausado sigue vivo y su conexion tambien.
+                NotifyUnreachable(i, 0.3);
                 _paused[i] = true;
                 Schedule(_now + _rng.Next(500, 3001), Kind.Resume, i, ++_pauseEpoch[i]);
                 return;
@@ -485,6 +535,7 @@ public sealed class RaftSimulation
             }
         }
 
+        NotifyUnreachable(i, 0.7);
         _nodes[i] = null;
         _held[i].Clear();
         Schedule(_now + _rng.Next(100, 3001), Kind.Restart, i, ++_crashEpoch[i]);

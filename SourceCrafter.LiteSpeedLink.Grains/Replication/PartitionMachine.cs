@@ -94,23 +94,29 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Sube al perder el liderazgo o cambiar de termino: el host descarta todas las activaciones vivas.
     public long ActivationEpoch { get; private set; }
 
+    /// <summary>
+    /// Espera de un Electing (sin lider conocido, lider nuevo aun sin lease o cercado): un cuarto de latido. Una eleccion o la primera
+    /// ronda confirmada de un lider nuevo acaban en cualquier momento, y esperar un latido entero anadia hasta 200 ms al failover.
+    /// </summary>
+    public int ElectingRetryMs => Math.Max(1, Node.Options.HeartbeatIntervalMs / 4);
+
     public Admission Admit(in CallRequest<TKey> request, long now)
     {
         SyncLeadership();
         RaftOptions raft = Node.Options;
         if (!_leading)
         {
-            // Sin lider conocido el cliente sondea al ritmo de un latido: la eleccion puede acabar en cualquier momento y esperar un
+            // Sin lider conocido el cliente sondea al ritmo de ElectingRetryMs: la eleccion puede acabar en cualquier momento y esperar un
             // ElectionTimeoutMinMs anadia hasta ese tiempo al failover.
             return Node.Leader != 0
                 ? Reject(CallStatus.NotLeader, 0, Node.Leader, 0)
-                : Reject(CallStatus.Electing, 0, 0, raft.HeartbeatIntervalMs);
+                : Reject(CallStatus.Electing, 0, 0, ElectingRetryMs);
         }
 
-        // Lider aun sin lectura por lease: el cliente reintenta aqui mismo tras un latido.
+        // Lider aun sin lectura por lease (le falta una ronda confirmada): el cliente reintenta aqui mismo tras ElectingRetryMs.
         if (!EnsureReady(now))
         {
-            return Reject(CallStatus.Electing, 0, Node.Id, raft.HeartbeatIntervalMs);
+            return Reject(CallStatus.Electing, 0, Node.Id, ElectingRetryMs);
         }
 
         // Frontera de confianza: una peticion malformada (Seq < 1, ClientAck fuera de [0, Seq)) nunca entra al log; Retry hace que
@@ -535,7 +541,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         // Como en Admit: lider conocido, NotLeader(hint); si no, Electing tras un latido. Reelegido este nodo (hint = si mismo): Electing
         // tras un latido con hint = si mismo, para que el cliente reintente aqui sin perder el lider cacheado.
         int hint = Node.Leader;
-        (CallStatus status, int retryAfterMs) = hint == 0 || hint == Node.Id ? (CallStatus.Electing, Node.Options.HeartbeatIntervalMs)
+        (CallStatus status, int retryAfterMs) = hint == 0 || hint == Node.Id ? (CallStatus.Electing, ElectingRetryMs)
             : (CallStatus.NotLeader, 0);
         foreach (long ticket in _tickets.Keys)
         {

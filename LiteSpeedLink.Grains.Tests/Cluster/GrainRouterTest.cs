@@ -304,7 +304,7 @@ public class GrainRouterTest
 
             return Ok(request.Seq, request.Seq);
         });
-        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { SuspectMs = suspectMs, RedirectBackoffMs = backoffMs });
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { SuspectMs = suspectMs, RedirectBackoffMs = backoffMs, SuspectHintHoldMs = 200 });
 
         await router.CallAsync(1, false, Encode(1), default);
         Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);

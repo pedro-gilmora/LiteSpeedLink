@@ -14,6 +14,9 @@ internal interface IGrainUnitRuntime
 
     bool Deliver(int partition, int fromNodeId, RaftMessage message);
 
+    // La conexion con el host del nodo se cayo: las replicas que lo siguen adelantan su eleccion.
+    void PeerUnreachable(int nodeId);
+
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
 }
@@ -158,6 +161,14 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
         replica.Deliver(message);
         return true;
+    }
+
+    void IGrainUnitRuntime.PeerUnreachable(int nodeId)
+    {
+        for (int i = 0; i < _replicas.Length; i++)
+        {
+            Volatile.Read(ref _replicas[i])?.LeaderUnreachable(nodeId);
+        }
     }
 
     Task IGrainUnitRuntime.CloseAsync()

@@ -65,6 +65,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     readonly ReplicaTimers? _timers;
     long _wakeAt = long.MaxValue;
 
+    // Votantes en orden de rango de colocacion: el rango de esta replica entre los que quedan al perder el lider (LeaderUnreachable).
+    readonly int[] _voters;
+
     // Instantanea del lider para otros hilos: este nodo si lidera, si no el lider conocido (0 = desconocido o replica caida).
     volatile int _leader;
     volatile bool _recovering;
@@ -90,6 +93,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             incarnation = store.NextIncarnation();
         }
         _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, new RaftLog(), _clock(), incarnation);
+        _voters = [.. voters];
         _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
         _inboxWork = new InboxWork(this);
@@ -183,6 +187,44 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         {
             _executor.Post(_inboxWork);
         }
+    }
+
+    /// <summary>
+    /// Aviso del transporte: la conexion de este host con el del nodo <paramref name="leaderId"/> se cayo. Si esta replica lo sigue,
+    /// adelanta su eleccion (<see cref="RaftNode.LeaderUnreachable"/>) con su rango entre los votantes que quedan. Desde cualquier hilo.
+    /// </summary>
+    public void LeaderUnreachable(int leaderId)
+    {
+        if (leaderId == SelfId || _leader != leaderId)
+        {
+            return;
+        }
+
+        _executor.Post(new UnreachableWork(this, leaderId));
+    }
+
+    void OnLeaderUnreachable(int leaderId)
+    {
+        if (_faulted || _disposed)
+        {
+            return;
+        }
+
+        int rank = 0;
+        foreach (int voter in _voters)
+        {
+            if (voter == SelfId)
+            {
+                break;
+            }
+
+            if (voter != leaderId)
+            {
+                rank++;
+            }
+        }
+
+        _node.LeaderUnreachable(leaderId, _clock(), rank);
     }
 
     // Un solo Tick en cola a la vez: si el executor va atrasado, los ticks se funden.
@@ -685,6 +727,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class TickWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
     {
         public void Run() => owner.OnTick();
+    }
+
+    sealed class UnreachableWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, int leaderId) : IExecutorWork
+    {
+        public void Run() => owner.OnLeaderUnreachable(leaderId);
     }
 
     sealed class ReadWork<T>(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, Func<PartitionState<TKey, TCodec>, T> read)

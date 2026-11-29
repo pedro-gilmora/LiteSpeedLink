@@ -31,6 +31,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     public const int MaxFrameBytes = Framing.MaxMessageSize - 64;
 
     readonly Func<GrainsPeerLink> _connect;
+    // Aviso de conexion perdida de LSL en cada conexion abierta hacia el par (una vez por conexion; corre en su lector).
+    readonly Action<Exception>? _lost;
     readonly long _epoch;
     // Cerrojo del estado de la cola (_frames, _queuedBytes, _sending, _closed, _drained).
     readonly Queue<byte[]> _frames = new();
@@ -52,9 +54,10 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     long _timeouts;
     long _oversize;
 
-    public PeerSendQueue(Func<GrainsPeerLink> connect, long epoch)
+    public PeerSendQueue(Func<GrainsPeerLink> connect, long epoch, Action? lost = null)
     {
         _connect = connect;
+        if (lost is not null) _lost = _ => lost();
         _epoch = epoch;
         _continuation = () => Delivered(synchronous: false);
     }
@@ -123,7 +126,11 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
         _timeout.CancelAfter(SendTimeoutMs);
         try
         {
-            _link ??= _connect();
+            if (_link is null)
+            {
+                _link = _connect();
+                if (_lost is not null) _link.Connection.ConnectionLost += _lost;
+            }
             _awaiter = _link.GrainsPeer.DeliverAsync(_epoch, _sendFrames, _timeout.Token).ConfigureAwait(false).GetAwaiter();
         }
         catch (Exception ex)

@@ -290,6 +290,52 @@ public class RaftElectionTest
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void LeaderUnreachableCampaignsAtStickinessEndByRank(int rank)
+    {
+        // Timeout maximo enorme: el plazo normal (contacto + [min, max)) queda muy por detras del adelantado.
+        var options = new RaftOptions { ElectionTimeoutMaxMs = 1_000_000 };
+        var node = new RaftNode(1, Voters, options, new Random(42), default, new RaftLog(), 0, incarnation: 1);
+        node.Step(new RaftMessage { Type = RaftMessageType.Append, From = 2, To = 1, Term = 1 }, 100);
+        Take(node);
+        long stickinessEnd = 100 + options.ElectionTimeoutMinMs;
+        long expected = stickinessEnd + rank * options.HeartbeatIntervalMs / 2;
+
+        // Otro lider, o un aviso antes de la stickiness: el plazo nunca cae antes de su fin.
+        node.LeaderUnreachable(3, 150, rank);
+        node.NextDeadline.Should().BeGreaterThan(expected, "a hint about another node is ignored");
+        node.LeaderUnreachable(2, 150, rank);
+        node.NextDeadline.Should().Be(expected);
+
+        node.Tick(expected - 1);
+        node.Role.Should().Be(RaftRole.Follower);
+        Take(node).Should().BeEmpty();
+        node.Tick(expected);
+        node.Role.Should().Be(RaftRole.PreCandidate);
+        Take(node).Should().OnlyContain(m => m.Type == RaftMessageType.PreVote);
+    }
+
+    [Fact]
+    public void LeaderUnreachableIsUndoneByTheNextContact()
+    {
+        var node = Single();
+        node.Step(new RaftMessage { Type = RaftMessageType.Append, From = 2, To = 1, Term = 1 }, 0);
+        node.LeaderUnreachable(2, 10, 0);
+        long hinted = node.NextDeadline;
+
+        // Un aviso falso: el lider sigue vivo y su siguiente latido reinicia el plazo normal.
+        node.Step(new RaftMessage { Type = RaftMessageType.Append, From = 2, To = 1, Term = 1 }, 200);
+        node.NextDeadline.Should().BeGreaterThanOrEqualTo(200 + new RaftOptions().ElectionTimeoutMinMs).And.BeGreaterThan(hinted);
+
+        // Ni un nodo en Recovering ni un no seguidor cambian su plazo.
+        var recovering = Single(new HardState(3, 1));
+        long before = recovering.NextDeadline;
+        recovering.LeaderUnreachable(2, 0, 0);
+        recovering.NextDeadline.Should().Be(before);
+    }
+
     [Fact]
     public void HardStateChangesOnVote()
     {

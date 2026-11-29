@@ -480,8 +480,8 @@ public class PartitionMachineTest
         // Aislado no conoce lider: el cercado publica Electing tras un latido, como Admit.
         var fenced = c.PublicationsOf(l, input.Ticket).Should().ContainSingle().Subject;
         fenced.Status.Should().Be(CallStatus.Electing);
-        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
-        c.Admit(l, 1, 1, 2).RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs / 4);
+        c.Admit(l, 1, 1, 2).RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs / 4);
         machine.ActivationEpoch.Should().Be(epoch + 1);
     }
 
@@ -542,7 +542,7 @@ public class PartitionMachineTest
         var fenced = c.PublicationsOf(a, open.Ticket).Should().ContainSingle().Subject;
         fenced.Status.Should().Be(CallStatus.Electing);
         fenced.LeaderHint.Should().Be(a);
-        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+        fenced.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs / 4);
     }
 
     [Fact]
@@ -570,7 +570,7 @@ public class PartitionMachineTest
         var early = c.Admit(b, 1, 1, 2);
         early.Kind.Should().Be(AdmissionKind.Rejected);
         early.Status.Should().Be(CallStatus.Electing);
-        early.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs);
+        early.RetryAfterMs.Should().Be(c.Raft.Options.HeartbeatIntervalMs / 4);
         early.LeaderHint.Should().Be(b, "el lider pendiente de la lectura por lease se anuncia a si mismo");
 
         c.Raft.Drop = null;

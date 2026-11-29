@@ -35,9 +35,16 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
             if (i == selfIndex) continue;
             string address = topology.Hosts[i].Address;
             _ = GrainsAddress.Parse(address);
-            _queues[i] = new PeerSendQueue(() => GrainsPeerLink.Connect(address, credentials), topology.Epoch);
+            int peer = i;
+            _queues[i] = new PeerSendQueue(() => GrainsPeerLink.Connect(address, credentials), topology.Epoch, () => PeerLost?.Invoke(peer));
         }
     }
+
+    /// <summary>
+    /// La conexion de salida hacia un par (indice de topologia) se perdio (aviso de LSL, haya o no envios en curso): p. ej. el host murio.
+    /// Corre en el lector del transporte: no bloquear ni lanzar.
+    /// </summary>
+    public event Action<int>? PeerLost;
 
     public void Bind(int selfIndex, Action<int, ReadOnlyMemory<byte>> receive)
     {

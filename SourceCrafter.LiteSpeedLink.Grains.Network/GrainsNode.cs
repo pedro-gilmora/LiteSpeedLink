@@ -80,6 +80,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         try
         {
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
+            // Conexion perdida con un par (su host murio): las replicas que lo seguian adelantan su eleccion al fin de su stickiness.
+            transport.PeerLost += host.PeerUnreachable;
             return new GrainsNode(host, transport, credentials, hasStatePath);
         }
         catch

@@ -181,6 +181,24 @@ public sealed class GrainsHost : IAsyncDisposable
         await Store.DisposeAsync().ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Aviso del transporte: la conexion de este host con el host <paramref name="hostIndex"/> se cayo (p. ej. el aviso de conexion perdida
+    /// de LSL). Cada replica que lo sigue como lider adelanta su eleccion al fin de su stickiness, escalonada por rango
+    /// (<see cref="RaftNode.LeaderUnreachable"/>). Desde cualquier hilo; un aviso falso solo adelanta una eleccion que PreVote frena.
+    /// </summary>
+    public void PeerUnreachable(int hostIndex)
+    {
+        if (Volatile.Read(ref _closed) != 0 || (uint)hostIndex >= (uint)Topology.Count || hostIndex == SelfIndex)
+        {
+            return;
+        }
+
+        foreach (IGrainUnitRuntime unit in _unitList)
+        {
+            unit.PeerUnreachable(hostIndex + 1);
+        }
+    }
+
     internal void CountRebuild() => Interlocked.Increment(ref _replicaRebuilds);
 
     // Fallo del almacen: el host cae una sola vez y no reintenta. Puede llamarse desde el pump o desde un executor de replica.

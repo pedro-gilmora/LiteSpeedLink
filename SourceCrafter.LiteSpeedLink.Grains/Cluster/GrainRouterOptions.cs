@@ -32,7 +32,7 @@ public sealed class GrainRouterOptions
     public int SuspectMs { get; init; } = 2000;
 
     // Espera de una clave cuyo seguidor nombra a un host sospechoso (lider desconocido, como Electing sin lider): en vez de repetir
-    // cada RedirectBackoffMs, se sondea al ritmo del Electing sin lider (HeartbeatIntervalMs por defecto de Raft). Nunca pasa del
-    // fin de la sospecha.
-    public int SuspectHintHoldMs { get; init; } = 200;
+    // cada RedirectBackoffMs, se sondea al ritmo del Electing sin lider (HeartbeatIntervalMs / 4 con el Raft por defecto). Nunca pasa
+    // del fin de la sospecha.
+    public int SuspectHintHoldMs { get; init; } = 50;
 }

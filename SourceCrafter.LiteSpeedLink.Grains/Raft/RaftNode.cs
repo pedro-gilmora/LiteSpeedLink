@@ -275,6 +275,35 @@ public sealed class RaftNode
     /// </summary>
     public long NextDeadline => Role == RaftRole.Leader ? _nextHeartbeat : _electionDeadline;
 
+    /// <summary>
+    /// El llamador supo que la conexion con el lider <paramref name="leader"/> se cayo (aviso del transporte). Un seguidor de ese lider
+    /// adelanta su plazo de eleccion a max(fin de su stickiness, <paramref name="now"/>) + <paramref name="rank"/> x HeartbeatIntervalMs / 2,
+    /// si es anterior al que tenia. <paramref name="rank"/> es su orden entre los votantes que quedan (0 = el primero): el primero hace
+    /// campana justo al acabar la stickiness y los demas se escalonan, sin votos partidos.
+    /// <para>
+    /// Solo cambia cuando, no que: la stickiness, CheckQuorum y el lease (spec 6.3) quedan igual. El lease de un lider se apoya en que ningun
+    /// votante que confirmo su ronda conceda votos ni haga campana antes de su propio fin de stickiness (contacto + ElectionTimeoutMinMs);
+    /// el plazo normal ya cumple eso (contacto + [min, max)) y este nunca cae antes de ese fin. Un aviso viejo o falso (el lider sigue vivo)
+    /// lo deshace el siguiente latido (cada contacto reinicia el plazo), y si no llega, la campana es la que habria igual tras el timeout.
+    /// Se ignora si este nodo no es seguidor de <paramref name="leader"/> o esta en Recovering.
+    /// </para>
+    /// </summary>
+    public void LeaderUnreachable(int leader, long now, int rank)
+    {
+        AssertMonotonic(now);
+        ArgumentOutOfRangeException.ThrowIfNegative(rank);
+        if (Role != RaftRole.Follower || leader == 0 || Leader != leader || Recovering)
+        {
+            return;
+        }
+
+        long deadline = Math.Max(_leaderContactUntil, now) + (long)rank * (_options.HeartbeatIntervalMs / 2);
+        if (deadline < _electionDeadline)
+        {
+            _electionDeadline = deadline;
+        }
+    }
+
     public void Tick(long now)
     {
         AssertMonotonic(now);
