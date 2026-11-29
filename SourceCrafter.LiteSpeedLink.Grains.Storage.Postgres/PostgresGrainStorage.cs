@@ -55,8 +55,11 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
         // Slim: solo los tipos basicos (text, bytea, bigint), menos codigo con Native AOT. Sus sentencias son pocas y fijas: preparadas en
         // cada conexion del pool (Npgsql las prepara al AutoPrepareMinUsages-esimo uso), salvo que la cadena ya fije Max Auto Prepare.
+        // Sin reinicio al devolver la conexion al pool: el pool es solo de este almacen y sus sentencias no cambian el estado de la sesion,
+        // asi que el reinicio (que con sentencias preparadas son varias sentencias, enviadas con la siguiente) solo costaba tiempo de servidor.
         var builder = new NpgsqlSlimDataSourceBuilder(options.ConnectionString);
         if (builder.ConnectionStringBuilder.MaxAutoPrepare == 0) builder.ConnectionStringBuilder.MaxAutoPrepare = AutoPrepared;
+        builder.ConnectionStringBuilder.NoResetOnClose = true;
         _source = builder.Build();
     }
 

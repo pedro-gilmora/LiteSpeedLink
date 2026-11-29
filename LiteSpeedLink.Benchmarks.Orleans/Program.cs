@@ -8,6 +8,7 @@ using LiteSpeedLink.Benchmarks.Orleans;
 // --probe [rounds]: filas LSL replicadas fuera de BDN (us y B por llamada, mediana; 9 por defecto) para medir antes y despues de un cambio.
 // --parity-failover [runs] [series...]: failover de la paridad A-F (FailoverScenario.Parity.cs); --parity-silo, --parity-lsl-host y
 // --parity-replicated-host: sus procesos hijos. --check-parity: como --check, solo la paridad.
+// --launches N: el job de HarnessConfig con N procesos por fila (el mismo a los dos lados) y columnas de mediana e IC 99,9 % (filas E).
 // El resto va a BenchmarkDotNet.
 if (args.Contains("--check") || args.Contains("--check-parity"))
 {
@@ -62,8 +63,10 @@ if (args.Length > 0 && args[0] == "--failover")
     return 0;
 }
 
-var rest = args.Where(a => a != "--fast").ToArray();
+int launchesAt = Array.IndexOf(args, "--launches");
+int launches = launchesAt >= 0 ? int.Parse(args[launchesAt + 1]) : 1;
+var rest = args.Where((a, i) => a != "--fast" && (launchesAt < 0 || (i != launchesAt && i != launchesAt + 1))).ToArray();
 BenchmarkSwitcher.FromTypes([typeof(OrleansComparisonBenchmarks), typeof(ReplicatedComparisonBenchmarks), typeof(ParityA_OneHost), typeof(ParityB_OneHostMtls),
         typeof(ParityC_ThreeHosts), typeof(ParityD_ThreeHostsMtls), typeof(ParityE_Redis), typeof(ParityE_Postgres)])
-    .Run(rest.Length == 0 ? ["--filter", "*"] : rest, args.Contains("--fast") ? HarnessConfig.Fast : HarnessConfig.Instance);
+    .Run(rest.Length == 0 ? ["--filter", "*"] : rest, args.Contains("--fast") ? HarnessConfig.Fast : launches > 1 ? HarnessConfig.WithLaunches(launches) : HarnessConfig.Instance);
 return 0;

@@ -27,6 +27,9 @@ public sealed class PlacedRouterTest
     const int Partitions = 16;
     const long UserOp = 12345;
 
+    // Solo contra cuelgues: holgado para la suite en paralelo (una llamada sana tarda milisegundos).
+    static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
     static ValueTask<long> Call(PlacedRouter<long, LongCodec> router, long key, CancellationToken token = default) =>
         new PlacedCallSite<long, LongCodec>(router, key).GetRawAsync<long, long>(UserOp, key,
             static (writer, k) =>
@@ -60,15 +63,15 @@ public sealed class PlacedRouterTest
 
         const long key = 1;
         int[] ranks = RanksOf(options, key);
-        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
         peers[ranks[0]].Requests.Should().ContainSingle();
 
         peers[ranks[0]].Behavior = FakePeer.Mode.Stuck;
         peers[ranks[0]].DropAll();
-        (await lost.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(ranks[0]);
+        (await lost.Task.WaitAsync(Timeout)).Should().Be(ranks[0]);
 
         int accepted = peers[ranks[0]].Accepted;
-        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
         peers[ranks[0]].Accepted.Should().Be(accepted, "the lost owner is not tried again");
         peers[ranks[1]].Requests.Should().ContainSingle();
     }
@@ -88,8 +91,8 @@ public sealed class PlacedRouterTest
         const long key = 1;
         int[] ranks = RanksOf(options, key);
         peers[ranks[0]].Behavior = FakePeer.Mode.Reject;
-        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
-        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
 
         peers[ranks[0]].Accepted.Should().BeGreaterThan(0);
         peers[ranks[0]].Requests.Should().BeEmpty();
@@ -112,7 +115,7 @@ public sealed class PlacedRouterTest
         const long key = 1;
         int[] ranks = RanksOf(options, key);
         peers[ranks[0]].Behavior = FakePeer.Mode.CloseFrame;
-        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
 
         peers[ranks[0]].Requests.Should().NotBeEmpty("the owner read the call and closed without processing it");
         peers[ranks[1]].Requests.Should().ContainSingle();
@@ -130,7 +133,7 @@ public sealed class PlacedRouterTest
         const long key = 1;
         int[] ranks = RanksOf(options, key);
         peers[ranks[0]].Behavior = FakePeer.Mode.Drop;
-        Func<Task> call = () => Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Func<Task> call = () => Call(router, key).AsTask().WaitAsync(Timeout);
         (await call.Should().ThrowAsync<IOException>()).Which.GetType().Name.Should().NotBe("UnprocessedRequestException");
 
         peers[ranks[0]].Requests.Should().ContainSingle();
@@ -155,7 +158,7 @@ public sealed class PlacedRouterTest
         await using (GrainsClient grains = GrainsClient.Create(options, ClientCert, Ca))
         {
             PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
-            (await Call(router, 5).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+            (await Call(router, 5).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
         }
 
         peers[0].Accepted.Should().Be(1, "the probe (generated GrainsPeer) and the placed call share the generated connection");
@@ -166,7 +169,7 @@ public sealed class PlacedRouterTest
         BinaryPrimitives.WriteInt32LittleEndian(body, (int)UserOp);
         BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(sizeof(int)), 5);
         await using (var link = new GrainsPeerLink("127.0.0.1", peers[0].Port, ClientCert, TestCertificates.TrustOnly(Ca)))
-            (await link.GrainsPeer.InvokeAsync(options.Epoch, Unit, body).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().NotBeEmpty();
+            (await link.GrainsPeer.InvokeAsync(options.Epoch, Unit, body).AsTask().WaitAsync(Timeout)).Should().NotBeEmpty();
 
         byte[][] requests = [.. peers[0].Requests];
         requests.Should().HaveCount(2);

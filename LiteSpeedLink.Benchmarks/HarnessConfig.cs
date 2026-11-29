@@ -1,5 +1,7 @@
+using BenchmarkDotNet.Columns;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Jobs;
+using Perfolizer.Mathematics.Common;
 
 namespace LiteSpeedLink.Benchmarks;
 
@@ -33,6 +35,20 @@ public static class HarnessConfig
             .WithWarmupCount(10)
             .WithIterationCount(15)
             .WithMemoryRandomization());
+
+    /// <summary>
+    /// El job de <see cref="Instance"/> con <paramref name="launches"/> procesos por fila (cada uno con sus 10 + 15 iteraciones) y columnas
+    /// de mediana e IC 99,9 %: para filas dominadas por E/S externa, donde una perturbacion de segundos en un solo proceso decidiria la fila.
+    /// </summary>
+    public static IConfig WithLaunches(int launches) => ManualConfig
+        .Create(DefaultConfig.Instance)
+        .AddJob(Job.Default
+            .WithAffinity((IntPtr)PerformanceCores)
+            .WithLaunchCount(launches)
+            .WithWarmupCount(10)
+            .WithIterationCount(15)
+            .WithMemoryRandomization())
+        .AddColumn(StatisticColumn.Median, StatisticColumn.CiLower(ConfidenceLevel.L999), StatisticColumn.CiUpper(ConfidenceLevel.L999));
 
     /// <summary>Iteracion rapida. Los tiempos NO son publicables; las asignaciones si.</summary>
     public static IConfig Fast { get; } = ManualConfig
