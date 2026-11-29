@@ -91,6 +91,14 @@ public sealed class RaftNode
     // Solo para el Debug.Assert de reloj monotono.
     long _lastNow;
 
+    /// <summary>
+    /// Pool de los Append y sus respuestas (null = mensajes nuevos). Quien recibe de <see cref="TakeMessages"/> pasa a ser dueno de cada
+    /// mensaje y debe devolverlo al pool cuando ya no lo toque (o soltarlo); un mensaje entregado a <see cref="Step"/> no se retiene.
+    /// </summary>
+    public RaftMessagePool? MessagePool { get; init; }
+
+    RaftMessage NewMessage() => MessagePool?.Rent() ?? new RaftMessage();
+
     /// <param name="random">
     /// Uno propio por nodo, con semilla distinta (p. ej. la semilla de la simulacion combinada con el id): semillas iguales
     /// producen timeouts identicos y votos divididos sin fin.
@@ -628,18 +636,17 @@ public sealed class RaftNode
             EndRecovery(message);
         }
 
-        Send(new RaftMessage
-        {
-            Type = RaftMessageType.AppendResponse,
-            To = message.From,
-            Term = Term,
-            Reject = match < 0,
-            RejectHint = match < 0 ? Log.LastIndex : 0,
-            // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
-            Index = match < 0 ? message.Index : match,
-            Round = message.Round,
-            Incarnation = incarnation,
-        });
+        RaftMessage response = NewMessage();
+        response.Type = RaftMessageType.AppendResponse;
+        response.To = message.From;
+        response.Term = Term;
+        response.Reject = match < 0;
+        response.RejectHint = match < 0 ? Log.LastIndex : 0;
+        // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
+        response.Index = match < 0 ? message.Index : match;
+        response.Round = message.Round;
+        response.Incarnation = incarnation;
+        Send(response);
     }
 
     void HandleSnapshot(RaftMessage message)
@@ -913,17 +920,36 @@ public sealed class RaftNode
         }
 
         Log.TryTerm(next - 1, out long prevTerm);
-        RaftEntry[] entries;
-        // Pares al dia piden el mismo tramo en la misma vuelta: un solo array para todos (nadie modifica Entries).
+        RaftMessage append = NewMessage();
+        // Pares al dia piden el mismo tramo en la misma vuelta: un solo array para todos (nadie modifica Entries). Con pool cada mensaje
+        // lleva su propio array (vuelve al pool con su mensaje), copiado del tramo ya cortado.
         if (shared is not null && sharedNext == next && max == _options.MaxEntriesPerAppend)
         {
-            entries = shared;
+            if (MessagePool is null)
+            {
+                append.Entries = shared;
+            }
+            else
+            {
+                shared.CopyTo(append.OwnEntries(shared.Length), 0);
+            }
         }
         else
         {
             _slice.Clear();
             Log.Slice(next, max, _slice, _options.MaxAppendBytes);
-            entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray();
+            RaftEntry[] entries;
+            if (MessagePool is null)
+            {
+                entries = _slice.Count == 0 ? Array.Empty<RaftEntry>() : _slice.ToArray();
+                append.Entries = entries;
+            }
+            else
+            {
+                entries = append.OwnEntries(_slice.Count);
+                _slice.CopyTo(entries);
+            }
+
             if (max == _options.MaxEntriesPerAppend)
             {
                 shared = entries;
@@ -931,18 +957,15 @@ public sealed class RaftNode
             }
         }
 
-        Send(new RaftMessage
-        {
-            Type = RaftMessageType.Append,
-            To = _voters[peer],
-            Term = Term,
-            LogTerm = prevTerm,
-            Index = next - 1,
-            Entries = entries,
-            Commit = CommitIndex,
-            Round = _round,
-            Incarnation = _fencedIncarnation[peer],
-        });
+        append.Type = RaftMessageType.Append;
+        append.To = _voters[peer];
+        append.Term = Term;
+        append.LogTerm = prevTerm;
+        append.Index = next - 1;
+        append.Commit = CommitIndex;
+        append.Round = _round;
+        append.Incarnation = _fencedIncarnation[peer];
+        Send(append);
     }
 
     // CheckQuorum: el lider (que cuenta como uno) necesita una mayoria que haya confirmado alguna de las ultimas rondas, las

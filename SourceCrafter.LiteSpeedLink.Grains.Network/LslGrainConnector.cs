@@ -192,11 +192,10 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
 {
     [ThreadStatic] static ArrayBufferWriter<byte>? t_head;
 
-    public async ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<TKey> request, ReadOnlyMemory<byte> args, CancellationToken token)
-    {
-        byte[] response = await client.Link(hostIndex).GrainsPeer.InvokeAsync(client.Epoch, unit, Body(request, args.Span), token).ConfigureAwait(false);
-        return GrainWire.ReadResponse(response);
-    }
+    // Una excepcion al abrir la llamada sale sincrona; el router la trata igual que una asincrona (perdida del host).
+    public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<TKey> request, ReadOnlyMemory<byte> args, CancellationToken token) =>
+        PooledMap<byte[], GrainReply>.Run(
+            client.Link(hostIndex).GrainsPeer.InvokeAsync(client.Epoch, unit, Body(request, args.Span), token), static (response, _) => GrainWire.ReadResponse(response));
 
     static byte[] Body(in CallRequest<TKey> request, ReadOnlySpan<byte> args)
     {
@@ -260,7 +259,8 @@ public readonly struct GrainCallSite<TKey, TCodec>
         return pending.IsCompletedSuccessfully ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
     }
 
-    static async ValueTask<TOut> ReadAsync<TOut>(ValueTask<ReadOnlyMemory<byte>> call, RawReader<TOut> read) => read((await call.ConfigureAwait(false)).Span);
+    static ValueTask<TOut> ReadAsync<TOut>(ValueTask<ReadOnlyMemory<byte>> call, RawReader<TOut> read) =>
+        PooledMap<ReadOnlyMemory<byte>, TOut>.Run(call, static (result, reader) => ((RawReader<TOut>)reader!)(result.Span), read);
 }
 
 [EditorBrowsable(EditorBrowsableState.Never)]

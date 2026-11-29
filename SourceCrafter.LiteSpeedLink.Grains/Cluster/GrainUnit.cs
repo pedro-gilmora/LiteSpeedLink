@@ -256,7 +256,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
             Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
-            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers);
+            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers, _host.Messages);
         _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
         return replica;

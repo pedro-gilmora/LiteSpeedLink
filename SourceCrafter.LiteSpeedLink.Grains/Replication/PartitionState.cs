@@ -41,7 +41,7 @@ public sealed class PartitionState<TKey, TCodec>
         if (entry.HasState) _states[entry.Key] = entry.State;
         if (entry.Timestamp > LastTimestamp) LastTimestamp = entry.Timestamp;
 
-        foreach (CallRecord call in entry.Calls)
+        foreach (CallRecord call in entry.Calls.Span)
         {
             var id = (call.ClientId, entry.Key);
             _dedup.TryGetValue(id, out DedupRecord? rec);
@@ -52,6 +52,10 @@ public sealed class PartitionState<TKey, TCodec>
                     throw new InvalidOperationException($"Seq {call.Seq} no supera el ack {call.ClientAck} del cliente {call.ClientId} sin registro.");
                 rec = new DedupRecord();
                 _dedup.Add(id, rec);
+
+                // Recreado por encima del ack (el registro expiro): de (ClientAck, Seq) ya no se sabe el desenlace, asi que su repeticion
+                // responde Expired (OutcomeDropped) y nunca un Ok que callaria un fallo.
+                if (call.Seq - 1 > call.ClientAck) rec.DroppedThrough = call.Seq - 1;
             }
             else if (call.Seq != Math.Max(rec.Applied, call.ClientAck) + 1)
             {
@@ -71,7 +75,7 @@ public sealed class PartitionState<TKey, TCodec>
             if (rec.Outcomes.Count > _maxOutcomes)
             {
                 int excess = rec.Outcomes.Count - _maxOutcomes;
-                rec.DroppedThrough = rec.Outcomes[excess - 1].Seq;
+                rec.DroppedThrough = Math.Max(rec.DroppedThrough, rec.Outcomes[excess - 1].Seq);
                 rec.Outcomes.RemoveRange(0, excess);
             }
         }

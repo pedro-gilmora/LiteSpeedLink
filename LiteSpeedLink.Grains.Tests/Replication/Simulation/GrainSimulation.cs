@@ -471,7 +471,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         var history = _history[entry.Key];
         (_, long count, ulong hash) = history[^1];
         long stampFloor = 0;
-        foreach (CallRecord call in entry.Calls)
+        foreach (CallRecord call in entry.Calls.Span)
         {
             int c = (int)(call.ClientId - ClientBase) - 1;
             if (c is < 0 or >= Clients)
@@ -829,7 +829,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
             // Invariante 5 (resultados estables): un durable o un fallo responde con el desenlace de una ejecucion comprometida del
             // flujo: la primera, o la ultima si una re-ejecucion del limite declarado (ya contada) la sustituyo. El Ok de un input
             // solo acusa recibo. Los fallos dependen del estado: uno publicado antes del commit no casaria con el flujo. Expired (un
-            // [Durable] cuyo resultado se perdio) solo cabe en el limite declarado.
+            // desenlace perdido: un [Durable], o un seq por debajo de un registro recreado) solo cabe en el limite declarado.
             if (durable || failed || expired)
             {
                 bool found = _records.TryGetValue((client.Index, reply.Key, reply.Seq), out Outcome stored);
@@ -839,9 +839,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
                         + $"{reply.Status} {Convert.ToHexString(reply.Result.Span)}, the stream holds "
                         + (found ? $"{stored.Failed} {Convert.ToHexString(stored.Result.Span)}" : "nothing");
 
-                    // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima. Expired solo
-                    // para un [Durable] y siempre sin resultado.
-                    if (!found || (expired && (!durable || !reply.Result.IsEmpty))
+                    // Respuesta sin el resultado de ninguna ejecucion: solo si el par expiro despues de la ultima. Expired siempre sin
+                    // resultado: un [Durable], o cualquier seq por debajo del registro recreado por encima del ack (spec §8).
+                    if (!found || (expired && !reply.Result.IsEmpty)
                         || !ExpiredSince(client.Index, reply.Key, stored.LastAppliedAt))
                     {
                         _sim.Fail(evidence);

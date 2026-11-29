@@ -8,17 +8,19 @@ public static class Varint
 {
     const int MaxVarintBytes = 10;
 
-    public static void Write(IBufferWriter<byte> writer, ulong value)
+    public static void Write(IBufferWriter<byte> writer, ulong value) => writer.Advance(Write(writer.GetSpan(MaxVarintBytes), value));
+
+    // Escribe en destination (hasta 10 bytes) y devuelve los bytes usados.
+    public static int Write(Span<byte> destination, ulong value)
     {
-        Span<byte> span = writer.GetSpan(MaxVarintBytes);
         int n = 0;
         while (value >= 0x80)
         {
-            span[n++] = (byte)(value | 0x80);
+            destination[n++] = (byte)(value | 0x80);
             value >>= 7;
         }
-        span[n++] = (byte)value;
-        writer.Advance(n);
+        destination[n++] = (byte)value;
+        return n;
     }
 
     public static ulong Read(ref ReadOnlySpan<byte> source)

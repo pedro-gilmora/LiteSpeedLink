@@ -55,4 +55,76 @@ public sealed class RaftMessage
     public long Incarnation { get; set; }
 
     public RaftSnapshot? Snapshot { get; set; }
+
+    // Array de Entries propio de un mensaje del pool: el siguiente uso con la misma longitud lo reutiliza (lo vacia Reset).
+    RaftEntry[]? _owned;
+
+    // Entries de count elementos propio de este mensaje (asignado si la longitud cambia), para rellenar antes de enviar o al leer.
+    internal RaftEntry[] OwnEntries(int count)
+    {
+        if (count == 0)
+        {
+            _entries = Array.Empty<RaftEntry>();
+            return _entries;
+        }
+
+        if (_owned is null || _owned.Length != count)
+        {
+            _owned = new RaftEntry[count];
+        }
+
+        return _entries = _owned;
+    }
+
+    // Al volver al pool: ningun campo del uso anterior sobrevive y los datos de los entries no quedan retenidos.
+    internal void Reset()
+    {
+        Type = default;
+        From = To = 0;
+        Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = 0;
+        Reject = false;
+        Snapshot = null;
+        _entries = Array.Empty<RaftEntry>();
+        if (_owned is not null)
+        {
+            Array.Clear(_owned);
+        }
+    }
+}
+
+/// <summary>
+/// Mensajes reutilizados en un host: los Append y sus respuestas salen del pool (<see cref="RaftNode.MessagePool"/>), el pump los
+/// devuelve tras serializarlos y la replica devuelve los recibidos tras <see cref="RaftNode.Step"/>. Un mensaje tiene un solo dueno:
+/// tras <see cref="Return"/> nadie lo vuelve a tocar. Thread-safe.
+/// </summary>
+public sealed class RaftMessagePool
+{
+    // Tope de mensajes retenidos: los que sobran van al GC.
+    public const int MaxRetained = 4096;
+
+    readonly System.Collections.Concurrent.ConcurrentQueue<RaftMessage> _free = new();
+    int _count;
+
+    public RaftMessage Rent()
+    {
+        if (_free.TryDequeue(out RaftMessage? message))
+        {
+            Interlocked.Decrement(ref _count);
+            return message;
+        }
+
+        return new RaftMessage();
+    }
+
+    public void Return(RaftMessage message)
+    {
+        message.Reset();
+        if (Interlocked.Increment(ref _count) > MaxRetained)
+        {
+            Interlocked.Decrement(ref _count);
+            return;
+        }
+
+        _free.Enqueue(message);
+    }
 }

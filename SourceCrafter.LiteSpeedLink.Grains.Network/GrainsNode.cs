@@ -301,10 +301,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
             ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
             ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, default);
-            return pending.IsCompletedSuccessfully ? new ValueTask<byte[]>(Encode(pending.Result)) : AwaitAsync(pending);
+            return PooledMap<GrainReply, byte[]>.Run(pending, static (reply, _) => Encode(reply));
         }
-
-        static async ValueTask<byte[]> AwaitAsync(ValueTask<GrainReply> pending) => Encode(await pending.ConfigureAwait(false));
 
         [ThreadStatic] static ArrayBufferWriter<byte>? t_reply;
 

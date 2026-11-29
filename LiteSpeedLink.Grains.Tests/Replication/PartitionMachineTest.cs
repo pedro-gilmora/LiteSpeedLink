@@ -255,7 +255,7 @@ public class PartitionMachineTest
         var entry = KeyEntryCodec<long, LongCodec>.Read(proposed[0].Data);
         entry.Key.Should().Be(2);
         entry.State.ToArray().Should().Equal(22);
-        entry.Calls.Select(call => call.Seq).Should().Equal(1, 2);
+        entry.Calls.ToArray().Select(call => call.Seq).Should().Equal(1, 2);
 
         c.Drain(l);
         c.Run(500);

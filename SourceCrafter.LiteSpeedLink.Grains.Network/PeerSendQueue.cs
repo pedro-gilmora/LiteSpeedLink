@@ -11,7 +11,7 @@ public readonly record struct PeerSendStats(long Sent, long Dropped, long Failed
 
 /// <summary>
 /// Envio a un par: una cola propia y un solo Deliver en vuelo, asi un par lento o caido no frena a los demas ni al commit (el pump
-/// solo encola). La cola copia cada trama (el pump reutiliza su buffer) y guarda como mucho <see cref="Capacity"/> tramas y
+/// solo encola). La cola copia cada trama (el pump reutiliza su buffer; la copia va a un array ya entregado de la misma longitud si lo hay) y guarda como mucho <see cref="Capacity"/> tramas y
 /// <see cref="MaxQueuedBytes"/> bytes: llena, se tiran las mas viejas (Raft reintenta). Cada Deliver lleva las tramas acumuladas (hasta
 /// ~<see cref="MaxBatchBytes"/>) y vence en <see cref="SendTimeoutMs"/>.
 /// <para>
@@ -75,7 +75,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
             return;
         }
 
-        byte[] copy = frame.ToArray();
+        byte[] copy = Rent(frame.Length);
+        frame.CopyTo(copy);
         lock (_frames)
         {
             if (_closed) return;
@@ -162,6 +163,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     void Finish(Exception? error, bool synchronous)
     {
         int count = _sendFrames.Length;
+        // Entregadas: LSL ya las serializo, asi que vuelven al repuesto. Tras un fallo o plazo no se reutilizan (pueden seguir en uso).
+        if (error is null) Return(_sendFrames);
         Array.Clear(_sendFrames);
         bool timedOut = error is TimeoutException;
         if (!_timeout.TryReset())
@@ -221,6 +224,53 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    // Repuesto de tramas ya entregadas, por longitud exacta (Deliver serializa el array entero, asi que no vale uno mayor). En regimen las
+    // tramas de un par repiten tamano (mismo Append, misma respuesta), asi que la copia de Enqueue no asigna. Pocas y pequenas.
+    const int SpareSlots = 16;
+    const int MaxSpareBytes = 64 * 1024;
+    readonly byte[]?[] _spare = new byte[SpareSlots][];
+    int _spareNext;
+
+    byte[] Rent(int length)
+    {
+        if (length <= MaxSpareBytes)
+        {
+            lock (_spare)
+            {
+                for (int i = 0; i < _spare.Length; i++)
+                {
+                    if (_spare[i] is { } spare && spare.Length == length)
+                    {
+                        _spare[i] = null;
+                        return spare;
+                    }
+                }
+            }
+        }
+
+        return new byte[length];
+    }
+
+    void Return(byte[][] frames)
+    {
+        lock (_spare)
+        {
+            foreach (byte[] frame in frames)
+            {
+                if (frame.Length > MaxSpareBytes) continue;
+
+                int slot = Array.IndexOf(_spare, null);
+                if (slot < 0)
+                {
+                    slot = _spareNext;
+                    _spareNext = (_spareNext + 1) % SpareSlots;
+                }
+
+                _spare[slot] = frame;
+            }
         }
     }
 }

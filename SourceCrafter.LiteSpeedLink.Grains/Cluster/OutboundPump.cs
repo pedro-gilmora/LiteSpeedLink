@@ -1,7 +1,9 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 
 using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
 
 namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 
@@ -33,14 +35,15 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
     readonly IRaftTransport _transport;
     readonly int _self;
     readonly Action<Exception> _onFault;
+    // Los mensajes enviados vuelven aqui al acabar su ciclo (ya serializados); null = se sueltan.
+    readonly RaftMessagePool? _messages;
     readonly ConcurrentQueue<Outgoing> _queue = new();
 
     // Solo desde el ciclo en curso.
     readonly List<RaftEnvelope>[] _byPeer;
     readonly List<int> _peers = new();
-    // Sobres del par en curso (sin contador) y la trama que se envia.
+    // Trama del par en curso: hueco del contador y sobres.
     ArrayBufferWriter<byte> _items = new();
-    ArrayBufferWriter<byte> _writer = new();
 
     readonly TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -51,7 +54,7 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
     long _messagesSent;
     long _sendFailures;
 
-    public OutboundPump(IRaftStateStore store, IRaftTransport transport, int selfIndex, int hostCount, Action<Exception> onFault)
+    public OutboundPump(IRaftStateStore store, IRaftTransport transport, int selfIndex, int hostCount, Action<Exception> onFault, RaftMessagePool? messages = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(transport);
@@ -62,6 +65,7 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
         _transport = transport;
         _self = selfIndex;
         _onFault = onFault;
+        _messages = messages;
         _byPeer = new List<RaftEnvelope>[hostCount];
         for (int i = 0; i < hostCount; i++)
         {
@@ -173,18 +177,18 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
             foreach (int peer in _peers)
             {
                 List<RaftEnvelope> bucket = _byPeer[peer];
-                _items.ResetWrittenCount();
+                StartFrame();
                 int count = 0;
                 for (int i = 0; i < bucket.Count; i++)
                 {
                     int mark = _items.WrittenCount;
                     RaftWire.WriteEnvelope(_items, bucket[i]);
-                    if (count > 0 && _items.WrittenCount > MaxFrameBytes)
+                    if (count > 0 && _items.WrittenCount - CountReserve > MaxFrameBytes)
                     {
                         // Este sobre no cabe: sale la trama con los anteriores y el pasa al principio de la siguiente.
                         await SendFrameAsync(peer, count, mark).ConfigureAwait(false);
                         byte[] tail = _items.WrittenSpan[mark..].ToArray();
-                        _items.ResetWrittenCount();
+                        StartFrame();
                         _items.Write(tail);
                         count = 0;
                     }
@@ -194,28 +198,49 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
 
                 await SendFrameAsync(peer, count, _items.WrittenCount).ConfigureAwait(false);
                 if (_items.Capacity > MaxRetainedFrameBytes) _items = new ArrayBufferWriter<byte>();
-                if (_writer.Capacity > MaxRetainedFrameBytes) _writer = new ArrayBufferWriter<byte>();
             }
         }
         finally
         {
             foreach (int peer in _peers)
             {
-                _byPeer[peer].Clear();
+                List<RaftEnvelope> bucket = _byPeer[peer];
+                if (_messages is not null)
+                {
+                    foreach (RaftEnvelope envelope in bucket)
+                    {
+                        _messages.Return(envelope.Message);
+                    }
+                }
+
+                bucket.Clear();
             }
 
             _peers.Clear();
         }
     }
 
-    // Trama con los count primeros sobres de _items (sus length primeros bytes).
+    // Hueco para el contador (varint de 32 bits, hasta 5 bytes) delante de los sobres: la trama sale de _items sin copiarla a otro buffer.
+    const int CountReserve = 5;
+
+    void StartFrame()
+    {
+        _items.ResetWrittenCount();
+        _items.GetSpan(CountReserve);
+        _items.Advance(CountReserve);
+    }
+
+    // Trama con los count primeros sobres de _items (hasta el byte length): el contador se escribe pegado a ellos, al final del hueco.
     async ValueTask SendFrameAsync(int peer, int count, int length)
     {
-        _writer.ResetWrittenCount();
-        RaftWire.WriteFrame(_writer, count, _items.WrittenSpan[..length]);
+        Span<byte> prefix = stackalloc byte[CountReserve];
+        int size = Varint.Write(prefix, (ulong)count);
+        Memory<byte> written = MemoryMarshal.AsMemory(_items.WrittenMemory);
+        prefix[..size].CopyTo(written.Span[(CountReserve - size)..]);
+        ReadOnlyMemory<byte> frame = written[(CountReserve - size)..length];
         try
         {
-            await _transport.SendAsync(peer, _writer.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+            await _transport.SendAsync(peer, frame, CancellationToken.None).ConfigureAwait(false);
             Interlocked.Increment(ref _framesSent);
             Interlocked.Add(ref _messagesSent, count);
         }

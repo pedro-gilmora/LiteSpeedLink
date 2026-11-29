@@ -20,7 +20,8 @@ public static class RaftWire
         }
     }
 
-    // Un sobre sin el contador del lote: el pump los acumula y parte el lote de un par en tramas de tamano acotado (WriteFrame).
+    // Un sobre sin el contador del lote: el pump los acumula tras un hueco para el contador y parte el lote de un par en tramas de tamano
+    // acotado (mismo formato que WriteBatch).
     internal static void WriteEnvelope(IBufferWriter<byte> writer, in RaftEnvelope envelope)
     {
         GrainWire.WriteLong(writer, envelope.Unit);
@@ -28,15 +29,8 @@ public static class RaftWire
         WriteMessage(writer, envelope.Message);
     }
 
-    // Lote con count sobres ya escritos con WriteEnvelope: mismo formato que WriteBatch.
-    internal static void WriteFrame(IBufferWriter<byte> writer, int count, ReadOnlySpan<byte> envelopes)
-    {
-        Varint.Write(writer, (ulong)count);
-        envelopes.CopyTo(writer.GetSpan(envelopes.Length));
-        writer.Advance(envelopes.Length);
-    }
-
-    public static void ReadBatch(ReadOnlyMemory<byte> data, List<RaftEnvelope> into)
+    // pool: de donde salen los mensajes leidos (null = nuevos); el llamador los devuelve cuando ya no los toque.
+    public static void ReadBatch(ReadOnlyMemory<byte> data, List<RaftEnvelope> into, RaftMessagePool? pool = null)
     {
         into.Clear();
         try
@@ -47,7 +41,7 @@ public static class RaftWire
             {
                 int unit = GrainWire.ReadInt(ref source);
                 int partition = GrainWire.ReadInt(ref source);
-                into.Add(new RaftEnvelope(unit, partition, ReadMessage(ref source)));
+                into.Add(new RaftEnvelope(unit, partition, ReadMessage(ref source, pool)));
             }
             if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras el lote.");
         }
@@ -91,12 +85,13 @@ public static class RaftWire
         Varint.WriteBytes(writer, snapshot.Data.Span);
     }
 
-    public static RaftMessage ReadMessage(ref ReadOnlySpan<byte> source)
+    public static RaftMessage ReadMessage(ref ReadOnlySpan<byte> source, RaftMessagePool? pool = null)
     {
         byte type = Varint.ReadByte(ref source);
         if (type > (byte)RaftMessageType.TimeoutNow) throw new InvalidDataException("Tipo de mensaje Raft invalido.");
 
-        var message = new RaftMessage { Type = (RaftMessageType)type };
+        RaftMessage message = pool?.Rent() ?? new RaftMessage();
+        message.Type = (RaftMessageType)type;
         message.From = GrainWire.ReadInt(ref source);
         message.To = GrainWire.ReadInt(ref source);
         message.Term = GrainWire.ReadLong(ref source);
@@ -108,16 +103,48 @@ public static class RaftWire
         ulong rawCount = Varint.Read(ref source);
         if (rawCount > (ulong)source.Length / 4) throw new InvalidDataException("Numero de entradas fuera de rango.");
         int count = (int)rawCount;
-        var entries = count == 0 ? Array.Empty<RaftEntry>() : new RaftEntry[count];
+        RaftEntry[] entries = message.OwnEntries(count);
+
+        // Los datos de todos los entries van a un solo array (dos pasadas): una asignacion por mensaje, no por entry. Copia a proposito:
+        // apuntar a la trama haria que el log retuviera la trama entera (hasta ~4 MB, de muchas particiones) hasta compactar.
+        byte[]? block = null;
+        if (count > 1)
+        {
+            ReadOnlySpan<byte> scan = source;
+            long total = 0;
+            for (int i = 0; i < count; i++)
+            {
+                GrainWire.ReadLong(ref scan);
+                GrainWire.ReadLong(ref scan);
+                Varint.ReadByte(ref scan);
+                total += Varint.ReadBytes(ref scan).Length;
+            }
+
+            block = total == 0 ? null : new byte[total];
+        }
+
+        int offset = 0;
         for (int i = 0; i < count; i++)
         {
             long term = GrainWire.ReadLong(ref source);
             long index = GrainWire.ReadLong(ref source);
             byte kind = Varint.ReadByte(ref source);
             if (kind > (byte)RaftEntryKind.Noop) throw new InvalidDataException("Tipo de entrada Raft invalido.");
-            entries[i] = new RaftEntry(term, index, (RaftEntryKind)kind, CopyBytes(ref source));
+            ReadOnlyMemory<byte> data;
+            if (block is null)
+            {
+                data = CopyBytes(ref source);
+            }
+            else
+            {
+                ReadOnlySpan<byte> bytes = Varint.ReadBytes(ref source);
+                bytes.CopyTo(block.AsSpan(offset));
+                data = bytes.IsEmpty ? default : block.AsMemory(offset, bytes.Length);
+                offset += bytes.Length;
+            }
+
+            entries[i] = new RaftEntry(term, index, (RaftEntryKind)kind, data);
         }
-        message.Entries = entries;
 
         message.Commit = GrainWire.ReadLong(ref source);
         message.Reject = ReadBool(ref source);

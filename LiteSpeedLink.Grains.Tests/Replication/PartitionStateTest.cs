@@ -97,11 +97,11 @@ public class PartitionStateTest
         decoded.Key.Should().Be(entry.Key);
         decoded.HasState.Should().BeTrue();
         decoded.State.ToArray().Should().Equal(entry.State.ToArray());
-        decoded.Calls.Should().HaveCount(entry.Calls.Length);
+        decoded.Calls.Length.Should().Be(entry.Calls.Length);
         for (int i = 0; i < entry.Calls.Length; i++)
         {
-            CallRecord expected = entry.Calls[i];
-            CallRecord actual = decoded.Calls[i];
+            CallRecord expected = entry.Calls.Span[i];
+            CallRecord actual = decoded.Calls.Span[i];
             actual.ClientId.Should().Be(expected.ClientId);
             actual.Seq.Should().Be(expected.Seq);
             actual.ClientAck.Should().Be(expected.ClientAck);
@@ -177,6 +177,22 @@ public class PartitionStateTest
         state.Apply(Entry(600_002, 5, Call(1, 6, ack: 5)));
 
         state.Watermark(1, 5).Should().Be(6);
+    }
+
+    // Registro recreado por encima del ack tras expirar: de los seqs entre el ack y el primero aplicado no se sabe el desenlace.
+    [Fact]
+    public void RecreatedAboveTheAckMarksTheGapAsDropped()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        for (long seq = 1; seq <= 7; seq++) state.Apply(Entry(0, 5, Call(1, seq, failed: seq == 6, result: [6])));
+        state.Apply(Entry(600_001, 5, Call(2, 1)));
+
+        state.Apply(Entry(600_002, 5, Call(1, 8, ack: 5)));
+
+        state.OutcomeDropped(1, 5, 6).Should().BeTrue();
+        state.OutcomeDropped(1, 5, 7).Should().BeTrue();
+        state.OutcomeDropped(1, 5, 8).Should().BeFalse();
+        state.OutcomeDropped(2, 5, 1).Should().BeFalse();
     }
 
     // Cliente que nunca hace ack: la lista de resultados queda en MaxStoredOutcomes tirando los mas viejos, y el snapshot conserva

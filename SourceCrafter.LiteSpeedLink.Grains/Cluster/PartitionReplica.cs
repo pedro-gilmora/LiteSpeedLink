@@ -70,6 +70,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // Plazos del host (null: quien construye la replica hace Tick por su cuenta, como los tests). _wakeAt es el plazo armado en ellos
     // (long.MaxValue = ninguno): lo baja el executor al armar uno anterior y lo devuelve a MaxValue el timer al vencer.
     readonly ReplicaTimers? _timers;
+
+    // Pool de los mensajes del host: los recibidos (Deliver) vuelven a el tras Step. null = sin pool (los tests que entregan objetos).
+    readonly RaftMessagePool? _messagePool;
     long _wakeAt = long.MaxValue;
 
     // Votantes en orden de rango de colocacion: el rango de esta replica entre los que quedan al perder el lider (LeaderUnreachable).
@@ -85,7 +88,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
         IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null,
-        ReplicaTimers? timers = null)
+        ReplicaTimers? timers = null, RaftMessagePool? messages = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
@@ -99,7 +102,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         {
             incarnation = store.NextIncarnation();
         }
-        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, new RaftLog(), _clock(), incarnation);
+        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, new RaftLog(), _clock(), incarnation) { MessagePool = messages };
+        _messagePool = messages;
         _voters = [.. voters];
         _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
@@ -406,6 +410,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
             long now = _clock();
             _node.Step(message, now);
+            _messagePool?.Return(message);
             Drain(now);
         }
 

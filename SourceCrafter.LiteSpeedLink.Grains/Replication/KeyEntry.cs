@@ -1,11 +1,12 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 
 namespace SourceCrafter.LiteSpeedLink.Replication;
 
 // Flags en el byte de formato: bit 0 durable, bit 1 fallido. Result solo viaja si Durable || Failed.
 public readonly record struct CallRecord(ulong ClientId, long Seq, long ClientAck, bool Durable, bool Failed, ReadOnlyMemory<byte> Result);
 
-public readonly record struct KeyEntry<TKey>(long Timestamp, TKey Key, bool HasState, ReadOnlyMemory<byte> State, CallRecord[] Calls);
+public readonly record struct KeyEntry<TKey>(long Timestamp, TKey Key, bool HasState, ReadOnlyMemory<byte> State, ReadOnlyMemory<CallRecord> Calls);
 
 public static class KeyEntryCodec<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
@@ -14,7 +15,7 @@ public static class KeyEntryCodec<TKey, TCodec>
     const byte FormatTag = 1;
 
     public static void Write(IBufferWriter<byte> writer, in KeyEntry<TKey> entry)
-        => Write(writer, entry.Timestamp, entry.Key, entry.HasState, entry.State, entry.Calls);
+        => Write(writer, entry.Timestamp, entry.Key, entry.HasState, entry.State, entry.Calls.Span);
 
     // Sin KeyEntry: el lider escribe las llamadas del lote desde su lista, sin copiarlas a un array.
     public static void Write(IBufferWriter<byte> writer, long timestamp, TKey key, bool hasState, ReadOnlyMemory<byte> state, ReadOnlySpan<CallRecord> calls)
@@ -41,6 +42,18 @@ public static class KeyEntryCodec<TKey, TCodec>
 
     public static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data)
     {
+        CallRecord[]? calls = null;
+        return Read(data, ref calls, exact: true);
+    }
+
+    /// <summary>
+    /// Como <see cref="Read(ReadOnlyMemory{byte})"/>, pero las llamadas van en <paramref name="scratch"/> (crece si no caben): el
+    /// <see cref="KeyEntry{TKey}.Calls"/> devuelto solo vale hasta la siguiente lectura con el mismo scratch.
+    /// </summary>
+    public static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data, ref CallRecord[]? scratch) => Read(data, ref scratch, exact: false);
+
+    static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data, ref CallRecord[]? scratch, bool exact)
+    {
         ReadOnlySpan<byte> source = data.Span;
         if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de entrada desconocido.");
 
@@ -50,12 +63,15 @@ public static class KeyEntryCodec<TKey, TCodec>
         if (hasStateByte > 1) throw new InvalidDataException("Byte de estado invalido.");
         bool hasState = hasStateByte == 1;
 
-        // Copias a proposito: el estado y los resultados aplicados viven mas que el entry, y apuntar al buffer del log impediria
-        // liberar los entries compactados.
-        ReadOnlyMemory<byte> state = hasState ? Varint.ReadBytes(ref source).ToArray() : default;
+        ReadOnlyMemory<byte> state = hasState ? Keep(data, ref source) : default;
 
         int count = Varint.ReadCount(ref source);
-        var calls = new CallRecord[count];
+        if (scratch is null || scratch.Length < count || (exact && scratch.Length != count))
+        {
+            scratch = new CallRecord[exact ? count : Math.Max(count, 4)];
+        }
+
+        CallRecord[] calls = scratch;
         for (int i = 0; i < count; i++)
         {
             ulong clientId = Varint.ReadFixed64(ref source);
@@ -67,11 +83,29 @@ public static class KeyEntryCodec<TKey, TCodec>
             if (flags > 3) throw new InvalidDataException("Flags de llamada invalidos.");
             bool durable = (flags & 1) != 0;
             bool failed = (flags & 2) != 0;
-            ReadOnlyMemory<byte> result = durable || failed ? Varint.ReadBytes(ref source).ToArray() : default;
+            ReadOnlyMemory<byte> result = durable || failed ? Keep(data, ref source) : default;
             calls[i] = new CallRecord(clientId, seq, clientAck, durable, failed, result);
         }
 
         if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras la entrada.");
-        return new KeyEntry<TKey>(timestamp, key, hasState, state, calls);
+        return new KeyEntry<TKey>(timestamp, key, hasState, state, calls.AsMemory(0, count));
+    }
+
+    // El estado y los resultados aplicados viven mas que el entry. Si el entry es un array propio (el del lider, o el de un seguidor que
+    // recibio un solo entry) y no mucho mayor que el valor, se apunta a el: retener el entry cuesta como mucho el valor mas 64 bytes. Si no
+    // (bloque de varios entries de una trama, o un entry con mucho mas que el valor), se copia: retendria el resto hasta que el valor cambie.
+    static ReadOnlyMemory<byte> Keep(ReadOnlyMemory<byte> data, ref ReadOnlySpan<byte> source)
+    {
+        ReadOnlySpan<byte> value = Varint.ReadBytes(ref source);
+        if (value.IsEmpty) return default;
+
+        if (MemoryMarshal.TryGetArray(data, out ArraySegment<byte> segment) && segment.Offset == 0 && segment.Count == segment.Array!.Length
+            && data.Length <= 2 * value.Length + 64)
+        {
+            int offset = data.Length - source.Length - value.Length;
+            return data.Slice(offset, value.Length);
+        }
+
+        return value.ToArray();
     }
 }

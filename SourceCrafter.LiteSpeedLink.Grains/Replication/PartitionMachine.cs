@@ -55,6 +55,9 @@ public sealed class PartitionMachine<TKey, TCodec>
     readonly List<RaftEntry> _committed = new();
     readonly ArrayBufferWriter<byte> _writer = new();
 
+    // Llamadas del entry que se aplica (KeyEntryCodec.Read con scratch): sin un array por entry aplicado.
+    CallRecord[]? _callScratch;
+
     long _nextTicket;
     bool _leading;
     long _term;
@@ -419,7 +422,20 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     void Apply(ReadOnlyMemory<byte> data)
     {
-        KeyEntry<TKey> entry = KeyEntryCodec<TKey, TCodec>.Read(data);
+        KeyEntry<TKey> entry = KeyEntryCodec<TKey, TCodec>.Read(data, ref _callScratch);
+        try
+        {
+            ApplyCalls(in entry);
+        }
+        finally
+        {
+            // Sin retener resultados de entries ya aplicados en el scratch.
+            _callScratch.AsSpan(0, entry.Calls.Length).Clear();
+        }
+    }
+
+    void ApplyCalls(in KeyEntry<TKey> entry)
+    {
         State.Apply(in entry);
 
         // Solo el lider listo tiene pares: todo lo de terminos anteriores ya estaba aplicado al pasar la lectura por lease.
@@ -428,7 +444,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             return;
         }
 
-        foreach (CallRecord call in entry.Calls)
+        foreach (CallRecord call in entry.Calls.Span)
         {
             var id = (call.ClientId, entry.Key);
             ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, id);

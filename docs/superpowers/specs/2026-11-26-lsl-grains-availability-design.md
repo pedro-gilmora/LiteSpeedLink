@@ -368,10 +368,10 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 - **Dedup retention**: a `(client, key)` dedup record expires once `DedupRetentionMs` of log time pass without a new call record for
   that pair (default 10 min). Log time is the leaders' entry timestamps, not wall clocks. Expiry happens at the next sweep, and sweeps
   run every `DedupRetentionMs / 4` of log time, so a record lives up to about `1.25 × DedupRetentionMs`. A replay older than that is
-  no longer deduplicated: it is applied again, or a `[Durable]` replay gets its reply without the stored result. The confirmation
-  rule (6.6) keeps a live client clear of it, unless the client is cut off from every ready leader for longer than the retention.
-  Before the generated client (P2c) deserializes a `[Durable]` result, that case needs a distinguishable signal: a `stored` flag on
-  the admission or a dedicated status.
+  no longer deduplicated: it is applied again, or it answers `Expired` (never an empty `Ok`): a `[Durable]` replay whose stored
+  result is gone, and any replay of a seq between the client's ack and the first seq of a pair record recreated above it (its
+  outcome is unknown; an `Ok` there could hide a failure). The confirmation rule (6.6) keeps a live client clear of it, unless the
+  client is cut off from every ready leader for longer than the retention.
 - **Clocks**: lease safety assumes monotonic clock rates drift by less than `MaxDrift` (for example 1%). Wall-clock
   synchronization is not required.
 - **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).

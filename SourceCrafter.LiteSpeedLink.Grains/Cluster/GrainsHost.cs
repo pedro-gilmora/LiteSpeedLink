@@ -52,7 +52,7 @@ public sealed class GrainsHost : IAsyncDisposable
         Store = store;
         _transport = transport;
         Clock = clock;
-        Pump = new OutboundPump(store, transport, selfIndex, topology.Count, FailStop);
+        Pump = new OutboundPump(store, transport, selfIndex, topology.Count, FailStop, Messages);
     }
 
     public GrainTopology Topology { get; }
@@ -98,6 +98,9 @@ public sealed class GrainsHost : IAsyncDisposable
     internal IRaftStateStore Store { get; }
 
     internal OutboundPump Pump { get; }
+
+    // Append y respuestas reutilizados: el pump devuelve los enviados, la replica los recibidos tras Step y la entrada los descartados.
+    internal RaftMessagePool Messages { get; } = new();
 
     /// <summary>Plazos de las replicas de este host (diagnostico: <see cref="ReplicaTimers.Wakeups"/>).</summary>
     public ReplicaTimers Timers { get; } = new();
@@ -260,7 +263,7 @@ public sealed class GrainsHost : IAsyncDisposable
         {
             try
             {
-                RaftWire.ReadBatch(frame, envelopes);
+                RaftWire.ReadBatch(frame, envelopes, Messages);
             }
             catch (Exception)
             {
@@ -276,6 +279,7 @@ public sealed class GrainsHost : IAsyncDisposable
                     || !_units.TryGetValue(envelope.Unit, out IGrainUnitRuntime? unit) || !unit.Deliver(envelope.Partition, from + 1, envelope.Message))
                 {
                     Interlocked.Increment(ref _droppedMessages);
+                    Messages.Return(envelope.Message);
                 }
             }
         }
