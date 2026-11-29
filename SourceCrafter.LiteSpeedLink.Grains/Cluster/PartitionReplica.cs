@@ -25,7 +25,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// queda inutil (el host la reconstruye como learner).</item>
 /// </list>
 /// </summary>
-public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStagedStateSource<TKey>, IAsyncDisposable
+public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStagedStateSource<TKey>, IAsyncDisposable, IDeadlineTarget
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
     where TStateCodec : struct, IStateCodec<TState>
@@ -60,15 +60,22 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     int _tickPosted;
     int _disposing;
 
+    // Plazos del host (null: quien construye la replica hace Tick por su cuenta, como los tests). _wakeAt es el plazo armado en ellos
+    // (long.MaxValue = ninguno): lo baja el executor al armar uno anterior y lo devuelve a MaxValue el timer al vencer.
+    readonly ReplicaTimers? _timers;
+    long _wakeAt = long.MaxValue;
+
     // Instantanea del lider para otros hilos: este nodo si lidera, si no el lider conocido (0 = desconocido o replica caida).
     volatile int _leader;
     volatile bool _recovering;
 
     // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
     // random: fuente de los timeouts de eleccion del nodo (con semilla, reproducible); null = new Random().
+    // timers: plazos del host; la replica se despierta sola en su siguiente plazo (latido, eleccion, aparcado). null = Tick externo.
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
-        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null)
+        IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null,
+        ReplicaTimers? timers = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
@@ -88,6 +95,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _inboxWork = new InboxWork(this);
         _tickWork = new TickWork(this);
         _executor = new SerialExecutor(AfterBatch, OnFault);
+        _timers = timers;
+        Arm();
     }
 
     public int Unit { get; }
@@ -241,6 +250,43 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _machine.Flush(now);
         Drain(now);
         StartReady();
+        Arm();
+    }
+
+    // En el executor (o en el constructor), tras cada lote: arma el plazo mas cercano del nodo y la maquina si adelanta al armado. Un
+    // plazo que se aleja no se toca: el armado vence antes, el Tick no hace nada y este mismo paso arma el nuevo.
+    void Arm()
+    {
+        if (_timers is null)
+        {
+            return;
+        }
+
+        long deadline = Math.Min(_node.NextDeadline, _machine.NextDeadline);
+        long armed = Volatile.Read(ref _wakeAt);
+        while (deadline < armed)
+        {
+            long seen = Interlocked.CompareExchange(ref _wakeAt, deadline, armed);
+            if (seen == armed)
+            {
+                _timers.Schedule(this, deadline);
+                return;
+            }
+
+            armed = seen;
+        }
+    }
+
+    // Desde el timer del host. Solo despierta si el plazo sigue siendo el armado (uno anterior lo supero: su entrada ya vencio o vencera).
+    bool IDeadlineTarget.Due(long deadline)
+    {
+        if (Interlocked.CompareExchange(ref _wakeAt, long.MaxValue, deadline) != deadline)
+        {
+            return false;
+        }
+
+        Tick();
+        return true;
     }
 
     void OnTick()

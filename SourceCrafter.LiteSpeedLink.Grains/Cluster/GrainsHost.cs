@@ -5,7 +5,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 
 /// <summary>
 /// Host de grains replicados: sus unidades (particiones perezosas), el transporte Raft, el <see cref="OutboundPump"/> (un commit
-/// del almacen por ciclo y una trama por par) y un timer que hace Tick a cada replica viva.
+/// del almacen por ciclo y una trama por par) y un timer que despierta las replicas con su plazo vencido (<see cref="ReplicaTimers"/>:
+/// latido, eleccion o aparcado; una replica en reposo no gasta nada entre plazos).
 /// <list type="bullet">
 /// <item>Entrada: cada trama se decodifica con <see cref="RaftWire.ReadBatch"/> y cada mensaje va a su replica, creada si este
 /// host es replica de la particion; si no, se descarta. Una trama mal formada se descarta y se cuenta.</item>
@@ -97,6 +98,9 @@ public sealed class GrainsHost : IAsyncDisposable
     internal IRaftStateStore Store { get; }
 
     internal OutboundPump Pump { get; }
+
+    /// <summary>Plazos de las replicas de este host (diagnostico: <see cref="ReplicaTimers.Wakeups"/>).</summary>
+    public ReplicaTimers Timers { get; } = new();
 
     internal Func<long>? Clock { get; }
 
@@ -221,10 +225,7 @@ public sealed class GrainsHost : IAsyncDisposable
             return;
         }
 
-        foreach (IGrainUnitRuntime unit in _unitList)
-        {
-            unit.TickAll();
-        }
+        Timers.Fire(Now());
     }
 
     // Puede llegar desde varios hilos a la vez: la lista de sobres es por hilo.

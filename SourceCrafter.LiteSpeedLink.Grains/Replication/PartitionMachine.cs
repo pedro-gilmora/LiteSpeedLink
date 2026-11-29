@@ -341,6 +341,24 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
     }
 
+    /// <summary>
+    /// Primer instante en que <see cref="Advance"/> tiene trabajo propio sin mensajes ni llamadas: el vencimiento del aparcado mas viejo
+    /// (<see cref="PartitionOptions.GapWaitMs"/>); <see cref="long.MaxValue"/> sin aparcados.
+    /// </summary>
+    public long NextDeadline
+    {
+        get
+        {
+            long next = long.MaxValue;
+            foreach (long id in _parked)
+            {
+                next = Math.Min(next, _tickets[id].ParkedAt + _options.GapWaitMs);
+            }
+
+            return next;
+        }
+    }
+
     public void TakeReleased(List<Admission> into)
     {
         SyncLeadership();

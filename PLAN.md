@@ -1258,7 +1258,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Router: un cerrojo para todo, claves nunca borradas (ponytail); `Failover.Replayed` solo cuenta lo repetido al detectar el cambio. Hecho en P2c2: ventana de sospecha propia (`SuspectMs`) y plazos barridos por el timer (sin CTS por intento).
     - Tope de reconstrucciones fijo (ponytail): backoff o cuarentena.
     - Un solo plazo vencido de una llamada cuenta como perdida del host (repeticion de todas sus particiones). Hecho en P2c2: repeticion por clave ante un plazo vencido; perdida del host solo con perdida de conexion.
-    - Ticks en vacio: ~100k elementos de executor/s por host con 1024 particiones; ticks guiados por plazos (proximo heartbeat o timeout de eleccion).
+    - Ticks en vacio: ~100k elementos de executor/s por host con 1024 particiones; ticks guiados por plazos (proximo heartbeat o timeout de eleccion). Hecho en W1 (item 1): `ReplicaTimers`, una cola de prioridad por host; en vacio, 3 hosts x 1024 particiones vivas pasan de ~220k a ~24k elementos de trabajo/s.
     - Asignaciones por llamada: hecho en P2c2 (revision final): barrido de plazos en el timer del router; en el `Flush` del lider, una copia por clave (la de las llamadas se quito; la de los bytes del entry es la que guarda el log).
   - P2c2, notas:
     - Identidad del par: `fromHostIndex` sale de la identidad mTLS autenticada (certificado -> indice de topologia), nunca del contenido de la trama.

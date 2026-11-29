@@ -5,6 +5,8 @@ using LiteSpeedLink.Benchmarks.Orleans;
 // --check: solo arranca, valida cada fila una vez y sale. --fast: arnes rapido (asignaciones fiables, tiempos no).
 // --failover [runs] [lsl]: tiempo de failover LSL replicado frente a Orleans de 2 silos, por defecto y afinado (mediana; 5 por defecto;
 // lsl: solo LSL). --silo: proceso hijo de --failover.
+// --alloc [calls]: tipos que mas asignan en Lsl_Input (muestreo de GCAllocationTick).
+// --idle [seconds]: cluster replicado de las filas con 1024 particiones vivas y sin carga (elementos de trabajo y CPU por segundo).
 // --probe [rounds]: filas LSL replicadas fuera de BDN (us y B por llamada, mediana; 9 por defecto) para medir antes y despues de un cambio.
 // --parity-failover [runs] [series...]: failover de la paridad A-F (FailoverScenario.Parity.cs); --parity-silo, --parity-lsl-host y
 // --parity-replicated-host: sus procesos hijos. --check-parity: como --check, solo la paridad.
@@ -49,6 +51,18 @@ switch (args.FirstOrDefault())
     case "--parity-failover":
         await FailoverScenario.RunParityAsync(args.Length > 1 && int.TryParse(args[1], out int runs) ? runs : 5, [.. args.Skip(1).Where(a => !int.TryParse(a, out _))]);
         return 0;
+}
+
+if (args.Length > 0 && args[0] == "--alloc")
+{
+    await Probe.AllocAsync(args.Length > 1 ? int.Parse(args[1]) : 50_000);
+    return 0;
+}
+
+if (args.Length > 0 && args[0] == "--idle")
+{
+    await Probe.IdleAsync(args.Length > 1 ? int.Parse(args[1]) : 10);
+    return 0;
 }
 
 if (args.Length > 0 && args[0] == "--probe")

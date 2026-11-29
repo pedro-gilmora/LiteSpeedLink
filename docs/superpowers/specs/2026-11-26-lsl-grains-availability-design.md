@@ -509,8 +509,12 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   touching a partition's `RaftNode`/`PartitionMachine` runs there. Handlers run outside it; their completion is posted back.
   The per-key turn is a per-key FIFO inside the replica: one handler per key at a time, in admission order.
 - **Partitions are created lazily,** on the first client request or the first inbound Raft message from one of the partition's
-  voters (messages from any other host are dropped and counted), and only on their replicas. One host timer (`TickIntervalMs`,
-  default 10) flushes and ticks every live replica.
+  voters (messages from any other host are dropped and counted), and only on their replicas. Ticks are deadline-driven: each
+  replica arms only its nearest deadline (a leader's next heartbeat, a follower's election deadline, the oldest parked call's
+  `GapWaitMs`) in one host-wide priority queue, and one host timer (`TickIntervalMs`, default 10) wakes (flushes and ticks) the
+  replicas whose deadline passed. Messages and calls wake a replica on their own. A deadline that moves later (a follower's
+  election deadline after each heartbeat) is not re-armed: the armed one fires, the tick finds nothing due and arms the new one.
+  Idle, 3 hosts with 1024 live partitions in one process went from ~220k to ~24k thread-pool work items/s (W1).
 - **Host-side args ownership:** `PartitionReplica.InvokeAsync`/`GrainUnit.InvokeAsync` borrow `args` only until the returned
   task completes. The task can complete while the handler still runs (caller cancel, fence on a term change, replica fault or
   dispose), so the replica copies `args` once at admission when the call will run (`Execute` or `Parked`); admissions that

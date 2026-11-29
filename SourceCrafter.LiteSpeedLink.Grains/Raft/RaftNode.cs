@@ -269,6 +269,12 @@ public sealed class RaftNode
         return i == _self ? Log.LastIndex : _match[i];
     }
 
+    /// <summary>
+    /// Primer instante en que <see cref="Tick"/> tiene trabajo: el siguiente latido del lider o el plazo de eleccion del resto. Un Tick
+    /// anterior no cambia nada; un Step o un Propose pueden moverlo (hay que volver a leerlo tras cada drenaje).
+    /// </summary>
+    public long NextDeadline => Role == RaftRole.Leader ? _nextHeartbeat : _electionDeadline;
+
     public void Tick(long now)
     {
         AssertMonotonic(now);

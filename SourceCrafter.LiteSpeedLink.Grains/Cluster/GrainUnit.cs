@@ -14,8 +14,6 @@ internal interface IGrainUnitRuntime
 
     bool Deliver(int partition, int fromNodeId, RaftMessage message);
 
-    void TickAll();
-
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
 }
@@ -162,14 +160,6 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         return true;
     }
 
-    void IGrainUnitRuntime.TickAll()
-    {
-        for (int i = 0; i < _replicas.Length; i++)
-        {
-            Volatile.Read(ref _replicas[i])?.Tick();
-        }
-    }
-
     Task IGrainUnitRuntime.CloseAsync()
     {
         lock (_gate)
@@ -255,7 +245,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
             Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
-            incarnation, _host.ReplicaRandom(Unit, partition));
+            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers);
         _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
         return replica;

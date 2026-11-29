@@ -130,6 +130,30 @@ public class GrainsHostTest
     }
 
     [Fact]
+    public async Task IdleReplicasWakeOnlyAtTheirDeadlines()
+    {
+        await using var cluster = new HostTestCluster();
+        for (int partition = 0; partition < HostTestCluster.Partitions; partition++)
+        {
+            await cluster.Units[0].InvokeAsync(new CallRequest<long>(1, HostTestCluster.KeyFor(partition), 1, 0, false), Increment, default, default);
+        }
+
+        Eventually(() => cluster.Units[0].LedPartitions == HostTestCluster.Partitions && cluster.Hosts.All(h => h.LiveReplicas == HostTestCluster.Partitions));
+
+        // Sin carga, el lider despierta una vez por latido y particion (2 mensajes) y un seguidor solo cuando vence su plazo de eleccion
+        // (~1 de cada 6-12 latidos, re-armado al ver que se alejo): ~0,6 despertares por mensaje del lider. Con un Tick por replica y
+        // TickIntervalMs serian ~7,5 (3 hosts x 5 ticks por latido frente a 2 mensajes).
+        GrainsHost leader = cluster.Hosts[0];
+        long messages = leader.MessagesSent;
+        long[] wakeups = [.. cluster.Hosts.Select(h => h.Timers.Wakeups)];
+        Eventually(() => leader.MessagesSent - messages >= 2_000);
+        long woke = cluster.Hosts.Select((h, i) => h.Timers.Wakeups - wakeups[i]).Sum();
+        ((double)woke / (leader.MessagesSent - messages)).Should().BeLessThan(1.5);
+        cluster.Hosts[1].Timers.Wakeups.Should().BeGreaterThan(wakeups[1], "followers still wake at their election deadline");
+        cluster.Units[0].LedPartitions.Should().Be(HostTestCluster.Partitions, "leaders keep their heartbeats");
+    }
+
+    [Fact]
     public async Task HardStateIsCommittedBeforeSend()
     {
         SpyTransport.Reset();
