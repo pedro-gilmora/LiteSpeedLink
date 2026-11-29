@@ -69,6 +69,8 @@ public static class PlacedReply
 /// siguiente host por rango, que activa la clave y lee su estado persistido.</item>
 /// <item>Conexion perdida con la llamada en vuelo: el host queda sospechoso y la llamada falla (quizas se ejecuto: no se repite); las
 /// siguientes van al siguiente host.</item>
+/// <item>Conexion perdida sin llamada en vuelo (<c>StreamConnection.ConnectionLost</c> de LSL): el host queda sospechoso al momento, y la
+/// siguiente llamada va directa al siguiente host sin gastar el plazo de connect en el caido.</item>
 /// <item>Vencida la sospecha, una sola llamada vuelve a probar el host (las demas siguen en el siguiente hasta que responda).</item>
 /// </list>
 /// Por llamada: el cuerpo va en un buffer del pool escrito en la trama de LSL y la respuesta se lee del buffer del transporte (sin los

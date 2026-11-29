@@ -222,6 +222,30 @@ public class GrainRouterTest
     }
 
     [Fact]
+    public async Task HostLostNoticeSkipsTheHostWithoutAnAttempt()
+    {
+        // Aviso del transporte (conexion perdida sin llamada en vuelo): la siguiente llamada ya no prueba el lider caido.
+        int dead = Ranks[0], next = Ranks[1];
+        int down = 0;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            if (Volatile.Read(ref down) == 0) return host == dead ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: dead + 1);
+            if (host == dead) throw new IOException("host down");
+            return host == next ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: next + 1);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector);
+
+        await router.CallAsync(1, false, Encode(1), default);
+        router.CachedLeader(0).Should().Be(dead);
+        Volatile.Write(ref down, 1);
+        router.HostLost(dead);
+        Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);
+
+        connector.Snapshot().Where(s => s.Seq == 2).Should().NotContain(s => s.Host == dead);
+        router.CachedLeader(0).Should().Be(next);
+    }
+
+    [Fact]
     public async Task StaleHintToALostHostIsNotFollowed()
     {
         // Tras matar al lider, los seguidores siguen apuntandolo hasta que vence su timeout de eleccion. Seguir esa pista reconectaba con

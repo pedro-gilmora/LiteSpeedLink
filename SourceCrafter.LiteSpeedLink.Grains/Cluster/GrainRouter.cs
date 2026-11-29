@@ -500,18 +500,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
 
             state.InFlight--;
             state.LastActivity = Now;
-            _suspectUntil[host] = Now + _options.SuspectMs;
-            foreach (PartitionState? partition in _states)
-            {
-                if (partition is null || partition.Leader != host) continue;
-
-                Forget(partition, host);
-                foreach (KeyState key in partition.Buffered)
-                {
-                    if (key.Holding) continue;
-                    (Redirect(key, countFailover: true) >= 0 ? holds ??= new() : pumps ??= new()).Add(key);
-                }
-            }
+            LoseLocked(host, ref pumps, ref holds);
 
             // Intento actual de una particion sin lider conocido: probar la siguiente replica.
             if (epoch == state.Epoch && !state.Holding)
@@ -521,11 +510,51 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
             }
         }
 
+        Resume(pumps, holds);
+        Pump(state);
+    }
+
+    /// <summary>
+    /// La conexion con <paramref name="host"/> se perdio sin que la viera un intento (aviso del transporte, p. ej. sin llamadas en vuelo):
+    /// igual que una perdida vista por un intento, el host queda sospechoso y las particiones cacheadas en el repiten lo bufferado de sus
+    /// claves en la siguiente replica, sin esperar a que la siguiente llamada choque con el. Los intentos en vuelo hacia el fallan solos.
+    /// </summary>
+    public void HostLost(int host)
+    {
+        List<KeyState>? pumps = null;
+        List<KeyState>? holds = null;
+        lock (_gate)
+        {
+            if (_disposed || (uint)host >= (uint)_suspectUntil.Length) return;
+            LoseLocked(host, ref pumps, ref holds);
+        }
+
+        Resume(pumps, holds);
+    }
+
+    // Bajo _gate.
+    void LoseLocked(int host, ref List<KeyState>? pumps, ref List<KeyState>? holds)
+    {
+        _suspectUntil[host] = Now + _options.SuspectMs;
+        foreach (PartitionState? partition in _states)
+        {
+            if (partition is null || partition.Leader != host) continue;
+
+            Forget(partition, host);
+            foreach (KeyState key in partition.Buffered)
+            {
+                if (key.Holding) continue;
+                (Redirect(key, countFailover: true) >= 0 ? holds ??= new() : pumps ??= new()).Add(key);
+            }
+        }
+    }
+
+    void Resume(List<KeyState>? pumps, List<KeyState>? holds)
+    {
         if (holds is not null)
             foreach (KeyState key in holds) _ = HoldThenReplay(key, _options.RedirectBackoffMs, countFailover: true);
         if (pumps is not null)
             foreach (KeyState key in pumps) Pump(key);
-        Pump(state);
     }
 
     // Repeticion completa ya, o tras una vuelta de replicas sin progreso, espera de RedirectBackoffMs. Devuelve la espera o -1.

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -25,6 +26,8 @@ public sealed class GrainsClient : IAsyncDisposable
     readonly GrainsPeerLink[] _links;
     // Llamadas colocadas: fin de la sospecha de cada host (0 = no sospechoso), compartido por todos sus routers.
     readonly long[] _suspectUntil;
+    // Routers replicados de este cliente, con clave debil: uno liberado y sin referencias sale solo de la tabla.
+    readonly ConditionalWeakTable<object, Action<int>> _routers = new();
     int _suspectMs = 2000;
 
     GrainsClient(GrainTopology topology, GrainsPeerLink[] links)
@@ -32,7 +35,27 @@ public sealed class GrainsClient : IAsyncDisposable
         _topology = topology;
         _links = links;
         _suspectUntil = new long[links.Length];
+        for (int i = 0; i < links.Length; i++)
+        {
+            int host = i;
+            links[i].Connection.ConnectionLost += _ => Lost(host);
+        }
     }
+
+    // Conexion con el host perdida, haya o no llamadas en vuelo (aviso del transporte): las llamadas colocadas siguientes van directas al
+    // siguiente por rango (sin gastar el plazo de connect en el host caido) y los routers replicados lo tratan como una perdida.
+    void Lost(int host)
+    {
+        Suspect(host);
+        foreach (KeyValuePair<object, Action<int>> router in _routers) router.Value(host);
+        HostLost?.Invoke(host);
+    }
+
+    /// <summary>
+    /// Diagnostico: la conexion con un host (indice de topologia) se perdio, haya o no llamadas en vuelo; ya esta sospechoso. Corre en el
+    /// lector del transporte: no bloquear ni lanzar.
+    /// </summary>
+    public event Action<int>? HostLost;
 
     public long Epoch => _topology.Epoch;
 
@@ -85,7 +108,11 @@ public sealed class GrainsClient : IAsyncDisposable
     public GrainRouter<TKey, TCodec> Router<TKey, TCodec>(int unit, int partitions, int replicas, GrainRouterOptions routerOptions)
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>
-        => new(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
+    {
+        var router = new GrainRouter<TKey, TCodec>(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
+        _routers.Add(router, router.HostLost);
+        return router;
+    }
 
     /// <summary>
     /// Router de una unidad colocada (<c>[GrainCluster]</c>, <c>Replicas = 1</c>): <paramref name="partitions"/> es la del <c>[Grain]</c>
