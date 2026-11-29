@@ -790,6 +790,51 @@ public class PartitionMachineTest
         c.Admit(l, 1, 1, 2, ack: 1, durable: true).Result.ToArray().Should().Equal(8);
     }
 
+    // Tope de resultados guardados: la repeticion de un seq cuyo resultado se tiro responde Expired, tambien un fallo de un input
+    // (sin el tope repetiria Failed; un Ok vacio mentiria).
+    [Fact]
+    public void DroppedOutcomeReplayIsExpired()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { MaxStoredOutcomes = 2 });
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: [1], result: [9], failed: true).Should().BeTrue();
+        c.Record(l, c.Admit(l, 1, 1, 2, durable: true).Ticket, state: [2], result: [2]).Should().BeTrue();
+        c.Flush(l);
+        c.Record(l, c.Admit(l, 1, 1, 3, durable: true).Ticket, state: [3], result: [3]).Should().BeTrue();
+        c.Flush(l);
+
+        var failed = c.Admit(l, 1, 1, 1);
+        failed.Kind.Should().Be(AdmissionKind.Duplicate);
+        failed.Status.Should().Be(CallStatus.Expired);
+        var kept = c.Admit(l, 1, 1, 2, durable: true);
+        kept.Status.Should().Be(CallStatus.Ok);
+        kept.Result.ToArray().Should().Equal(2);
+    }
+
+    // Lo que la replica no puede desalojar: claves preparadas sin proponer o con entries propuestos sin aplicar.
+    [Fact]
+    public void UnsettledKeysAreStagedOrUncommitted()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var unsettled = new HashSet<long>();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: [1]).Should().BeTrue();
+        c[l].CollectUnsettled(unsettled);
+        unsettled.Should().Equal(1);
+
+        // Propuesto sin drenar: sin mayoria aun, sigue sin asentar.
+        unsettled.Clear();
+        c[l].Flush(c.Now(l));
+        c[l].CollectUnsettled(unsettled);
+        unsettled.Should().Equal(1);
+
+        unsettled.Clear();
+        c.Drain(l);
+        c[l].State.TryGetState(1, out _).Should().BeTrue();
+        c[l].CollectUnsettled(unsettled);
+        unsettled.Should().BeEmpty();
+    }
+
     [Fact]
     public void SnapshotCostIsAmortizedByBytes()
     {

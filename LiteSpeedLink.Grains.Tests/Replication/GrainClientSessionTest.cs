@@ -23,6 +23,26 @@ public class GrainClientSessionTest
     }
 
     [Fact]
+    public void CompactionNeedsAnEmptyBufferAndKeepsTheSequence()
+    {
+        var session = new GrainClientSession<long>(Client);
+        session.Next(1, false, Payload(1));
+        session.Next(1, false, Payload(2));
+        session.OnReply(1, 1, CallStatus.Ok, 1);
+        session.TryCompact(1).Should().BeFalse();
+
+        session.OnReply(1, 2, CallStatus.Ok, 2);
+        session.TryCompact(1).Should().BeTrue();
+        session.Channels.Should().Be(0);
+        session.Buffered(1).Should().Be(0);
+        session.NeedsReplay(1).Should().BeFalse();
+
+        CallRequest<long> next = session.Next(1, false, Payload(3));
+        (next.Seq, next.ClientAck).Should().Be((3L, 2L));
+        session.Channels.Should().Be(1);
+    }
+
+    [Fact]
     public void AckIsContiguousReceivedPrefix()
     {
         var session = new GrainClientSession<long>(Client);

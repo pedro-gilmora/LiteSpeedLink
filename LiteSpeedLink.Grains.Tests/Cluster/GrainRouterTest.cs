@@ -492,6 +492,24 @@ public class GrainRouterTest
         Ms(sent[0].At, sent[1].At).Should().BeGreaterThanOrEqualTo(confirmMs - 20);
     }
 
+    // Clave inactiva y confirmada: el router suelta su estado y la sesion guarda solo el ultimo seq; la siguiente llamada sigue la
+    // secuencia (seq 3 con ack 2), nunca vuelve a 1 (daria con un resultado guardado del par).
+    [Fact]
+    public async Task IdleConfirmedKeysAreCompactedAndKeepTheirSeq()
+    {
+        var connector = new ScriptedConnector((_, request, _, _) => Ok(request.Seq, request.Seq));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { ConfirmIntervalMs = 50 });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        await router.CallAsync(1, true, Encode(2), default);
+        await router.CallAsync(2, false, Encode(1), default);
+        Eventually(() => router.LiveKeys == 0, 5000);
+
+        Decode(await router.CallAsync(1, true, Encode(3), default)).Should().Be(3);
+        ScriptedConnector.Sent last = connector.Snapshot()[^1];
+        (last.Key, last.Seq, last.Ack).Should().Be((1L, 3L, 2L));
+    }
+
     // Conector con respuestas guionizadas por host; registra cada envio con su instante y el mayor watermark ya respondido.
     sealed class ScriptedConnector(Func<int, CallRequest<long>, ReadOnlyMemory<byte>, CancellationToken, ValueTask<GrainReply>> script)
         : IGrainConnector<long>

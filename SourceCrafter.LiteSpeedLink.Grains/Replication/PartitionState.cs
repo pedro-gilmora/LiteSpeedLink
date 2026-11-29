@@ -8,10 +8,12 @@ public sealed class PartitionState<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
 {
-    const byte FormatTag = 1;
+    // 2: DroppedThrough por registro (tope de resultados guardados).
+    const byte FormatTag = 2;
 
     readonly long _retentionMs;
     readonly long _sweepIntervalMs;
+    readonly int _maxOutcomes;
     readonly Dictionary<TKey, ReadOnlyMemory<byte>> _states = new();
     readonly Dictionary<(ulong ClientId, TKey Key), DedupRecord> _dedup = new();
 
@@ -22,6 +24,8 @@ public sealed class PartitionState<TKey, TCodec>
     {
         _retentionMs = options.DedupRetentionMs;
         _sweepIntervalMs = options.DedupRetentionMs / 4;
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxStoredOutcomes, 1);
+        _maxOutcomes = options.MaxStoredOutcomes;
     }
 
     public int KeyCount => _states.Count;
@@ -62,6 +66,14 @@ public sealed class PartitionState<TKey, TCodec>
             int drop = 0;
             while (drop < rec.Outcomes.Count && rec.Outcomes[drop].Seq <= call.ClientAck) drop++;
             if (drop > 0) rec.Outcomes.RemoveRange(0, drop);
+
+            // Cliente que no hace ack: pasado el tope se tira el mas viejo; su repeticion responde Expired (spec §8).
+            if (rec.Outcomes.Count > _maxOutcomes)
+            {
+                int excess = rec.Outcomes.Count - _maxOutcomes;
+                rec.DroppedThrough = rec.Outcomes[excess - 1].Seq;
+                rec.Outcomes.RemoveRange(0, excess);
+            }
         }
 
         // ponytail: O(n) por barrido, cada DedupRetentionMs/4; cola por tiempo si pesa
@@ -106,6 +118,13 @@ public sealed class PartitionState<TKey, TCodec>
 
     public bool TryGetState(TKey key, out ReadOnlyMemory<byte> state) => _states.TryGetValue(key, out state);
 
+    /// <summary>
+    /// El resultado guardado de <paramref name="seq"/> pudo tirarse por <see cref="PartitionOptions.MaxStoredOutcomes"/>: su repeticion
+    /// sin resultado responde Expired (aunque fuera un input con Ok, que no guardaba nada; no se distinguen).
+    /// </summary>
+    public bool OutcomeDropped(ulong clientId, TKey key, long seq) =>
+        _dedup.TryGetValue((clientId, key), out DedupRecord? rec) && seq <= rec.DroppedThrough;
+
     public void WriteSnapshot(IBufferWriter<byte> writer)
     {
         Varint.WriteByte(writer, FormatTag);
@@ -126,6 +145,7 @@ public sealed class PartitionState<TKey, TCodec>
             TCodec.Write(writer, id.Key);
             Varint.Write(writer, (ulong)rec.Applied);
             Varint.Write(writer, (ulong)rec.LastTouched);
+            Varint.Write(writer, (ulong)rec.DroppedThrough);
             Varint.Write(writer, (ulong)rec.Outcomes.Count);
             foreach (var outcome in rec.Outcomes)
             {
@@ -160,6 +180,7 @@ public sealed class PartitionState<TKey, TCodec>
             {
                 Applied = (long)Varint.Read(ref source),
                 LastTouched = (long)Varint.Read(ref source),
+                DroppedThrough = (long)Varint.Read(ref source),
             };
             int outcomeCount = Varint.ReadCount(ref source);
             for (int j = 0; j < outcomeCount; j++)
@@ -181,6 +202,9 @@ public sealed class PartitionState<TKey, TCodec>
     {
         public long Applied { get; set; }
         public long LastTouched { get; set; }
+
+        // Mayor seq cuyo resultado se tiro por el tope (0 = ninguno).
+        public long DroppedThrough { get; set; }
         public List<(long Seq, bool Failed, ReadOnlyMemory<byte> Result)> Outcomes { get; } = new();
     }
 }

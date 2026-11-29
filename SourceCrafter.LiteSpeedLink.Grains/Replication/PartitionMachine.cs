@@ -131,8 +131,10 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             bool stored = State.TryGetOutcome(request.ClientId, request.Key, request.Seq, out bool failed, out ReadOnlyMemory<byte> result);
 
-            // Un [Durable] sin resultado guardado (retirado o expirado, spec §8) responde Expired, nunca un Ok vacio.
-            CallStatus status = stored ? (failed ? CallStatus.Failed : CallStatus.Ok) : request.Durable ? CallStatus.Expired : CallStatus.Ok;
+            // Un [Durable] sin resultado guardado (retirado o expirado, spec §8) responde Expired, nunca un Ok vacio; tambien cualquier
+            // seq cuyo resultado se tiro por MaxStoredOutcomes (pudo ser un fallo).
+            CallStatus status = stored ? (failed ? CallStatus.Failed : CallStatus.Ok)
+                : request.Durable || State.OutcomeDropped(request.ClientId, request.Key, request.Seq) ? CallStatus.Expired : CallStatus.Ok;
             return new Admission(AdmissionKind.Duplicate, 0, 0, 0, status, stored ? result : default, committed, 0, 0);
         }
 
@@ -362,6 +364,28 @@ public sealed class PartitionMachine<TKey, TCodec>
             }
 
             return next;
+        }
+    }
+
+    /// <summary>
+    /// Claves cuyo estado comprometido aun no es el ultimo grabado: preparadas sin proponer o con entries propuestos sin aplicar (todo
+    /// entry lleva registros de llamada, y cada uno cuenta en su par hasta aplicarse). El resto puede recrear su activacion de
+    /// <see cref="State"/> sin perder nada.
+    /// </summary>
+    public void CollectUnsettled(HashSet<TKey> into)
+    {
+        SyncLeadership();
+        foreach (TKey key in _stagedOrder)
+        {
+            into.Add(key);
+        }
+
+        foreach (var (id, pair) in _pairs)
+        {
+            if (pair.Uncommitted > 0 || pair.Executing != 0)
+            {
+                into.Add(id.Key);
+            }
         }
     }
 

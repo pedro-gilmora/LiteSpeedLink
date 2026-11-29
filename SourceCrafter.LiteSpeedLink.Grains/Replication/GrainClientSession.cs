@@ -29,9 +29,11 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
 
     private readonly ulong _clientId;
 
-    // ponytail: los canales por clave nunca se borran porque la continuidad de seq lo exige. Techo: un canal por clave usada
-    // alguna vez. Mejora en P2c: acotar por las claves que el cliente usa de verdad, o derivar/persistir seq.
     private readonly Dictionary<TKey, KeyChannel> _channels = new();
+
+    // Canales compactados (TryCompact): solo el ultimo seq, que tambien es su ack y su watermark. La continuidad de seq lo exige:
+    // volver a empezar en 1 podria dar con un resultado guardado del par. ponytail: un long por clave usada alguna vez.
+    private readonly Dictionary<TKey, long> _idle = new();
 
     public GrainClientSession(ulong clientId)
     {
@@ -43,6 +45,11 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         if (!_channels.TryGetValue(key, out KeyChannel? channel))
         {
             channel = new KeyChannel();
+            if (_idle.Remove(key, out long last))
+            {
+                channel.Last = channel.Dropped = channel.Received = channel.Watermark = last;
+            }
+
             _channels.Add(key, channel);
         }
 
@@ -141,6 +148,23 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     }
 
     public int Buffered(TKey key) => _channels.TryGetValue(key, out KeyChannel? channel) ? channel.Buffer.Count : 0;
+
+    /// <summary>
+    /// Compacta el canal de una clave sin nada bufferado (todo recibido y cubierto por el watermark) en un registro magro con su
+    /// ultimo seq; el siguiente <see cref="Next"/> lo recrea y sigue la secuencia. Con entries en el buffer no hace nada.
+    /// </summary>
+    public bool TryCompact(TKey key)
+    {
+        if (!_channels.TryGetValue(key, out KeyChannel? channel) || channel.Buffer.Count > 0) return false;
+
+        // Buffer vacio: Dropped == Last y Dropped = min(Received, Watermark), asi que los tres valen Last.
+        _channels.Remove(key);
+        _idle[key] = channel.Last;
+        return true;
+    }
+
+    /// <summary>Diagnostico: canales completos (los compactados no cuentan).</summary>
+    public int Channels => _channels.Count;
 
     // Ack nunca supera el prefijo recibido ni el watermark: todo request enviado o repetido cumple ack < seq.
     private static long AckOf(KeyChannel channel) => Math.Min(channel.Received, channel.Watermark);

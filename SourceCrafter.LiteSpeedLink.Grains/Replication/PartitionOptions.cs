@@ -12,4 +12,12 @@ public sealed class PartitionOptions
     // Compacta con entradas o bytes aplicados suficientes, y solo si los bytes aplicados desde el ultimo snapshot igualan su tamano:
     // el coste de snapshot queda amortizado O(1) por byte del log.
     public int SnapshotMinBytes { get; init; } = 1_048_576;
+
+    // Solo del host (no replicado): el lider descarta la activacion viva de una clave sin llamadas en este tiempo y sin nada por
+    // comprometer; la siguiente llamada la recrea de los bytes comprometidos. Se detecta entre 1x y 1,25x. Como CollectionAge de Orleans.
+    public int ActivationIdleMs { get; init; } = 900_000;
+
+    // Resultados guardados por (cliente, clave) (durables y fallos sin ack): pasado el tope se tira el mas viejo, y su repeticion
+    // responde Expired (spec §8). Igual en todas las replicas: se aplica en el log.
+    public int MaxStoredOutcomes { get; init; } = 1024;
 }

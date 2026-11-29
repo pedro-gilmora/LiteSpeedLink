@@ -102,8 +102,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     // ponytail: un cerrojo para todo el router (secciones cortas, sin awaits). Techo: contencion con muchos hilos llamando a la
     // vez; mejora: cerrojo por particion con la sesion aparte.
     readonly object _gate = new();
-    // ponytail: las claves nunca se borran, igual que los canales de la sesion (continuidad de seq). Techo: un KeyState por clave
-    // usada alguna vez; mejora en P2c: acotar por las claves vivas del cliente.
+    // Claves con estado completo; una clave inactiva y confirmada se compacta (CompactIdleLocked): su continuidad de seq queda en la sesion.
     readonly Dictionary<TKey, KeyState> _keys = new();
     readonly PartitionState?[] _states;
     readonly long[] _suspectUntil;
@@ -757,6 +756,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                         (due ??= new()).Add(state);
                     }
                 }
+
+                CompactIdleLocked(now);
             }
         }
 
@@ -764,5 +765,31 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
             foreach ((KeyState state, int host, int epoch) in expired) OnTimeout(state, host, epoch);
         if (due is not null)
             foreach (KeyState state in due) Pump(state);
+    }
+
+    // Bajo _gate, con la cadencia de la confirmacion: una clave sin nada en vuelo, en cola ni bufferado (todo confirmado) e inactiva al
+    // menos ConfirmIntervalMs deja su KeyState y su canal de sesion pasa a un registro magro (ultimo seq). La siguiente llamada crea un
+    // KeyState nuevo y la sesion sigue la secuencia. La epoca sube: una espera de Pending aun en curso sobre el estado viejo no hace nada.
+    void CompactIdleLocked(long now)
+    {
+        foreach (var (key, state) in _keys)
+        {
+            if (state.Tracked || state.Holding || state.Pumping || state.InFlight > 0 || state.Queue.Count > 0 || state.Waiters.Count > 0
+                || now - state.LastActivity < _options.ConfirmIntervalMs || !_session.TryCompact(key)) continue;
+
+            state.Epoch++;
+            // Quitar durante la enumeracion es valido en Dictionary desde .NET Core 3.0.
+            _keys.Remove(key);
+        }
+    }
+
+    /// <summary>Diagnostico: claves con estado completo en el router (las compactadas no cuentan).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int LiveKeys
+    {
+        get
+        {
+            lock (_gate) return _keys.Count;
+        }
     }
 }

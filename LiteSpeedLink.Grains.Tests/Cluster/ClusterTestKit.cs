@@ -121,7 +121,7 @@ public readonly struct ThrowingKeyCodec : IKeyCodec<ThrowingKey>
     public static ThrowingKey Read(ref ReadOnlySpan<byte> source) => new(LongCodec.Read(ref source));
 }
 
-public sealed class ReplicaTestCluster : ReplicaTestCluster<long, LongCodec>;
+public sealed class ReplicaTestCluster(PartitionOptions? options = null) : ReplicaTestCluster<long, LongCodec>(options);
 
 // Tres replicas de una particion cableadas en memoria: el outbox entrega directo a la cola de la replica destino y un timer de
 // TickIntervalMs hace Tick a todas. Cut(id) aisla un nodo en ambos sentidos.
@@ -137,14 +137,14 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
     readonly Timer _ticker;
     int _faults;
 
-    public ReplicaTestCluster()
+    public ReplicaTestCluster(PartitionOptions? options = null)
     {
         Stores = new MemoryRaftStateStore[Voters.Length];
         Replicas = new PartitionReplica<TKey, TCodec, CounterState, CounterCodec>[Voters.Length];
         for (int i = 0; i < Voters.Length; i++)
         {
             Stores[i] = new MemoryRaftStateStore();
-            Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, new PartitionOptions(), Stores[i], new Outbox(this, i + 1));
+            Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, options ?? new PartitionOptions(), Stores[i], new Outbox(this, i + 1));
             Replicas[i].Faulted += _ => Interlocked.Increment(ref _faults);
         }
 

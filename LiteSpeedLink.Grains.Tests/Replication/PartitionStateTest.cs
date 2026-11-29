@@ -179,6 +179,37 @@ public class PartitionStateTest
         state.Watermark(1, 5).Should().Be(6);
     }
 
+    // Cliente que nunca hace ack: la lista de resultados queda en MaxStoredOutcomes tirando los mas viejos, y el snapshot conserva
+    // la frontera de lo tirado.
+    [Fact]
+    public void StoredOutcomesAreCappedPerPair()
+    {
+        var state = new PartitionState<long, LongCodec>(new PartitionOptions { MaxStoredOutcomes = 4 });
+        for (long seq = 1; seq <= 7; seq++)
+            state.Apply(Entry(seq, 5, Call(1, seq, durable: seq != 2, failed: seq == 2, result: new byte[] { (byte)seq })));
+
+        var snapshot = new ArrayBufferWriter<byte>();
+        state.WriteSnapshot(snapshot);
+        var restored = PartitionState<long, LongCodec>.ReadSnapshot(snapshot.WrittenMemory, new PartitionOptions { MaxStoredOutcomes = 4 });
+        foreach (var s in new[] { state, restored })
+        {
+            for (long seq = 1; seq <= 3; seq++)
+            {
+                s.TryGetOutcome(1, 5, seq, out _, out _).Should().BeFalse();
+                s.OutcomeDropped(1, 5, seq).Should().BeTrue();
+            }
+
+            for (long seq = 4; seq <= 7; seq++)
+            {
+                s.TryGetOutcome(1, 5, seq, out _, out ReadOnlyMemory<byte> result).Should().BeTrue();
+                result.ToArray().Should().Equal((byte)seq);
+                s.OutcomeDropped(1, 5, seq).Should().BeFalse();
+            }
+
+            s.OutcomeDropped(2, 5, 1).Should().BeFalse();
+        }
+    }
+
     [Fact]
     public void StaleUnsweptRecordSweptByAnotherEntryDoesNotPoison()
     {
@@ -261,7 +292,7 @@ public class PartitionStateTest
         bytes[0] = 2;
 
         var act = () => KeyEntryCodec<long, LongCodec>.Read(bytes);
-        var snapshotAct = () => PartitionState<long, LongCodec>.ReadSnapshot(new byte[] { 2 }, Options);
+        var snapshotAct = () => PartitionState<long, LongCodec>.ReadSnapshot(new byte[] { 3 }, Options);
 
         act.Should().Throw<InvalidDataException>();
         snapshotAct.Should().Throw<InvalidDataException>();
@@ -289,7 +320,7 @@ public class PartitionStateTest
 
         // Snapshot con un registro cuyo byte de fallo vale 2.
         var badSnapshot = new ArrayBufferWriter<byte>();
-        Varint.WriteByte(badSnapshot, 1);
+        Varint.WriteByte(badSnapshot, 2);
         Varint.Write(badSnapshot, 0);
         Varint.Write(badSnapshot, 0);
         Varint.Write(badSnapshot, 0);
@@ -297,6 +328,7 @@ public class PartitionStateTest
         Varint.WriteFixed64(badSnapshot, 1);
         LongCodec.Write(badSnapshot, 7);
         Varint.Write(badSnapshot, 1);
+        Varint.Write(badSnapshot, 0);
         Varint.Write(badSnapshot, 0);
         Varint.Write(badSnapshot, 1);
         Varint.Write(badSnapshot, 1);

@@ -20,7 +20,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// <item>Turno por clave: FIFO de admisiones Execute (directas y liberadas), un handler a la vez. El siguiente de una clave solo
 /// arranca tras el Flush que serializo la llamada anterior: Serialize nunca coincide con un handler de esa clave.</item>
 /// <item>Activaciones: se crean de los bytes comprometidos (o <c>Create()</c>) y se descartan al cambiar
-/// <see cref="PartitionMachine{TKey, TCodec}.ActivationEpoch"/>.</item>
+/// <see cref="PartitionMachine{TKey, TCodec}.ActivationEpoch"/> o tras <see cref="PartitionOptions.ActivationIdleMs"/> sin llamadas y
+/// sin nada por comprometer.</item>
 /// <item>Una excepcion en el executor es fatal: <see cref="Faulted"/> salta una vez, lo pendiente responde Electing y la replica
 /// queda inutil (el host la reconstruye como learner).</item>
 /// </list>
@@ -42,8 +43,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     readonly Stack<Turn> _turnPool = new();
     readonly List<TKey> _startable = new();
 
-    // ponytail: las activaciones viven hasta el cambio de epoch; sin desalojo por inactividad (memoria ~ claves tocadas por termino).
-    readonly Dictionary<TKey, TState> _activations = new();
+    // Activaciones vivas: hasta el cambio de epoch o hasta ActivationIdleMs sin llamadas y sin nada por comprometer (EvictIdle).
+    readonly Dictionary<TKey, Activation> _activations = new();
+    readonly HashSet<TKey> _unsettled = new();
+    readonly long _activationIdleMs;
+
+    // Siguiente barrido de activaciones inactivas (long.MaxValue = ninguna viva); entra en el plazo armado.
+    long _evictAt = long.MaxValue;
+    volatile int _activationCount;
     readonly List<RaftMessage> _messages = new();
     readonly List<Publication> _publications = new();
     readonly List<Admission> _released = new();
@@ -96,6 +103,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _voters = [.. voters];
         _recovering = _node.Recovering;
         _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ActivationIdleMs, 1);
+        _activationIdleMs = options.ActivationIdleMs;
         _inboxWork = new InboxWork(this);
         _tickWork = new TickWork(this);
         _executor = new SerialExecutor(AfterBatch, OnFault);
@@ -115,6 +124,10 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     // Instantanea de RaftNode.Recovering (aprendiz que no vota hasta ponerse al dia); solo diagnostico.
     public bool Recovering => _recovering;
+
+    /// <summary>Diagnostico: activaciones vivas (instantanea del executor).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int Activations => _activationCount;
 
     public event Action<Exception>? Faulted;
 
@@ -265,9 +278,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             }
         }
 
-        if (_activations.TryGetValue(key, out TState? state))
+        if (_activations.TryGetValue(key, out Activation activation))
         {
-            return Write(state);
+            return Write(activation.State);
         }
 
         return _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? committed : Write(TStateCodec.Create());
@@ -304,7 +317,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             return;
         }
 
-        long deadline = Math.Min(_node.NextDeadline, _machine.NextDeadline);
+        long deadline = Math.Min(Math.Min(_node.NextDeadline, _machine.NextDeadline), _evictAt);
         long armed = Volatile.Read(ref _wakeAt);
         while (deadline < armed)
         {
@@ -343,6 +356,41 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _machine.Flush(now);
         _node.Tick(now);
         Drain(now);
+        if (now >= _evictAt)
+        {
+            EvictIdle(now);
+        }
+    }
+
+    // En el executor, desde el Tick (el lider lo recibe en cada latido; con plazos del host, _evictAt entra en el armado). Una clave se
+    // desaloja sin turno (ningun handler en curso, en cola ni grabado sin serializar) y sin nada por comprometer: su estado comprometido
+    // es el de la activacion, asi que Start la recrea igual y Serialize no la vuelve a pedir. Barridos como mucho cada ActivationIdleMs / 4.
+    void EvictIdle(long now)
+    {
+        SyncEpoch();
+        _unsettled.Clear();
+        if (_activations.Count > 0)
+        {
+            _machine.CollectUnsettled(_unsettled);
+        }
+
+        long next = long.MaxValue;
+        foreach (var (key, activation) in _activations)
+        {
+            long idleAt = activation.LastUsed + _activationIdleMs;
+            if (idleAt > now || _turns.ContainsKey(key) || _unsettled.Contains(key))
+            {
+                next = Math.Min(next, idleAt);
+                continue;
+            }
+
+            // Quitar durante la enumeracion es valido en Dictionary desde .NET Core 3.0.
+            _activations.Remove(key);
+        }
+
+        _unsettled.Clear();
+        _activationCount = _activations.Count;
+        _evictAt = next == long.MaxValue ? long.MaxValue : Math.Max(next, now + Math.Max(_activationIdleMs / 4, 1));
     }
 
     void OnInbox()
@@ -480,10 +528,13 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         SyncEpoch();
 
         // false: el ticket se cerro (cambio de termino o rol) y ya publico NotLeader/Electing; su activacion ya no existe.
-        if (_machine.Record(pending.Ticket, pending.Result, pending.Failed, _clock()))
+        long now = _clock();
+        if (_machine.Record(pending.Ticket, pending.Result, pending.Failed, now))
         {
             Debug.Assert(pending.Epoch == _epoch);
-            _activations[key] = pending.Call!.State;
+            ref Activation activation = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations, key, out _);
+            activation.State = pending.Call!.State;
+            activation.LastUsed = now;
             turn.Dirty = true;
         }
 
@@ -535,14 +586,20 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     void Start(TKey key, Pending pending)
     {
-        ref TState? state = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations, key, out bool exists);
+        ref Activation activation = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations, key, out bool exists);
         if (!exists)
         {
-            state = _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? TStateCodec.Read(committed.Span) : TStateCodec.Create();
+            activation.State = _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? TStateCodec.Read(committed.Span) : TStateCodec.Create();
+            activation.LastUsed = _clock();
+            _activationCount = _activations.Count;
+            if (_evictAt == long.MaxValue)
+            {
+                _evictAt = activation.LastUsed + _activationIdleMs;
+            }
         }
 
         pending.Epoch = _epoch;
-        pending.Call = new GrainCall<TKey, TState>(key, state!, pending.Clock, pending.Request.ClientId, pending.Request.Seq);
+        pending.Call = new GrainCall<TKey, TState>(key, activation.State, pending.Clock, pending.Request.ClientId, pending.Request.Seq);
         ThreadPool.UnsafeQueueUserWorkItem(pending, preferLocal: false);
     }
 
@@ -557,6 +614,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         _epoch = epoch;
         _activations.Clear();
+        _activationCount = 0;
         foreach (var (key, turn) in _turns)
         {
             turn.Dirty = false;
@@ -622,6 +680,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         // Grabada con la fuente y aun sin serializar: el siguiente handler espera al Flush.
         public bool Dirty;
+    }
+
+    struct Activation
+    {
+        public TState State;
+
+        // Reloj de la replica del ultimo arranque o fin de handler.
+        public long LastUsed;
     }
 
     // Una llamada: su finalizacion (hereda de TaskCompletionSource, sin objeto aparte), trabajo de executor (admision y fin) y work

@@ -123,6 +123,39 @@ public class PartitionReplicaTest
     }
 
     [Fact]
+    public async Task IdleActivationsAreEvictedButNotWhileRunning()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions { ActivationIdleMs = 100 });
+        var (leader, first) = await cluster.InvokeOnLeaderAsync(1, 10, 1, durable: true, Increment);
+        Decode(first.Result).Should().Be(1);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrainHandler<long, CounterState> blocked = async (call, args, token) =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return await Increment(call, args, token);
+        };
+
+        // La clave 11 queda con su handler en curso; la 12 se usa despues, asi que cuando se desaloja la 11 ya paso su plazo y siguio.
+        Task<GrainReply> running = cluster[leader].InvokeAsync(new CallRequest<long>(2, 11, 1, 0, true), blocked, default, default).AsTask();
+        await entered.Task.WaitAsync(Wait);
+        await cluster.InvokeOnLeaderAsync(3, 12, 1, durable: true, Increment);
+        Eventually(() => cluster[leader].Activations == 1);
+
+        release.SetResult();
+        GrainReply done = await running.WaitAsync(Wait);
+        done.Status.Should().Be(CallStatus.Ok);
+        Decode(done.Result).Should().Be(1);
+
+        // La clave 10 se recrea de sus bytes comprometidos y todo acaba desalojado.
+        var (_, again) = await cluster.InvokeOnLeaderAsync(1, 10, 2, durable: true, Increment);
+        Decode(again.Result).Should().Be(2);
+        Eventually(() => cluster.Replicas.All(r => r.Activations == 0));
+    }
+
+    [Fact]
     public async Task HandlerFailureKeepsMutationsAndIsFailed()
     {
         await using var cluster = new ReplicaTestCluster();

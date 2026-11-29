@@ -356,8 +356,14 @@ moved in batches. Most real downtime is planned, which is why this matters most.
 - **Whole-cluster restart** loses memory-only state. Compile-time option `Durability = LocalLog` adds an append-only log per host
   with group commit, so state survives restarts. It costs an fsync per batch on durable commits. G3 (an external snapshot store)
   is the alternative.
-- **Idle keys**: eviction drops the live object on the leader. The serialized state stays in the partition, so nothing is lost.
-  To remove a key's state, an explicit `[Deactivate]` operation does it, or G3 moves it to the store.
+- **Idle keys**: eviction drops the live object on the leader after `ActivationIdleMs` (default 15 min, like Orleans'
+  `CollectionAge`) without calls, once nothing of the key is left to commit (no running, queued or unserialized call, nothing staged
+  or proposed but unapplied). The serialized state stays in the partition, so nothing is lost: the next call rebuilds the activation
+  from the committed bytes. To remove a key's state, an explicit `[Deactivate]` operation does it, or G3 moves it to the store.
+- **Stored outcomes per `(client, key)`** (the results of `[Durable]` calls and the failures, kept until the client's ack covers
+  them) are capped at `MaxStoredOutcomes` (default 1024), applied in log order on every replica. A client that never acks (a
+  generated client always does) keeps only its newest 1024; replaying a seq whose outcome was dropped answers `Expired`, even when
+  it was an input that stored nothing, because the two cannot be told apart.
 - **Leader and issuing client lost together**: that client's uncommitted inputs are lost.
 - **Dedup retention**: a `(client, key)` dedup record expires once `DedupRetentionMs` of log time pass without a new call record for
   that pair (default 10 min). Log time is the leaders' entry timestamps, not wall clocks. Expiry happens at the next sweep, and sweeps
@@ -507,7 +513,9 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   when it flushes, through a source the machine calls (not per call).
 - **One serial executor per partition replica** (a lock-free queue drained by one thread-pool work item at a time). Everything
   touching a partition's `RaftNode`/`PartitionMachine` runs there. Handlers run outside it; their completion is posted back.
-  The per-key turn is a per-key FIFO inside the replica: one handler per key at a time, in admission order.
+  The per-key turn is a per-key FIFO inside the replica: one handler per key at a time, in admission order. An idle activation is
+  dropped by the same executor, from a tick, only when the key has no turn and nothing staged or proposed but unapplied (8); its
+  sweep is one more deadline of the replica (below), at most every `ActivationIdleMs / 4`.
 - **Partitions are created lazily,** on the first client request or the first inbound Raft message from one of the partition's
   voters (messages from any other host are dropped and counted), and only on their replicas. Ticks are deadline-driven: each
   replica arms only its nearest deadline (a leader's next heartbeat, a follower's election deadline, the oldest parked call's
@@ -559,4 +567,6 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
     `SuspectMs` + `RedirectBackoffMs`.
   - After a full round of the partition's replicas without progress it waits `RedirectBackoffMs` before the next attempt.
   It raises `Failover` when a partition's leader changes. A timer confirms keys whose unconfirmed entries have been idle for
-  `DedupRetentionMs / 8`.
+  `DedupRetentionMs / 8`. At the same cadence, a key with nothing in flight, queued or buffered and idle that long drops its
+  router state and its session channel shrinks to its last seq: the next call resumes the sequence (restarting at seq 1 could hit
+  a stored outcome of the pair).
