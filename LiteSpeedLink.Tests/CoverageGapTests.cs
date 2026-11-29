@@ -434,7 +434,7 @@ public partial class ServersTest
         private readonly System.IO.Pipelines.Pipe _responses = new();
 
         private TestChannel(ClientContinuations continuations, Stream wire) =>
-            _channel = Activator.CreateInstance(ChannelType, [_responses.Reader, System.IO.Pipelines.PipeWriter.Create(wire), "test", false, null, null, continuations])!;
+            _channel = Activator.CreateInstance(ChannelType, [_responses.Reader, System.IO.Pipelines.PipeWriter.Create(wire), "test", false, null, null, continuations, null])!;
 
         public static TestChannel Create(ClientContinuations continuations, Stream? wire = null) => new(continuations, wire ?? Stream.Null);
 

@@ -47,6 +47,9 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     private readonly ClientContinuations _continuations;
     // PerRead: respuestas reclamadas en la lectura en curso (solo el lector) y una tanda libre para la siguiente.
     private CompletionBatch? _batch, _spareBatch;
+    // Aviso de conexion perdida (StreamConnection.ConnectionLost): solo al acabar el bucle de lectura, sin coste por llamada.
+    private readonly Action<Exception>? _lost;
+    private volatile bool _disposing;
 
     // Tope de reintentos por llamada: cada uno exige una trama de cierre (130 s de ociosidad) o una conexion caida antes de enviar.
     private const int MaxRetries = 3;
@@ -59,8 +62,10 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     public MultiplexedChannel(PipeReader reader, PipeWriter writer, string remote, bool coalesce = false, Func<long, int>? maxMessageSize = null,
-        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.PerRead)
+        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.PerRead,
+        Action<Exception>? lost = null)
     {
+        _lost = lost;
         _coalesce = coalesce;
         _reader = reader;
         _writer = writer;
@@ -727,6 +732,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     {
         await Task.Yield();
 
+        Exception lost;
         try
         {
             while (true)
@@ -778,14 +784,18 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
                 if (result.IsCompleted || result.IsCanceled) break;
             }
 
-            Fail(new IOException($"Connection to {_remote} was closed by the server."));
+            Fail(lost = new IOException($"Connection to {_remote} was closed by the server."));
         }
         catch (Exception ex)
         {
             // Lo ya reclamado llego entero: se entrega antes del fallo (Fail ya no puede tocarlo).
             CompleteBatch();
-            Fail(ex);
+            Fail(lost = ex);
         }
+
+        // Una vez por canal, ya fallado lo pendiente. Ni la trama de cierre (ociosidad: la siguiente llamada reconecta) ni la propia
+        // liberacion son una perdida.
+        if (_lost is not null && !_retired && !_disposing) _lost(lost);
     }
 
     private struct Group
@@ -976,6 +986,8 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 
     public async ValueTask DisposeAsync()
     {
+        _disposing = true;
+
         // El transporte puede estar ya cerrado (el remoto corto a mitad de un envio, o el TLS de QUIC fallo con escrituras pendientes): completar
         // intentaria volcar lo pendiente. Liberar no debe lanzar; lo pendiente ya fallo a sus llamadas.
         try { await _writer.CompleteAsync().ConfigureAwait(false); }

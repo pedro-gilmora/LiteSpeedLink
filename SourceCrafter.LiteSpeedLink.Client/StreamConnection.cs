@@ -102,7 +102,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
         }
 
         var channel = new MultiplexedChannel(PipeReader.Create(stream), PipeWriter.Create(stream), name, _coalesce, _maxMessageSize,
-            _reconnect ??= GetChannelAsync, _continuations);
+            _reconnect ??= GetChannelAsync, _continuations, _lost ??= OnLost);
         Volatile.Write(ref _channel, channel);
 
         // La anterior ya no admite llamadas y lo pendiente en ella ya fallo o se reintento aqui.
@@ -112,6 +112,20 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     }
 
     private Func<CancellationToken, ValueTask<MultiplexedChannel>>? _reconnect;
+    private Action<Exception>? _lost;
+
+    /// <summary>
+    /// La conexion abierta se perdio (corte, reset, host caido o cerrado sin la trama de cierre), haya o no llamadas en curso: una vez
+    /// por conexion abierta, desde su bucle de lectura y despues de fallar lo pendiente; la siguiente llamada reconecta. No se lanza al
+    /// liberar esta conexion (salvo una perdida que coincida con la liberacion) ni tras la trama de cierre del host (ociosidad). Los
+    /// handlers corren en el lector: no deben bloquear ni lanzar.
+    /// </summary>
+    public event Action<Exception>? ConnectionLost;
+
+    private void OnLost(Exception ex)
+    {
+        if (!Volatile.Read(ref _disposed)) ConnectionLost?.Invoke(ex);
+    }
 
     private static async Task CloseAsync(MultiplexedChannel channel, Stream? stream)
     {
