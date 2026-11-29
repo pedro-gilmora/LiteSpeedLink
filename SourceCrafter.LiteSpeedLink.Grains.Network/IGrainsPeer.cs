@@ -49,7 +49,9 @@ public sealed partial class GrainsPeerLink
     /// <summary>
     /// Id de LSL de <see cref="IGrainsPeer.Invoke"/> (FNV-1a de su firma; el que usa <c>GrainsPeer.InvokeAsync</c> generado). Las llamadas
     /// colocadas escriben el cuerpo en la trama y leen la respuesta del buffer del transporte, sin los arrays de la peticion y la
-    /// respuesta. Si la firma cambia, el host responde con un error y las pruebas de extremo a extremo de colocacion fallan.
+    /// respuesta. Copiado a mano: el generador no emite el id como constante (solo como literal dentro de cada llamada).
+    /// <c>PlacedRouterTest.PlacedCallsMatchTheGeneratedInvokeAndConnection</c> fija este id, el formato de <c>PlacedRequest</c> y
+    /// <see cref="Connection"/> contra el cliente generado.
     /// </summary>
     internal const long InvokeOpId = -652525487;
 

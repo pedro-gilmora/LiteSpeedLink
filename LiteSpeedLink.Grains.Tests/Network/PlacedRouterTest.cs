@@ -140,6 +140,38 @@ public sealed class PlacedRouterTest
 
     static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Grains Placed Router CA");
     static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
+
+    /// <summary>
+    /// Fija lo copiado a mano del codigo generado: la llamada colocada (escrita a mano: <c>GrainsPeerLink.InvokeOpId</c> y el formato de
+    /// MemoryPack de <c>PlacedRequest</c>) llega byte a byte igual que <c>GrainsPeer.InvokeAsync</c> generado con el mismo cuerpo, y viaja
+    /// por la conexion del cliente generado (<c>Connection</c> lee su campo <c>__connection</c>): la sonda, que usa el
+    /// <c>GrainsPeer</c> generado, y la llamada comparten una sola conexion.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task PlacedCallsMatchTheGeneratedInvokeAndConnection()
+    {
+        await using var peers = new FakePeers(1, Ca);
+        GrainsOptions options = peers.Options();
+        await using (GrainsClient grains = GrainsClient.Create(options, ClientCert, Ca))
+        {
+            PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+            (await Call(router, 5).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        }
+
+        peers[0].Accepted.Should().Be(1, "the probe (generated GrainsPeer) and the placed call share the generated connection");
+        peers[0].Probes.Should().Be(1);
+
+        // El cuerpo de la llamada colocada: [id de op][clave].
+        var body = new byte[sizeof(int) + sizeof(long)];
+        BinaryPrimitives.WriteInt32LittleEndian(body, (int)UserOp);
+        BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(sizeof(int)), 5);
+        await using (var link = new GrainsPeerLink("127.0.0.1", peers[0].Port, ClientCert, TestCertificates.TrustOnly(Ca)))
+            (await link.GrainsPeer.InvokeAsync(options.Epoch, Unit, body).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().NotBeEmpty();
+
+        byte[][] requests = [.. peers[0].Requests];
+        requests.Should().HaveCount(2);
+        requests[0].Should().Equal(requests[1], "the hand-written placed request is the generated Invoke request");
+    }
 }
 
 /// <summary>
@@ -153,9 +185,11 @@ internal sealed class FakePeers(int count, X509Certificate2? ca = null) : IAsync
 
     public FakePeer this[int index] => _peers[index];
 
+    // Plazo de connect holgado: un handshake TLS con la suite en paralelo puede pasar de los 250 ms por defecto (y pasar al siguiente host).
     public GrainsOptions Options() => new()
     {
         Epoch = 1,
+        ConnectTimeoutMs = 10_000,
         Hosts = [.. _peers.Select(p => new GrainsHostEntry { Address = $"{p.Ip}:{p.Port}" })],
     };
 
