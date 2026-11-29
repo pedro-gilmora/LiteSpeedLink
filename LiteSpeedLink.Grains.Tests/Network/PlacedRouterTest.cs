@@ -3,9 +3,13 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 
 using FluentAssertions;
+
+using LiteSpeedLink.Tests;
 
 using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
@@ -68,12 +72,84 @@ public sealed class PlacedRouterTest
         peers[ranks[0]].Accepted.Should().Be(accepted, "the lost owner is not tried again");
         peers[ranks[1]].Requests.Should().ContainSingle();
     }
+
+    /// <summary>
+    /// TLS: el dueno acepta y corta antes del handshake, que falla como IOException (no AuthenticationException): la llamada aun no
+    /// salio, asi que va al siguiente por rango. La sonda que abre la conexion solo se envia una vez por conexion.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AFailedTlsHandshakeMovesToTheNextHost()
+    {
+        await using var peers = new FakePeers(3, Ca);
+        GrainsOptions options = peers.Options();
+        await using GrainsClient grains = GrainsClient.Create(options, ClientCert, Ca);
+        PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+
+        const long key = 1;
+        int[] ranks = RanksOf(options, key);
+        peers[ranks[0]].Behavior = FakePeer.Mode.Reject;
+        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+
+        peers[ranks[0]].Accepted.Should().BeGreaterThan(0);
+        peers[ranks[0]].Requests.Should().BeEmpty();
+        peers[ranks[1]].Requests.Should().HaveCount(2);
+        peers[ranks[1]].Probes.Should().Be(1, "an open connection is not probed again");
+    }
+
+    /// <summary>
+    /// El dueno responde a la llamada con la trama de cierre (LSL: no procesada; la reintenta en conexiones nuevas y al agotar los
+    /// reintentos lanza UnprocessedRequestException): no se ejecuto, asi que va al siguiente por rango.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AnUnprocessedRequestMovesToTheNextHost()
+    {
+        await using var peers = new FakePeers(3);
+        GrainsOptions options = peers.Options();
+        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+
+        const long key = 1;
+        int[] ranks = RanksOf(options, key);
+        peers[ranks[0]].Behavior = FakePeer.Mode.CloseFrame;
+        (await Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(FakePeer.Result);
+
+        peers[ranks[0]].Requests.Should().NotBeEmpty("the owner read the call and closed without processing it");
+        peers[ranks[1]].Requests.Should().ContainSingle();
+    }
+
+    /// <summary>A lo sumo una vez: el dueno lee la llamada y corta sin responder (quizas la ejecuto); la llamada falla y no va a otro host.</summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task ACallLostInFlightIsNotRepeated()
+    {
+        await using var peers = new FakePeers(3);
+        GrainsOptions options = peers.Options();
+        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+
+        const long key = 1;
+        int[] ranks = RanksOf(options, key);
+        peers[ranks[0]].Behavior = FakePeer.Mode.Drop;
+        Func<Task> call = () => Call(router, key).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        (await call.Should().ThrowAsync<IOException>()).Which.GetType().Name.Should().NotBe("UnprocessedRequestException");
+
+        peers[ranks[0]].Requests.Should().ContainSingle();
+        peers[ranks[1]].Requests.Should().BeEmpty();
+        peers[ranks[2]].Requests.Should().BeEmpty();
+    }
+
+    static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Grains Placed Router CA");
+    static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
 }
 
-/// <summary>N <see cref="FakePeer"/> en 127.0.0.1..N (la topologia exige una IP por host) y sus opciones de cluster (epoch 1).</summary>
-internal sealed class FakePeers(int count) : IAsyncDisposable
+/// <summary>
+/// N <see cref="FakePeer"/> en 127.0.0.1..N (la topologia exige una IP por host) y sus opciones de cluster (epoch 1); con
+/// <paramref name="ca"/>, TLS con una hoja de esa CA por host.
+/// </summary>
+internal sealed class FakePeers(int count, X509Certificate2? ca = null) : IAsyncDisposable
 {
-    readonly FakePeer[] _peers = [.. Enumerable.Range(0, count).Select(i => new FakePeer($"127.0.0.{i + 1}"))];
+    readonly FakePeer[] _peers = [.. Enumerable.Range(0, count).Select(i => new FakePeer($"127.0.0.{i + 1}",
+        ca is null ? null : TestCertificates.CreateLeaf(ca, $"host-{i}", $"127.0.0.{i + 1}")))];
 
     public FakePeer this[int index] => _peers[index];
 
@@ -91,8 +167,10 @@ internal sealed class FakePeers(int count) : IAsyncDisposable
 }
 
 /// <summary>
-/// Host falso de <see cref="IGrainsPeer"/> sobre TCP sin TLS: guarda cada peticion (<c>[opId][cuerpo de Invoke]</c>, sin la trama) y
-/// responde segun <see cref="Behavior"/> (leido al aceptar en <see cref="Mode.Stuck"/>/<see cref="Mode.Reject"/>, y en cada peticion).
+/// Host falso de <see cref="IGrainsPeer"/> sobre TCP (TLS si tiene certificado; el del cliente no se valida): guarda cada peticion de
+/// Invoke (<c>[opId][cuerpo de Invoke]</c>, sin la trama) y responde segun <see cref="Behavior"/> (leido al aceptar en
+/// <see cref="Mode.Stuck"/>/<see cref="Mode.Reject"/>, y en cada Invoke). La sonda con que el cliente abre una conexion (Deliver sin
+/// tramas) siempre se responde y solo se cuenta (<see cref="Probes"/>).
 /// </summary>
 internal sealed class FakePeer : IAsyncDisposable
 {
@@ -100,9 +178,9 @@ internal sealed class FakePeer : IAsyncDisposable
     {
         /// <summary>Responde <see cref="Reply"/>.</summary>
         Answer,
-        /// <summary>Lee la peticion y corta la conexion sin responder (quizas la ejecuto).</summary>
+        /// <summary>Lee la llamada y corta la conexion sin responder (quizas la ejecuto).</summary>
         Drop,
-        /// <summary>Responde con la trama de cierre (no procesada: el cliente la reintenta en otra conexion).</summary>
+        /// <summary>Responde a la llamada con la trama de cierre (no procesada: el cliente la reintenta en otra conexion).</summary>
         CloseFrame,
         /// <summary>Acepta y no lee nunca.</summary>
         Stuck,
@@ -113,13 +191,16 @@ internal sealed class FakePeer : IAsyncDisposable
     public const long Result = 42;
 
     readonly TcpListener _listener;
+    readonly X509Certificate2? _certificate;
     readonly CancellationTokenSource _stop = new();
     readonly List<TcpClient> _open = [];
     int _accepted;
+    int _probes;
 
-    public FakePeer(string ip)
+    public FakePeer(string ip, X509Certificate2? certificate = null)
     {
         Ip = ip;
+        _certificate = certificate;
         _listener = new TcpListener(IPAddress.Parse(ip), 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -143,6 +224,8 @@ internal sealed class FakePeer : IAsyncDisposable
     public ConcurrentQueue<byte[]> Requests { get; } = new();
 
     public int Accepted => Volatile.Read(ref _accepted);
+
+    public int Probes => Volatile.Read(ref _probes);
 
     /// <summary>Cierra las conexiones abiertas (como un host que cae).</summary>
     public void DropAll()
@@ -183,7 +266,19 @@ internal sealed class FakePeer : IAsyncDisposable
     {
         try
         {
-            NetworkStream stream = client.GetStream();
+            Stream stream = client.GetStream();
+            if (_certificate is not null)
+            {
+                var ssl = new SslStream(stream);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = _certificate,
+                    ClientCertificateRequired = true,
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                }, _stop.Token);
+                stream = ssl;
+            }
+
             PipeReader reader = PipeReader.Create(stream);
             while (true)
             {
@@ -192,6 +287,13 @@ internal sealed class FakePeer : IAsyncDisposable
                 while (Framing.TryReadFrame(ref buffer, out int id, out ReadOnlySequence<byte> content))
                 {
                     byte[] request = content.ToArray();
+                    if (IsProbe(request))
+                    {
+                        Interlocked.Increment(ref _probes);
+                        await stream.WriteAsync(Frame(id, [(byte)ResponseStatus.Success]));
+                        continue;
+                    }
+
                     Requests.Enqueue(request);
                     switch (Behavior)
                     {
@@ -216,6 +318,10 @@ internal sealed class FakePeer : IAsyncDisposable
             // Conexion cerrada.
         }
     }
+
+    // Deliver sin tramas: [opId][epoch][longitud 0 del byte[][]]; el cuerpo de Invoke mide al menos 20 B.
+    static bool IsProbe(byte[] request) =>
+        request.Length == Framing.OpIdSize + sizeof(long) + sizeof(int) && BinaryPrimitives.ReadInt32LittleEndian(request.AsSpan(Framing.OpIdSize + sizeof(long))) == 0;
 
     // Respuesta Success de LSL con el byte[] de MemoryPack: [longitud, 4 bytes LE][bytes].
     static byte[] Response(int id, byte[] reply)

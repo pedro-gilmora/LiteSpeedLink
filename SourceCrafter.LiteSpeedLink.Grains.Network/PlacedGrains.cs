@@ -66,7 +66,9 @@ public static class PlacedReply
 /// <list type="bullet">
 /// <item>Fallo al conectar (la llamada no salio; connect + handshake con plazo <see cref="GrainsOptions.ConnectTimeoutMs"/>): el host queda
 /// sospechoso <see cref="GrainsClient.SuspectMs"/> y la llamada va al
-/// siguiente host por rango, que activa la clave y lee su estado persistido.</item>
+/// siguiente host por rango, que activa la clave y lee su estado persistido. Cada conexion nueva se abre con una sonda sin efectos
+/// (Deliver sin tramas), asi un handshake fallido que llega como <see cref="IOException"/> tampoco se confunde con una llamada en vuelo.
+/// Una llamada no procesada (<c>UnprocessedRequestException</c> de LSL) tambien va al siguiente.</item>
 /// <item>Conexion perdida con la llamada en vuelo: el host queda sospechoso y la llamada falla (quizas se ejecuto: no se repite); las
 /// siguientes van al siguiente host.</item>
 /// <item>Conexion perdida sin llamada en vuelo (<c>StreamConnection.ConnectionLost</c> de LSL): el host queda sospechoso al momento, y la
@@ -121,16 +123,27 @@ public sealed class PlacedRouter<TKey, TCodec>
             for (int attempt = 1; ; attempt++)
             {
                 int host = _client.Target(ranks);
+                GrainsPeerLink link = _client.Link(host);
                 PlacedReplyLease reply;
+                bool sending = false;
 
                 try
                 {
-                    reply = await _client.Link(host).Connection
+                    // Sin conexion abierta conocida, la abre una sonda sin efectos (Deliver sin tramas): un fallo al conectar o en el
+                    // handshake, que puede llegar como IOException, igual que una conexion perdida en vuelo, se ve antes de enviar la llamada.
+                    if (!_client.IsOpen(host))
+                    {
+                        await link.GrainsPeer.DeliverAsync(request.Epoch, [], token).ConfigureAwait(false);
+                        _client.Opened(host);
+                    }
+
+                    sending = true;
+                    reply = await link.Connection
                         .GetRawAsync(GrainsPeerLink.InvokeOpId, request, PlacedRequest.Write, PlacedReplyLease.Read, token).ConfigureAwait(false);
                 }
-                catch (Exception e) when (e is SocketException or TimeoutException or AuthenticationException && !token.IsCancellationRequested)
+                catch (Exception e) when ((sending ? NotSent(e) : e is IOException || NotSent(e)) && !token.IsCancellationRequested)
                 {
-                    // Lanzadas al abrir la conexion (connect y handshake): la llamada no salio, asi que puede ir a otro host.
+                    // La llamada no salio (o no se proceso): puede ir a otro host.
                     _client.Suspect(host);
                     if (attempt < ranks.Length && _client.AnyAvailable(ranks)) continue;
                     throw;
@@ -151,6 +164,20 @@ public sealed class PlacedRouter<TKey, TCodec>
             ArrayPool<byte>.Shared.Return(body);
         }
     }
+
+    /// <summary>
+    /// Excepciones de una llamada que no llego a ejecutarse. <see cref="SocketException"/>, <see cref="TimeoutException"/> y
+    /// <see cref="AuthenticationException"/> solo salen de abrir la conexion (connect y handshake con plazo; LSL no tiene plazo por llamada,
+    /// y un fallo de lectura o escritura del socket llega envuelto en <see cref="IOException"/>). <c>UnprocessedRequestException</c> de LSL
+    /// (interna): la conexion se cerro antes de enviar o el host la cerro con su trama de cierre, que solo envia sin nada en curso (LSL ya la
+    /// reintento en conexiones nuevas). Cualquier otra <see cref="IOException"/> durante la llamada (en vuelo, o el handshake de una
+    /// reconexion interna de LSL, que no se distinguen) puede haberse ejecutado: no se repite.
+    /// </summary>
+    internal static bool NotSent(Exception e) =>
+        e is SocketException or TimeoutException or AuthenticationException || e.GetType().FullName == UnprocessedRequestType;
+
+    /// <summary>Nombre del tipo interno de LSL; lo fija <c>PlacedRouterTest</c>.</summary>
+    internal const string UnprocessedRequestType = "SourceCrafter.LiteSpeedLink.Client.UnprocessedRequestException";
 }
 
 /// <summary>

@@ -26,6 +26,8 @@ public sealed class GrainsClient : IAsyncDisposable
     readonly GrainsPeerLink[] _links;
     // Llamadas colocadas: fin de la sospecha de cada host (0 = no sospechoso), compartido por todos sus routers.
     readonly long[] _suspectUntil;
+    // Llamadas colocadas: conexion con el host abierta por una sonda y no perdida desde entonces (ver PlacedRouter).
+    readonly bool[] _open;
     // Routers replicados de este cliente, con clave debil: uno liberado y sin referencias sale solo de la tabla.
     readonly ConditionalWeakTable<object, Action<int>> _routers = new();
     int _suspectMs = 2000;
@@ -35,6 +37,7 @@ public sealed class GrainsClient : IAsyncDisposable
         _topology = topology;
         _links = links;
         _suspectUntil = new long[links.Length];
+        _open = new bool[links.Length];
         for (int i = 0; i < links.Length; i++)
         {
             int host = i;
@@ -46,6 +49,7 @@ public sealed class GrainsClient : IAsyncDisposable
     // siguiente por rango (sin gastar el plazo de connect en el host caido) y los routers replicados lo tratan como una perdida.
     void Lost(int host)
     {
+        Volatile.Write(ref _open[host], false);
         Suspect(host);
         foreach (KeyValuePair<object, Action<int>> router in _routers) router.Value(host);
         HostLost?.Invoke(host);
@@ -153,6 +157,12 @@ public sealed class GrainsClient : IAsyncDisposable
     }
 
     internal void Suspect(int host) => Volatile.Write(ref _suspectUntil[host], Math.Max(1, Environment.TickCount64 + SuspectMs));
+
+    // Conservador ante carreras: un aviso de perdida tardio solo cuesta otra sonda, y una conexion cerrada sin aviso (trama de cierre
+    // del host) deja la marca puesta, asi que un fallo al reconectar dentro de la llamada cuenta como quizas ejecutada (falla).
+    internal bool IsOpen(int host) => Volatile.Read(ref _open[host]);
+
+    internal void Opened(int host) => Volatile.Write(ref _open[host], true);
 
     // Lectura antes de escribir: en el camino normal no se ensucia la linea de cache compartida.
     internal void Trust(int host)
