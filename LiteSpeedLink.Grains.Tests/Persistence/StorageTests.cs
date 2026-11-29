@@ -44,6 +44,9 @@ public sealed class MemoryGrainStorageTest
 
     [Fact]
     public Task DuplicateActivationLosesAndReactivationReloads() => StorageConformance.DuplicateActivationLosesAndReactivationReloads(_storage);
+
+    [Fact]
+    public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(_storage);
 }
 
 /// <summary>Contra el Redis de <c>LSL_TEST_REDIS</c> (por defecto el contenedor local); se salta si no responde.</summary>
@@ -63,6 +66,9 @@ public sealed class RedisGrainStorageTest : IAsyncLifetime
 
     [RedisFact]
     public Task DuplicateActivationLosesAndReactivationReloads() => StorageConformance.DuplicateActivationLosesAndReactivationReloads(Storage);
+
+    [RedisFact]
+    public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(Storage);
 
     [RedisFact]
     public Task UnitWithTheKeySeparatorIsRejected() => Assert.ThrowsAsync<ArgumentException>(() => Storage.ReadAsync("Test:IUnit", new byte[] { 1 }).AsTask());
@@ -92,6 +98,10 @@ public sealed class PostgresGrainStorageTest : IAsyncLifetime
 
     [PostgresFact]
     public Task DuplicateActivationLosesAndReactivationReloads() => StorageConformance.DuplicateActivationLosesAndReactivationReloads(Storage);
+
+    /// <summary>Las escrituras a la vez van en tandas (<c>NpgsqlBatch</c>): cada sentencia compara su etag y un conflicto no aborta las demas.</summary>
+    [PostgresFact]
+    public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(Storage);
 
     [Fact]
     public void TableNameIsAnIdentifier()

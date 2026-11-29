@@ -22,14 +22,20 @@ public sealed class PostgresGrainStorageOptions
 /// <summary>
 /// <see cref="IGrainStorage"/> en PostgreSQL: una fila por grain (<c>unit</c>, <c>key</c>) con el estado y su <c>version</c> (el etag).
 /// La primera escritura inserta (<c>ON CONFLICT DO NOTHING</c>); las demas, <c>UPDATE ... WHERE version = etag</c>. Si no cambia nada es
-/// un conflicto, y una lectura aparte da la version guardada que se informa. El borrado deja la fila sin estado (lapida).
+/// un conflicto, y una lectura aparte da la version guardada que se informa. El borrado deja la fila sin estado (lapida). Las escrituras
+/// concurrentes se agrupan en una tanda (una ida y vuelta, un commit) y las sentencias se preparan en cada conexion.
 /// </summary>
 public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDisposable
 {
+    // ponytail: tope fijo de sentencias por tanda; con mas escrituras en cola van en la siguiente.
+    const int MaxBatch = 256;
+
     readonly NpgsqlDataSource _source;
     readonly string _create, _read, _insert, _update, _clear, _version;
     readonly SemaphoreSlim _schemaGate = new(1, 1);
+    readonly System.Collections.Concurrent.ConcurrentQueue<PendingWrite> _writes = new();
     volatile bool _schemaReady;
+    int _flushing;
 
     public PostgresGrainStorage(PostgresGrainStorageOptions options)
     {
@@ -47,9 +53,15 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
         _clear = $"UPDATE {t} SET state = NULL, version = version + 1 WHERE unit = $1 AND key = $2 AND version = $3 RETURNING version";
         _version = $"SELECT version FROM {t} WHERE unit = $1 AND key = $2";
 
-        // Slim: solo los tipos basicos (text, bytea, bigint), menos codigo con Native AOT.
-        _source = new NpgsqlSlimDataSourceBuilder(options.ConnectionString).Build();
+        // Slim: solo los tipos basicos (text, bytea, bigint), menos codigo con Native AOT. Sus sentencias son pocas y fijas: preparadas en
+        // cada conexion del pool (Npgsql las prepara al AutoPrepareMinUsages-esimo uso), salvo que la cadena ya fije Max Auto Prepare.
+        var builder = new NpgsqlSlimDataSourceBuilder(options.ConnectionString);
+        if (builder.ConnectionStringBuilder.MaxAutoPrepare == 0) builder.ConnectionStringBuilder.MaxAutoPrepare = AutoPrepared;
+        _source = builder.Build();
     }
+
+    // Las 6 sentencias del almacen (create, read, insert, update, clear, version) caben de sobra.
+    const int AutoPrepared = 8;
 
     public async ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
     {
@@ -69,12 +81,91 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
         await EnsureSchemaAsync().ConfigureAwait(false);
 
-        await using var command = Command(expected is null ? _insert : _update, unit, key);
-        command.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = state });
+        var write = new PendingWrite(unit, key, state, expected);
+        _writes.Enqueue(write);
+        if (Interlocked.CompareExchange(ref _flushing, 1, 0) == 0) _ = FlushAsync();
 
-        if (expected is { } version) command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = version });
+        if (await write.Task.ConfigureAwait(false) is { } version) return Etag(version);
 
-        return Etag(await CompareAndSetAsync(command, unit, key, etag).ConfigureAwait(false));
+        // Conflicto, con la version guardada leida despues (la del instante del conflicto podria ya ser otra).
+        var stored = await StoredAsync(unit, key).ConfigureAwait(false);
+
+        throw new GrainStateConflictException(unit, stored is { } v ? Etag(v) : null, etag);
+    }
+
+    // Un solo vaciado a la vez por almacen: las escrituras que llegan mientras una tanda esta en vuelo van juntas en la siguiente, un
+    // NpgsqlBatch (una ida y vuelta y una transaccion implicita: un commit por tanda). Cada sentencia compara su propio etag; un conflicto
+    // no cambia su fila ni aborta las demas. Una tanda que falla (conexion, commit) falla todas sus escrituras.
+    async Task FlushAsync()
+    {
+        var batch = new List<PendingWrite>();
+        var versions = new List<long?>();
+
+        while (true)
+        {
+            while (batch.Count < MaxBatch && _writes.TryDequeue(out var next)) batch.Add(next);
+
+            if (batch.Count == 0)
+            {
+                Volatile.Write(ref _flushing, 0);
+
+                // Una escritura encolada justo antes de bajar la marca no tendria quien la vacie: se sigue si nadie la tomo.
+                if (_writes.IsEmpty || Interlocked.CompareExchange(ref _flushing, 1, 0) != 0) return;
+
+                continue;
+            }
+
+            // Mismo orden de filas en todos los procesos: dos tandas con filas comunes (activaciones duplicadas) no se bloquean en cruz.
+            batch.Sort(PendingWrite.RowOrder);
+
+            try
+            {
+                await using (var command = _source.CreateBatch())
+                {
+                    foreach (var write in batch)
+                    {
+                        var statement = new NpgsqlBatchCommand(write.Expected is null ? _insert : _update);
+                        Bind(statement.Parameters, write.Unit, write.Key);
+                        statement.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = write.State });
+                        if (write.Expected is { } expected) statement.Parameters.Add(new NpgsqlParameter<long> { TypedValue = expected });
+                        command.BatchCommands.Add(statement);
+                    }
+
+                    await using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
+
+                    do versions.Add(await reader.ReadAsync().ConfigureAwait(false) ? reader.GetInt64(0) : null);
+                    while (await reader.NextResultAsync().ConfigureAwait(false));
+                }
+
+                if (versions.Count != batch.Count) throw new InvalidOperationException($"The write batch returned {versions.Count} results for {batch.Count} statements.");
+
+                // Solo con el lector consumido (la transaccion implicita ya confirmada) se responde.
+                for (var i = 0; i < batch.Count; i++) batch[i].TrySetResult(versions[i]);
+            }
+            catch (Exception e)
+            {
+                foreach (var write in batch) write.TrySetException(e);
+            }
+
+            batch.Clear();
+            versions.Clear();
+        }
+    }
+
+    // La espera de cada escritura: la version nueva, o null si su etag no coincidio.
+    sealed class PendingWrite(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, long? expected)
+        : TaskCompletionSource<long?>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        public static readonly Comparison<PendingWrite> RowOrder = static (a, b) =>
+            string.CompareOrdinal(a.Unit, b.Unit) is var unit and not 0 ? unit : a.Key.Span.SequenceCompareTo(b.Key.Span);
+
+        public string Unit { get; } = unit;
+
+        public ReadOnlyMemory<byte> Key { get; } = key;
+
+        public ReadOnlyMemory<byte> State { get; } = state;
+
+        public long? Expected { get; } = expected;
     }
 
     public async ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag)
@@ -117,9 +208,14 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
     NpgsqlCommand Command(string sql, string unit, ReadOnlyMemory<byte> key)
     {
         var command = _source.CreateCommand(sql);
-        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = unit });
-        command.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = key });
+        Bind(command.Parameters, unit, key);
         return command;
+    }
+
+    static void Bind(NpgsqlParameterCollection parameters, string unit, ReadOnlyMemory<byte> key)
+    {
+        parameters.Add(new NpgsqlParameter<string> { TypedValue = unit });
+        parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = key });
     }
 
     // Un etag que no es una version de este almacen nunca coincide: conflicto sin ida y vuelta.

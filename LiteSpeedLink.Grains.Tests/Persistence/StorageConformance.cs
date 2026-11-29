@@ -190,6 +190,44 @@ static class StorageConformance
     static async Task<GrainStateConflictException> Conflict<T>(Func<ValueTask<T>> write) =>
         (await write.Invoking(w => w().AsTask()).Should().ThrowAsync<GrainStateConflictException>()).Which;
 
+    /// <summary>
+    /// Escrituras a la vez (un almacen puede agruparlas en una tanda): cada una compara su propio etag; de las que compiten por un mismo
+    /// registro, con el mismo etag o sin registro, gana una y las demas ven el etag de la ganadora.
+    /// </summary>
+    public static async Task ConcurrentWritesCompareAndSetEach(IGrainStorage storage)
+    {
+        var unit = Unit();
+        byte[][] keys = [.. Enumerable.Range(0, 64).Select(i => new byte[] { 9, (byte)i })];
+
+        var first = await Task.WhenAll(keys.Select(k => storage.WriteAsync(unit, k, k, null).AsTask()));
+
+        for (var i = 0; i < keys.Length; i++)
+        {
+            var read = await storage.ReadAsync(unit, keys[i]);
+            read.State.Should().Equal(keys[i]);
+            read.Etag.Should().Be(first[i]);
+        }
+
+        foreach (var (key, etag) in new[] { (keys[0], (string?)first[0]), (new byte[] { 8 }, null) })
+        {
+            var outcomes = await Task.WhenAll(Enumerable.Range(0, 8).Select(async i =>
+            {
+                try
+                {
+                    return (Etag: await storage.WriteAsync(unit, key, new[] { (byte)i }, etag), Conflict: (GrainStateConflictException?)null);
+                }
+                catch (GrainStateConflictException e)
+                {
+                    return (Etag: (string?)null, Conflict: e);
+                }
+            }));
+
+            var winner = outcomes.Where(o => o.Etag is not null).Should().ContainSingle().Which.Etag;
+            outcomes.Where(o => o.Conflict is not null).Should().HaveCount(7).And.OnlyContain(o => o.Conflict!.StoredEtag == winner);
+            (await storage.ReadAsync(unit, key)).Etag.Should().Be(winner);
+        }
+    }
+
     static string Unit() => "Test.IUnit." + Guid.NewGuid().ToString("N");
 }
 
