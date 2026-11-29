@@ -75,6 +75,10 @@ public sealed class PlacedEndToEndTest
     [NetworkTest.LoopbackAliasFact]
     public Task MemoryStore() => RunAsync(new MemoryGrainStorage());
 
+    /// <summary>La misma prueba con la red de grains sin TLS (<see cref="GrainsSetup.Plaintext"/>, <see cref="GrainsClient.CreatePlaintext"/>).</summary>
+    [NetworkTest.LoopbackAliasFact]
+    public Task PlaintextMemoryStore() => RunAsync(new MemoryGrainStorage(), plaintext: true);
+
     /// <summary>
     /// Un dueno vivo para TCP pero atascado (acepta y nunca hace el handshake), como un host recien caido cuyo connect Windows reintenta:
     /// pasado <see cref="GrainsOptions.ConnectTimeoutMs"/> queda sospechoso y la llamada va al siguiente por rango, sin esperar los 10 s del
@@ -131,19 +135,21 @@ public sealed class PlacedEndToEndTest
         await RunAsync(redis);
     }
 
-    static async Task RunAsync(IGrainStorage storage)
+    static async Task RunAsync(IGrainStorage storage, bool plaintext = false)
     {
         SharedPlacedStorage.Inner = storage;
         int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
         var hosts = new (TcpListener Listener, PlacedHost Host)?[3];
         GrainsOptions Options(int? self) => PlacedEndToEndTest.Options(ports, self);
+        GrainsSetup Setup(int i) => plaintext ? GrainsSetup.Plaintext(Options(i)) : new GrainsSetup(Options(i), HostCerts[i], Ca);
+        GrainsClient Client() => plaintext ? GrainsClient.CreatePlaintext(Options(null)) : GrainsClient.Create(Options(null), ClientCert, Ca);
         Func<long, int, int> Rank = Ranks(ports);
 
         try
         {
             for (int i = 0; i < 3; i++)
             {
-                PlacedHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca);
+                PlacedHost.Next = Setup(i);
                 TcpListener listener = PlacedHost.Start(0);
                 hosts[i] = (listener, PlacedHost.Last!);
                 Assert.NotNull(PlacedHost.Last!.GrainsNode);
@@ -151,7 +157,7 @@ public sealed class PlacedEndToEndTest
 
             int lslPort = ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port;
             // Sospecha larga: ninguna llamada vuelve a probar el host caido durante la prueba (cada connect rechazado tarda hasta Grains.ConnectTimeoutMs).
-            await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using GrainsClient grains = Client();
             grains.SuspectMs = 60_000;
             await using var link = new PlacedLink("127.0.0.1", lslPort) { Grains = grains };
 
@@ -171,10 +177,22 @@ public sealed class PlacedEndToEndTest
             long[] moved = [.. keys.Where(k => Rank(k, 0) == victim)];
             await hosts[victim]!.Value.Host.StopGrainsAsync();
 
-            // Sus claves van al siguiente por rango, que las activa y lee el estado guardado; las demas no se mueven.
+            // Sus claves van al siguiente por rango, que las activa y lee el estado guardado; las demas no se mueven. Si el cliente aun no vio
+            // cerrarse su conexion con el dueno parado, la primera llamada sale por ella y falla (a lo sumo una vez, sin repeticion) y deja el
+            // host sospechoso; el dueno parado no la ejecuto, asi que se repite.
             foreach (long key in moved)
             {
-                (await link.PlacedCounter.AddAsync(key, 100)).Should().Be(key + 101, "key {0} reloads its state on the next host", key);
+                long added;
+                try
+                {
+                    added = await link.PlacedCounter.AddAsync(key, 100);
+                }
+                catch (IOException) when (key == moved[0])
+                {
+                    added = await link.PlacedCounter.AddAsync(key, 100);
+                }
+
+                added.Should().Be(key + 101, "key {0} reloads its state on the next host", key);
                 (await link.PlacedCounter.WhereAsync(key)).Should().Be(Rank(key, 1));
             }
 
@@ -183,10 +201,10 @@ public sealed class PlacedEndToEndTest
             // Vuelve el dueno mientras el siguiente tiene la clave activa: dos activaciones de la misma clave. El contenedor del dueno conserva
             // la suya, con un etag viejo; un cliente sin sospechas va al dueno y su escritura pierde por etag.
             long moved0 = moved[0];
-            PlacedHost.Next = new GrainsSetup(Options(victim), HostCerts[victim], Ca);
+            PlacedHost.Next = Setup(victim);
             await hosts[victim]!.Value.Host.StartGrainsAsync();
 
-            await using GrainsClient fresh = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using GrainsClient fresh = Client();
             await using var other = new PlacedLink("127.0.0.1", lslPort) { Grains = fresh };
 
             (await other.PlacedCounter.WhereAsync(moved0)).Should().Be(victim);

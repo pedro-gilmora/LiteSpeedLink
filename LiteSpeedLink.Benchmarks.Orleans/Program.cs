@@ -11,7 +11,7 @@ using LiteSpeedLink.Benchmarks.Orleans;
 // El resto va a BenchmarkDotNet.
 if (args.Contains("--check") || args.Contains("--check-parity"))
 {
-    foreach (ParityBenchmarks p in new ParityBenchmarks[] { new ParityA_OneHost(), new ParityB_OneHostMtls(), new ParityD_ThreeHostsMtls(), new ParityE_Redis(), new ParityE_Postgres() })
+    foreach (ParityBenchmarks p in new ParityBenchmarks[] { new ParityA_OneHost(), new ParityB_OneHostMtls(), new ParityC_ThreeHosts(), new ParityD_ThreeHostsMtls(), new ParityE_Redis(), new ParityE_Postgres() })
     {
         await p.CheckAsync();
         Console.WriteLine($"OK: {p.GetType().Name}");
@@ -64,6 +64,6 @@ if (args.Length > 0 && args[0] == "--failover")
 
 var rest = args.Where(a => a != "--fast").ToArray();
 BenchmarkSwitcher.FromTypes([typeof(OrleansComparisonBenchmarks), typeof(ReplicatedComparisonBenchmarks), typeof(ParityA_OneHost), typeof(ParityB_OneHostMtls),
-        typeof(ParityD_ThreeHostsMtls), typeof(ParityE_Redis), typeof(ParityE_Postgres)])
+        typeof(ParityC_ThreeHosts), typeof(ParityD_ThreeHostsMtls), typeof(ParityE_Redis), typeof(ParityE_Postgres)])
     .Run(rest.Length == 0 ? ["--filter", "*"] : rest, args.Contains("--fast") ? HarnessConfig.Fast : HarnessConfig.Instance);
 return 0;

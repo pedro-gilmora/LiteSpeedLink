@@ -361,6 +361,24 @@ public sealed class NetworkTest
         options.Hosts.Select(h => (h.Address, h.Zone)).Should().Equal(("10.0.0.1:5000", "a"), ("node-b:5000", null), ("[::1]:5002", "c"));
     }
 
+    /// <summary>Texto plano solo en codigo: ni la configuracion lo activa ni un certificado que falta degrada a el.</summary>
+    [Fact]
+    public void PlaintextIsOnlyExplicit()
+    {
+        const string json = """{ "Grains": { "Epoch": 1, "Self": 0, "Plaintext": true, "Hosts": [ { "Address": "127.0.0.1:5000" } ] } }""";
+        IConfiguration configuration = new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json))).Build();
+        GrainsOptions options = configuration.GetSection("Grains").Get<GrainsOptions>()!;
+        options.Plaintext.Should().BeFalse();
+
+        FluentActions.Invoking(() => GrainsNode.Create(options, null, null)).Should().Throw<ArgumentNullException>();
+        FluentActions.Invoking(() => GrainsClient.Create(options, null!, null!)).Should().Throw<ArgumentNullException>();
+
+        GrainsSetup plain = GrainsSetup.Plaintext(options);
+        plain.Options.Plaintext.Should().BeTrue();
+        options.Plaintext.Should().BeFalse("the caller's options are not changed");
+        FluentActions.Invoking(() => GrainsNode.Create(plain.Options, HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*no certificates*");
+    }
+
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
         int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs) : IAsyncDisposable

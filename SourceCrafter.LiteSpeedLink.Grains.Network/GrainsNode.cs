@@ -49,39 +49,38 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     long _unidentifiedFrames;
     long _rejectedCalls;
 
-    GrainsNode(GrainsHost host, LslRaftTransport transport, X509Certificate2 certificate, X509Certificate2 clusterCa, bool hasStatePath)
+    GrainsNode(GrainsHost host, LslRaftTransport transport, ClusterCredentials credentials, bool hasStatePath)
     {
         _host = host;
         _transport = transport;
         _epoch = host.Topology.Epoch;
         _hasStatePath = hasStatePath;
-        _listener = new PeerListener(host.Topology, host.SelfIndex, certificate, clusterCa, this);
+        _listener = new PeerListener(host.Topology, host.SelfIndex, credentials, this);
     }
 
     /// <summary>
     /// <paramref name="certificate"/>: el de este host (con clave privada; su SAN es el nombre o IP de su direccion en
     /// <see cref="GrainsOptions.Hosts"/>; EKU de servidor y de cliente, porque se presenta en los dos papeles). <paramref name="clusterCa"/>:
-    /// la CA que firma los certificados del cluster; es la unica raiz de confianza.
+    /// la CA que firma los certificados del cluster; es la unica raiz de confianza. Con <see cref="GrainsOptions.Plaintext"/> (solo desde
+    /// <see cref="GrainsSetup.Plaintext"/>) los dos son null: red sin TLS.
     /// </summary>
-    public static GrainsNode Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null)
+    public static GrainsNode Create(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(certificate);
-        ArgumentNullException.ThrowIfNull(clusterCa);
-        if (!certificate.HasPrivateKey) throw new ArgumentException($"The host certificate '{certificate.Subject}' has no private key.", nameof(certificate));
+        ClusterCredentials credentials = ClusterCredentials.Of(options, certificate, clusterCa, host: true);
 
         GrainTopology topology = options.ToTopology();
         int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
         if ((uint)self >= (uint)topology.Count) throw new ArgumentOutOfRangeException(nameof(options), $"Grains.Self {self} is not an index of Grains.Hosts.");
 
-        var transport = new LslRaftTransport(topology, self, certificate, clusterCa, options.ConnectTimeoutMs);
+        var transport = new LslRaftTransport(topology, self, credentials);
         // Sin StatePath (un host solo con unidades colocadas) no hay estado de Raft que guardar; AddUnit lo exige a una replicada.
         bool hasStatePath = !string.IsNullOrWhiteSpace(options.StatePath);
         IRaftStateStore store = hasStatePath ? new FileRaftStateStore(options.StatePath!) : new MemoryRaftStateStore();
         try
         {
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
-            return new GrainsNode(host, transport, certificate, clusterCa, hasStatePath);
+            return new GrainsNode(host, transport, credentials, hasStatePath);
         }
         catch
         {

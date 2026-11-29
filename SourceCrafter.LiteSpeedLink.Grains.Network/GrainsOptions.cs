@@ -35,10 +35,25 @@ public sealed class GrainsOptions
     /// </summary>
     public int ConnectTimeoutMs { get; set; } = DefaultConnectTimeoutMs;
 
+    /// <summary>
+    /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
+    /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Plaintext"/>.
+    /// </summary>
+    public bool Plaintext => _plaintext;
+
+    bool _plaintext;
+
+    // Copia en texto plano: quien lo pide en codigo no cambia las opciones que le pasaron (pueden ser el setting compartido del contenedor).
+    internal GrainsOptions AsPlaintext()
+    {
+        var copy = (GrainsOptions)MemberwiseClone();
+        copy._plaintext = true;
+        return copy;
+    }
+
     internal GrainTopology ToTopology()
     {
         if (Hosts is null || Hosts.Length == 0) throw new ArgumentException("Grains.Hosts needs at least one host.");
-        if (ConnectTimeoutMs <= 0) throw new ArgumentException($"Grains.ConnectTimeoutMs must be positive (was {ConnectTimeoutMs}).");
         var topology = new GrainTopology(Epoch, Array.ConvertAll(Hosts, h => new GrainHostInfo(h?.Address!, h?.Zone)));
 
         // La identidad de un par es el SAN de su certificado (nombre o IP), sin puerto: dos hosts con el mismo nombre no se distinguen.
@@ -58,13 +73,33 @@ public sealed class GrainsOptions
 /// Lo que el host generado necesita para arrancar su <see cref="GrainsNode"/>: lo devuelve el metodo parcial <c>ConfigureGrains()</c>
 /// que el contenedor implementa (desde un <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> y certificados cargados en codigo).
 /// </summary>
-/// <param name="Certificate">El de este host, con clave privada y SAN con el nombre o IP de su direccion en <see cref="GrainsOptions.Hosts"/>.</param>
-/// <param name="ClusterCa">La CA del cluster: unica raiz de confianza.</param>
-public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2 Certificate, X509Certificate2 ClusterCa)
+/// <param name="Certificate">El de este host, con clave privada y SAN con el nombre o IP de su direccion en <see cref="GrainsOptions.Hosts"/>.
+/// Null solo en <see cref="Plaintext"/>.</param>
+/// <param name="ClusterCa">La CA del cluster: unica raiz de confianza. Null solo en <see cref="Plaintext"/>.</param>
+public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certificate, X509Certificate2? ClusterCa)
 {
     public RaftOptions? Raft { get; init; }
 
     public GrainsHostOptions? Host { get; init; }
+
+    /// <summary>
+    /// Red de grains sin TLS, solo para redes de confianza (red privada, pruebas locales), como <c>AllowUntrustedPeers</c> de LSL
+    /// (SCLSL027): cualquiera que alcance el puerto de un host puede llamar a sus grains, y los cuerpos se deserializan con MemoryPack,
+    /// seguro solo con datos de confianza. Todos los hosts y clientes del cluster deben usarlo (<see cref="GrainsClient.CreatePlaintext"/>):
+    /// no hay negociacion, un extremo con TLS y otro sin el no se conectan.
+    /// <para>
+    /// Identidad de un par (tramas Raft de las unidades replicadas): solo de la configuracion, el host de <see cref="GrainsOptions.Hosts"/>
+    /// cuya IP (literal o resuelta al crear el nodo) es la de origen de la conexion; ninguna o varias: sin identidad (sus tramas se cuentan y
+    /// se descartan). Cada host necesita su propia IP de origen: en una sola maquina con alias de loopback (127.0.0.2, ...) todas las
+    /// conexiones salen de 127.0.0.1 (se atribuyen al host 0 y los mensajes cuyo remitente no cuadra se descartan), asi que ahi solo sirven
+    /// las unidades colocadas, que no usan la identidad.
+    /// </para>
+    /// </summary>
+    public static GrainsSetup Plaintext(GrainsOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return new(options.AsPlaintext(), null, null);
+    }
 }
 
 public sealed class GrainsHostEntry

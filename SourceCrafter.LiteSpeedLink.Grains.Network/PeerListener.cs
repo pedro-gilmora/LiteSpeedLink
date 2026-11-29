@@ -22,8 +22,11 @@ internal sealed class PeerListener : IAsyncDisposable
     const int AcceptRetryDelayMs = 100;
 
     readonly TcpListener _listener;
-    readonly SslServerAuthenticationOptions _tls;
+    // Null en texto plano (GrainsOptions.Plaintext).
+    readonly SslServerAuthenticationOptions? _tls;
     readonly (string? Name, IPAddress? Ip)[] _hosts;
+    // Texto plano: IPs de cada host segun la configuracion (literal o resuelta al crear el nodo); la identidad de un par sale solo de aqui.
+    readonly IPAddress[][]? _hostAddresses;
     readonly IPeerSink _sink;
     readonly CancellationTokenSource _stop = new();
     readonly SemaphoreSlim _slots = new(Server.MaxConnections);
@@ -33,24 +36,42 @@ internal sealed class PeerListener : IAsyncDisposable
     int _active = 1;
     int _state;
 
-    public PeerListener(GrainTopology topology, int selfIndex, X509Certificate2 certificate, X509Certificate2 clusterCa, IPeerSink sink)
+    public PeerListener(GrainTopology topology, int selfIndex, ClusterCredentials credentials, IPeerSink sink)
     {
-        if (!certificate.HasPrivateKey) throw new ArgumentException($"The host certificate '{certificate.Subject}' has no private key.", nameof(certificate));
         PeerWire.Ensure();
         (string host, int port) = GrainsAddress.Parse(topology.Hosts[selfIndex].Address);
         _listener = IPAddress.TryParse(host, out IPAddress? ip) ? new TcpListener(ip, port) : TcpListener.Create(port);
         _listener.Server.NoDelay = true;
         _hosts = topology.Hosts.Select(h => ClusterTrust.NameOf(h.Address)).ToArray();
         _sink = sink;
+        if (credentials.Plaintext)
+        {
+            _hostAddresses = Array.ConvertAll(_hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!));
+            return;
+        }
+
         _tls = new SslServerAuthenticationOptions
         {
-            ServerCertificate = certificate,
+            ServerCertificate = credentials.Certificate,
             ClientCertificateRequired = true,
             EnabledSslProtocols = SslProtocols.Tls12,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            CertificateChainPolicy = ClusterTrust.Policy(clusterCa),
+            CertificateChainPolicy = ClusterTrust.Policy(credentials.ClusterCa!),
             RemoteCertificateValidationCallback = static (_, remote, _, errors) => remote is not null && errors == SslPolicyErrors.None,
         };
+    }
+
+    // ponytail: un nombre se resuelve una vez, al crear el nodo; si su IP cambia, sus conexiones quedan sin identidad hasta reiniciar.
+    static IPAddress[] Resolve(string name)
+    {
+        try
+        {
+            return Dns.GetHostAddresses(name);
+        }
+        catch (SocketException)
+        {
+            return [];
+        }
     }
 
     public void Start()
@@ -144,6 +165,15 @@ internal sealed class PeerListener : IAsyncDisposable
         {
             using TcpClient client = tcp;
             client.NoDelay = true;
+            if (_tls is null)
+            {
+                // Texto plano: identidad solo por la configuracion (IP de origen -> host).
+                var plain = new GrainsPeerHost { Session = new PeerSession(_sink, IdentityOf((client.Client.RemoteEndPoint as IPEndPoint)?.Address)) };
+                NetworkStream stream = client.GetStream();
+                await plain.ServeAsync(PipeReader.Create(stream), PipeWriter.Create(stream), token).ConfigureAwait(false);
+                return;
+            }
+
             var ssl = new SslStream(client.GetStream(), false);
             await using (ssl.ConfigureAwait(false))
             {
@@ -174,6 +204,23 @@ internal sealed class PeerListener : IAsyncDisposable
             _slots.Release();
             Exit();
         }
+    }
+
+    // Texto plano: el host cuya IP configurada es la de origen; ninguno o varios: -1 (sin identidad, como un cliente).
+    int IdentityOf(IPAddress? remote)
+    {
+        if (remote is null) return -1;
+        if (remote.IsIPv4MappedToIPv6) remote = remote.MapToIPv4();
+
+        int found = -1;
+        for (int i = 0; i < _hostAddresses!.Length; i++)
+        {
+            if (!Array.Exists(_hostAddresses[i], a => (a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a).Equals(remote))) continue;
+            if (found >= 0) return -1;
+            found = i;
+        }
+
+        return found;
     }
 
     void Exit()

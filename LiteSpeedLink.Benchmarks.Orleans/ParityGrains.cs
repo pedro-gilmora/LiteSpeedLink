@@ -119,8 +119,8 @@ public partial class ParityTlsHost;
 public sealed partial class ParityTlsLink;
 
 /// <summary>
-/// C/D/E: grains colocados (<c>[GrainCluster]</c>) en 3 hosts; las llamadas con clave van al dueno por la red de grains (TLS mutuo, hoy la
-/// unica variante). El listener LSL del host no se usa.
+/// C/D/E: grains colocados (<c>[GrainCluster]</c>) en 3 hosts; las llamadas con clave van al dueno por la red de grains (texto plano en C,
+/// TLS mutuo en D/E). El listener LSL del host no se usa.
 /// </summary>
 [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
 [ServiceProvider(exportTransients: true)]

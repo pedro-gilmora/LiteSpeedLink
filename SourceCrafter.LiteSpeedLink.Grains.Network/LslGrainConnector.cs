@@ -57,16 +57,23 @@ public sealed class GrainsClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(certificate);
         ArgumentNullException.ThrowIfNull(clusterCa);
-        if (!certificate.HasPrivateKey) throw new ArgumentException($"The client certificate '{certificate.Subject}' has no private key.", nameof(certificate));
+        return Create(options, ClusterCredentials.Of(options, certificate, clusterCa, host: false));
+    }
 
+    /// <summary>Cliente de un cluster sin TLS (<see cref="GrainsSetup.Plaintext"/>: solo redes de confianza).</summary>
+    public static GrainsClient CreatePlaintext(GrainsOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options = options.AsPlaintext();
+        return Create(options, ClusterCredentials.Of(options, null, null, host: false));
+    }
+
+    static GrainsClient Create(GrainsOptions options, ClusterCredentials credentials)
+    {
         PeerWire.Ensure();
         GrainTopology topology = options.ToTopology();
         var links = new GrainsPeerLink[topology.Count];
-        for (int i = 0; i < links.Length; i++)
-        {
-            (string host, int port) = GrainsAddress.Parse(topology.Hosts[i].Address);
-            links[i] = GrainsPeerLink.Connect(host, port, certificate, clusterCa, options.ConnectTimeoutMs);
-        }
+        for (int i = 0; i < links.Length; i++) links[i] = GrainsPeerLink.Connect(topology.Hosts[i].Address, credentials);
 
         return new GrainsClient(topology, links);
     }

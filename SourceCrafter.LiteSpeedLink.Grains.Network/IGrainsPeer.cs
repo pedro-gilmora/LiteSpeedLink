@@ -57,12 +57,53 @@ public sealed partial class GrainsPeerLink
     internal Client.TcpConnection Connection => __connection;
 
     // La misma conexion que el constructor generado (TLS mutuo, cadena, limites por operacion) con el plazo de connect + handshake del
-    // cluster: un host recien caido no retiene la llamada los ~2 s que Windows reintenta el SYN rechazado.
+    // cluster (un host recien caido no retiene la llamada los ~2 s que Windows reintenta el SYN rechazado), o en texto plano
+    // (GrainsOptions.Plaintext): el TLS es del transporte, no del contrato, y el host lo sirve PeerListener.
     GrainsPeerLink(Client.TcpConnection connection) => __connection = connection;
 
-    internal static GrainsPeerLink Connect(string host, int port, X509Certificate2 certificate, X509Certificate2 clusterCa, int connectTimeoutMs)
-        => new(new DnsEndPoint(host, port).AsTcpConnection(certificate, TlsMode.Mutual, CertificateCheck.Chain, maxMessageSize: static id => __MaxMessageSize(id),
-            chainPolicy: ClusterTrust.Policy(clusterCa), connectTimeoutMs: connectTimeoutMs));
+    internal static GrainsPeerLink Connect(string address, ClusterCredentials credentials)
+    {
+        (string host, int port) = GrainsAddress.Parse(address);
+        return new(new DnsEndPoint(host, port).AsTcpConnection(credentials.Certificate, credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, CertificateCheck.Chain,
+            maxMessageSize: static id => __MaxMessageSize(id), chainPolicy: credentials.Plaintext ? null : ClusterTrust.Policy(credentials.ClusterCa!),
+            connectTimeoutMs: credentials.ConnectTimeoutMs));
+    }
+}
+
+/// <summary>
+/// Credenciales del cluster de un extremo: TLS mutuo (certificado propio y CA del cluster) o texto plano, solo si las opciones lo
+/// declaran (<see cref="GrainsOptions.Plaintext"/>, puesto en codigo por <see cref="GrainsSetup.Plaintext"/> o
+/// <see cref="GrainsClient.CreatePlaintext"/>): un certificado que falta nunca degrada a texto plano.
+/// </summary>
+internal sealed class ClusterCredentials
+{
+    ClusterCredentials(X509Certificate2? certificate, X509Certificate2? clusterCa, int connectTimeoutMs)
+        => (Certificate, ClusterCa, ConnectTimeoutMs) = (certificate, clusterCa, connectTimeoutMs);
+
+    public X509Certificate2? Certificate { get; }
+
+    public X509Certificate2? ClusterCa { get; }
+
+    public int ConnectTimeoutMs { get; }
+
+    public bool Plaintext => ClusterCa is null;
+
+    public static ClusterCredentials Of(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, bool host)
+    {
+        if (options.ConnectTimeoutMs <= 0) throw new ArgumentException($"Grains.ConnectTimeoutMs must be positive (was {options.ConnectTimeoutMs}).");
+        if (options.Plaintext)
+        {
+            if (certificate is not null || clusterCa is not null)
+                throw new ArgumentException("Plaintext grains options (GrainsSetup.Plaintext, GrainsClient.CreatePlaintext) take no certificates.");
+            return new(null, null, options.ConnectTimeoutMs);
+        }
+
+        ArgumentNullException.ThrowIfNull(certificate);
+        ArgumentNullException.ThrowIfNull(clusterCa);
+        if (!certificate.HasPrivateKey)
+            throw new ArgumentException($"The {(host ? "host" : "client")} certificate '{certificate.Subject}' has no private key.", nameof(certificate));
+        return new(certificate, clusterCa, options.ConnectTimeoutMs);
+    }
 }
 
 // Transitorio: una instancia por llamada. Si el host generado abre un ambito por llamada, la sesion esta en su raiz (la instancia
