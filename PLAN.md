@@ -1365,7 +1365,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
   - Caida: si no se puede conectar con el host de la clave, la siguiente direccion. Una llamada que falla a mitad NO se reintenta en otro host (no se sabe si se ejecuto); solo importa si la operacion no es idempotente.
   - Limite aceptado: al mover una clave se pierde su estado en memoria (G3 lo cubre para quien persista).
   - Prueba: tres hosts locales; claves repartidas; con uno parado, sus claves van al siguiente y las demas no se mueven.
-- [x] **G3. Estado persistente** (paridad con Orleans; plan `docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md`; tareas 1-3 hechas; la fila que pierde, A x100, es la siguiente optimizacion).
+- [x] **G3. Estado persistente** (paridad con Orleans; plan `docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md`; tareas 1-3 hechas; pasada de optimizacion del 2026-11-29: todas las filas ganan salvo la primera corrida de E Redis 1 llamada, ruido que la repeticion invierte; ver Resultados).
   - [x] Tarea 1, estado persistente y almacenes:
     - Superficie: `[Grain(Storage = "nombre")]` (clase o contrato, solo `Replicas = 1`) y la clase implementa `IPersistentGrain<TState>` (`IPersistentState<TState> State { get; set; }`). `IPersistentState<TState>` como el de Orleans: `State`, `Etag`, `RecordExists`, `ReadStateAsync`, `WriteStateAsync`, `ClearStateAsync`.
     - `IGrainStorage` (`ReadAsync`/`WriteAsync`/`ClearAsync` por unidad y bytes de la clave): etag `null` = se espera que no haya registro; etag distinto = `GrainStateConflictException` (`StoredEtag`, `CurrentEtag`). El etag es una version creciente por registro; el borrado deja una lapida con version nueva, asi un etag anterior (ni `null`) no resucita el estado (ABA).
@@ -1390,52 +1390,57 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Enrutado: el cliente LSL va directo al dueno (rendezvous); el de Orleans entra por un gateway, que reenvia al silo de la activacion (directorio y colocacion por defecto). Es diseno, no condicion.
       - Almacen: los singletons del contenedor LSL son estaticos, asi que los 3 hosts del proceso comparten un multiplexor de Redis y un `NpgsqlDataSource`; cada silo de Orleans tiene su multiplexor, y su ADO.NET usa el pool global de Npgsql (compartido por cadena). Tope de pool igual a los dos lados (`Maximum Pool Size=90`): el contenedor admite 100 conexiones y Orleans x100 llego a `53300 too many clients` sin el (`E-Postgres-failed-53300.log`). Esquemas propios de cada uno (Orleans: indice no unico y funcion `writetostorage`; LSL: clave primaria y `UPDATE ... WHERE version`). Estado: 9 B (MemoryPack) frente a 4 B. Almacenes de un solo nodo.
       - F compara garantias distintas: LSL R = 3 confirma en mayoria (log en memoria de las replicas hasta P3, estado duro en archivo) y sobrevive a la perdida de un host sin almacen externo; Orleans E depende de la durabilidad de un almacen de un nodo.
-      - Cliente LSL con `Continuations = Async` (por defecto, como las continuaciones de Orleans; ver C3).
+      - Cliente LSL: en la medida de antes (727f1df) con `Continuations = Async`; en la de despues con `PerRead`, el valor por defecto en TCP/UDS desde 0c124f7 (ver C2/C3). Orleans sin cambios.
       - `Allocated` es de todo el proceso a los dos lados (cliente y todos los hosts/silos).
-    - Resultados (BDN 0.15.8, .NET 10.0.15, i9-14900HX, una sesion el 2026-11-28 ~14:00-15:00; ratio = LSL / Orleans en tiempo y en bytes; WIN = LSL mas rapido y con menos bytes):
+      - C (solo en la medida de despues): la red de grains de LSL en texto plano (`GrainsSetup.Plaintext`, `GrainsClient.CreatePlaintext`) frente a 3 silos sin `UseTls`.
+      - Almacen Postgres de LSL (despues, eb737bb): sentencias autopreparadas (`Max Auto Prepare` = 8, que pone el almacen porque la cadena no lo fija; la cadena es la misma a los dos lados y el ADO.NET de Orleans la usa tal cual) y escrituras concurrentes en tandas `NpgsqlBatch` (un commit por tanda). La durabilidad no cambia: cada escritura responde despues del commit de su tanda.
+    - Pasada de optimizacion (2026-11-29), commits: `PerRead` por defecto (0c124f7), plazo corto de connect en la red de grains (`Grains.ConnectTimeoutMs` 250 ms, 3f05689), red de grains en texto plano para C (d607e29), almacen Postgres preparado y en tandas (eb737bb). Ningun cambio interno de LSL fuera de 0c124f7.
+    - Resultados (BDN 0.15.8, .NET 10.0.15, i9-14900HX, mismo `HarnessConfig`; antes = sesion del 2026-11-28 (727f1df); despues = una sesion el 2026-11-29 con toda la matriz A-F y el failover; ratio = LSL / Orleans en tiempo y en bytes, de la medida de despues; WIN = LSL mas rapido y con menos bytes; +- = desviacion tipica):
 
-      | Escenario | Fila | LSL | Orleans | Ratio tiempo / bytes | |
+      | Escenario | Fila | Antes LSL | Antes Orleans | Despues LSL | Despues Orleans | Ratio tiempo / bytes | |
+      |---|---|---|---|---|---|---|---|
+      | A. 1 host, sin TLS | 1 llamada | 58,4 us, 478 B | 69,1 us, 1536 B | 47,7 us, 482 B | 57,6 us, 1558 B | 0,83 / 0,31 | WIN |
+      | A. 1 host, sin TLS | x100 | 411,5 us (+-65), 60 599 B | 343,5 us (+-53), 155 167 B | 187,7 us (+-43), 61 596 B | 310,9 us (+-38), 154 947 B | 0,60 / 0,40 | WIN (antes LOSE) |
+      | B. 1 host, TLS mutuo | 1 llamada | 67,3 us, 485 B | 88,1 us, 1896 B | 58,4 us, 489 B | 63,5 us (+-10), 1892 B | 0,92 / 0,26 | WIN |
+      | B. 1 host, TLS mutuo | x100 | 223,3 us, 60 612 B | 407,9 us, 153 818 B | 164,9 us, 61 352 B | 399,5 us, 151 567 B | 0,41 / 0,40 | WIN |
+      | C. 3 hosts, sin TLS | 1 llamada | N/A | - | 61,7 us, 622 B | 79,1 us (+-15), 1861 B | 0,78 / 0,33 | WIN (antes N/A) |
+      | C. 3 hosts, sin TLS | x100 | N/A | - | 292,7 us (+-82), 94 498 B | 370,5 us (+-27), 171 764 B | 0,79 / 0,55 | WIN (LSL con dispersion alta) |
+      | D. 3 hosts, TLS mutuo | 1 llamada | 68,0 us, 663 B | 104,5 us, 1910 B | 67,6 us, 768 B | 107,3 us (+-20), 2436 B | 0,63 / 0,32 | WIN |
+      | D. 3 hosts, TLS mutuo | x100 | 333,9 us, 92 418 B | 461,4 us, 177 624 B | 295,0 us, 93 905 B | 393,4 us, 175 403 B | 0,75 / 0,54 | WIN |
+      | E. D + Redis | 1 llamada | 448,9 us, 2,18 KB | 556,2 us, 5,88 KB | 785,3 us (+-387; mediana 521,6), 2,27 KB | 512,5 us (+-53; mediana 519,1), 5,27 KB | 1,53 / 0,43 | **LOSE** (media; ruido, ver abajo) |
+      | E. D + Redis (repeticion, misma sesion) | 1 llamada | - | - | 380,6 us (+-26), 2,22 KB | 479,7 us (+-63), 5,73 KB | 0,79 / 0,39 | WIN |
+      | E. D + Redis | x100 | 1531 us, 285,95 KB | 1973 us (+-342), 516,05 KB | 1397 us (+-150), 287,57 KB | 2083 us (+-469), 514,33 KB | 0,67 / 0,56 | WIN |
+      | E. D + Redis (repeticion, misma sesion) | x100 | - | - | 1360 us, 287,84 KB | 1779 us, 514,12 KB | 0,76 / 0,56 | WIN |
+      | E. D + Postgres | 1 llamada | 2113 us (+-128), 3,8 KB | 2230 us (+-150), 10,9 KB | 1938 us (+-146), 4,18 KB | 2077 us (+-149), 11,26 KB | 0,93 / 0,37 | WIN (tiempo dentro del error) |
+      | E. D + Postgres | x100 | 10 723 us, 503,43 KB | 12 668 us, 1078,98 KB | 4754 us, 325,31 KB | 10 658 us, 1070,42 KB | 0,45 / 0,30 | WIN |
+      | F. R = 3 `[Durable]` frente a E Redis | 1 llamada | 153,7 us, 5,07 KB | 556,2 us, 5,88 KB | 141,5 us, 5,18 KB | 512,5 us, 5,27 KB | 0,28 / 0,98 | WIN |
+      | F. R = 3 `[Durable]` frente a E Postgres | 1 llamada | 153,7 us, 5,07 KB | 2230 us, 10,9 KB | 141,5 us, 5,18 KB | 2077 us, 11,26 KB | 0,07 / 0,46 | WIN |
+      | F. R = 3 `[Durable]` frente a E Redis | x100 | 1048 us, 455,04 KB | 1973 us, 516,05 KB | 819,8 us, 458,1 KB | 2083 us, 514,33 KB | 0,39 / 0,89 | WIN |
+      | F. R = 3 `[Durable]` frente a E Postgres | x100 | 1048 us, 455,04 KB | 12 668 us, 1078,98 KB | 819,8 us, 458,1 KB | 10 658 us, 1070,42 KB | 0,08 / 0,43 | WIN |
+
+      F: filas LSL de `ReplicatedComparisonBenchmarks` de la misma sesion (despues: input 74,6 us / 4,85 KB y x100 717,8 us / 445,67 KB; antes: 83,7 us / 4,86 KB y 832,7 us / 440,18 KB). Solo las filas LSL de E Postgres, medidas aparte el mismo dia para el almacen: sin cambios 2052 us y x100 9099 us (502 KB); con autopreparado 1939 / 8718 us; con autopreparado y tandas 1960 / 5417 us (325 KB).
+    - Failover (`--parity-failover 5`, fuera de BDN, mediana de 5): 3 hosts con TLS mutuo; el host de la clave en un proceso hijo, muerto con `Process.Kill` (sin aviso); tiempo desde la muerte hasta el primer Ok de una llamada a esa clave empezada despues, con la carga ligera de antes (bucle secuencial sobre 7 claves). LSL colocado con opciones por defecto (`SuspectMs` 2 s; despues tambien `Grains.ConnectTimeoutMs` 250 ms); F con los 3 hosts replicados en hijos y muerte del lider de la sonda. Orleans: silos 0-1 en el proceso y el 2 en el hijo, clave alojada en el hijo; membresia por defecto (`ProbeTimeout` 5 s, `NumMissedProbesLimit` 3, 2 votos) y afinada (1 s, 2).
+
+      | Escenario | Antes LSL | Despues LSL | Despues Orleans por defecto | Despues Orleans afinado | |
       |---|---|---|---|---|---|
-      | A. 1 host, sin TLS | 1 llamada | 58,4 us, 478 B | 69,1 us, 1536 B | 0,85 / 0,31 | WIN |
-      | A. 1 host, sin TLS | x100 | 411,5 us (+-65), 60 599 B | 343,5 us (+-53), 155 167 B | 1,20 / 0,39 | **LOSE** (tiempo) |
-      | A (repeticion) | x100 | 462,9 us (+-80), 60 586 B | 338,4 us (+-57), 154 965 B | 1,37 / 0,39 | **LOSE** (tiempo) |
-      | B. 1 host, TLS mutuo | 1 llamada | 67,3 us, 485 B | 88,1 us, 1896 B | 0,76 / 0,26 | WIN |
-      | B. 1 host, TLS mutuo | x100 | 223,3 us, 60 612 B | 407,9 us, 153 818 B | 0,55 / 0,39 | WIN |
-      | C. 3 hosts, sin TLS | - | N/A (red de grains solo con TLS mutuo) | - | - | N/A |
-      | D. 3 hosts, TLS mutuo | 1 llamada | 68,0 us, 663 B | 104,5 us, 1910 B | 0,65 / 0,35 | WIN |
-      | D. 3 hosts, TLS mutuo | x100 | 333,9 us, 92 418 B | 461,4 us, 177 624 B | 0,72 / 0,52 | WIN |
-      | E. D + Redis | 1 llamada | 448,9 us, 2,18 KB | 556,2 us, 5,88 KB | 0,81 / 0,37 | WIN |
-      | E. D + Redis | x100 | 1531 us, 285,95 KB | 1973 us (+-342), 516,05 KB | 0,78 / 0,55 | WIN |
-      | E. D + Postgres | 1 llamada | 2113 us (+-128), 3,8 KB | 2230 us (+-150), 10,9 KB | 0,95 / 0,35 | WIN (tiempo dentro del error) |
-      | E. D + Postgres | x100 | 10 723 us, 503,43 KB | 12 668 us, 1078,98 KB | 0,85 / 0,47 | WIN |
-      | F. R = 3 `[Durable]` frente a E Redis | 1 llamada | 153,7 us, 5,07 KB | 556,2 us, 5,88 KB | 0,28 / 0,86 | WIN |
-      | F. R = 3 `[Durable]` frente a E Postgres | 1 llamada | 153,7 us, 5,07 KB | 2230 us, 10,9 KB | 0,07 / 0,47 | WIN |
-      | F. R = 3 `[Durable]` frente a E Redis | x100 | 1048 us, 455,04 KB | 1973 us, 516,05 KB | 0,53 / 0,88 | WIN |
-      | F. R = 3 `[Durable]` frente a E Postgres | x100 | 1048 us, 455,04 KB | 12 668 us, 1078,98 KB | 0,08 / 0,42 | WIN |
+      | D | 21 ms | 14 ms [14, 12, 14, 15, 11] | 11 969 ms [11 194, 14 253, 11 969, 14 252, 11 825] | 2055 ms [2030, 2060, 2055, 2050, 2059] | WIN (855x / 147x) |
+      | E Redis | 19 ms | 15 ms [16, 13, 18, 15, 15] | 11 499 ms [11 146, 11 499, 11 339, 11 972, 14 183] | 2054 ms [2044, 2037, 2105, 2083, 2054] | WIN (767x / 137x) |
+      | E Postgres | 2064 ms | 277 ms [278, 276, 26, 277, 280] | 14 232 ms [14 232, 14 261, 12 115, 11 511, 14 238] | 2160 ms [2054, 2522, 2160, 2215, 2114] | WIN (51x / 7,8x; antes empate con el afinado) |
+      | F (R = 3, sin almacen) frente a Orleans E | 1300 ms | 1464 ms [1464, 1860, 2018, 1245, 1287] | 11 499 (Redis) / 14 232 (Postgres) | 2054 / 2160 | WIN |
 
-      F: filas LSL de `ReplicatedComparisonBenchmarks` en la misma sesion (input 83,7 us / 4,86 KB y x100 832,7 us / 440,18 KB, como referencia).
-    - Failover (`--parity-failover 5`, fuera de BDN, mediana de 5): 3 hosts con TLS mutuo; el host de la clave en un proceso hijo, muerto con `Process.Kill` (sin aviso); tiempo desde la muerte hasta el primer Ok de una llamada a esa clave empezada despues, con la carga ligera de antes (bucle secuencial sobre 7 claves). LSL colocado con opciones por defecto (`SuspectMs` 2 s); F con los 3 hosts replicados en hijos y muerte del lider de la sonda. Orleans: silos 0-1 en el proceso y el 2 en el hijo, clave alojada en el hijo; membresia por defecto (`ProbeTimeout` 5 s, `NumMissedProbesLimit` 3, 2 votos) y afinada (1 s, 2).
-
-      | Escenario | LSL | Orleans por defecto | Orleans afinado | |
-      |---|---|---|---|---|
-      | D | 21 ms [21, 22, 18, 15, 24] | 11 996 ms [14 293, 10 323, 14 190, 11 883, 11 996] | 2051 ms [2051, 2062, 2050, 2068, 2046] | WIN (571x / 98x) |
-      | E Redis | 19 ms [22, 20, 18, 19, 19] | 14 236 ms [14 236, 14 239, 14 236, 12 249, 11 837] | 2064 ms [2057, 2064, 2084, 2061, 2129] | WIN |
-      | E Postgres | 2064 ms [2075, 2064, 2064, 2070, 20] | 14 201 ms [14 219, 14 201, 14 210, 11 179, 11 181] | 2072 ms [2072, 2065, 2079, 2085, 2052] | WIN frente a por defecto; empate con el afinado |
-      | F (R = 3, sin almacen) frente a Orleans E | 1300 ms [1922, 1274, 1275, 1300, 1919] | 14 236 (Redis) / 14 201 (Postgres) | 2064 / 2072 | WIN |
-
-      - El failover colocado de LSL es bimodal (`FAILOVER_TRACE=1` imprime cada intento y cada operacion lenta del almacen): ~20-35 ms si alguna llamada estaba en vuelo hacia el host al morir (la conexion perdida lo marca sospechoso y la siguiente va al de rango 1, que lee el estado), ~2,05 s si no (la primera llamada reconecta con el host muerto y Windows tarda ~2 s en dar por rechazado el connect, reintentando el SYN; luego va al siguiente dentro de la misma llamada). Que caiga en uno u otro depende de si la carga ligera tenia una llamada en vuelo a ese host; las tres corridas trazadas de Postgres dieron 2045, 34 y 25 ms (las operaciones del almacen, rapidas), asi que la mediana de 2064 ms de la serie es el modo lento, no el almacen.
-      - Orleans afinado da ~2,05-2,13 s en todas las series, y por defecto 10-14 s (sondas: 3 x 5 s).
-    - Interpretacion de las filas que pierden:
-      - **A x100 (1,20x y 1,37x en la repeticion).** No es el camino de grains: en la misma sesion la unaria x100 de LSL sin grains (`OrleansComparisonBenchmarks.Lsl_Unary_x100`, mismo transporte y continuaciones `Async`) dio 406,7 us (+-91), igual que la fila A; con `Continuations = PerRead` 247,4 us (y `Lsl_UnaryAsync_x100` 311,6 us). El coste esta en reanudar 100 llamantes en el pool, uno por respuesta (ver C2/C3). Con TLS (B) LSL baja a 223 us: el cifrado agrupa varias tramas por lectura en los dos extremos, asi que llegan mas respuestas por lectura (hipotesis coherente con C1; sin perfil). Proximas optimizaciones, por orden:
-        1. Reanudar por lectura por defecto en TCP (o en el cliente de grains P1): `PerRead` ya existe y gana a Orleans (247 frente a 338-343 us); cambiar el valor por defecto es decision del usuario (C2 eligio `Async` para no cambiar el comportamiento).
-        2. Que el modo `Async` complete las respuestas de una misma lectura en un solo work item (medido en C2: -12 %) sin correr codigo del llamante en el lector.
-        3. Agrupar mas en texto plano: leer hasta vaciar el socket antes de volcar las respuestas retenidas del host (lo que TLS hace de rebote), con la prueba de envios por lectura de C1.
-      - **E Postgres, 1 llamada (0,95x, dentro del error):** gana por poco; los dos esperan el commit de Postgres (~2 ms). Proximas: sentencias preparadas (`Max Auto Prepare` de Npgsql o `NpgsqlBatch`/preparacion explicita en `PostgresGrainStorage`), y evitar el `SELECT` de version aparte solo en conflicto (ya es asi) midiendo el coste de crear el comando por llamada.
-      - **Failover E Postgres frente a Orleans afinado (empate, 2064 frente a 2072 ms):** el modo lento de arriba, comun a D/E. Proximas (todas fuera de esta tarea, piden tocar Grains.Network o LSL):
-        1. Sospechar del host en cuanto el lector de LSL ve caer su conexion, aunque no haya llamada en vuelo (hoy LSL no expone ese aviso).
-        2. En Windows, connect sin reintentos de SYN a un host que acaba de caer (`SIO_TCP_INITIAL_RTO` con `MaxSynRetransmissions = 0`) o plazo corto de connect para un host recien perdido.
-        3. Llamada de cobertura: si el connect al dueno no termina en ~100-200 ms, probar en paralelo el siguiente por rango (a lo sumo una vez: la llamada aun no salio).
-    - Artefactos (no versionados): carpeta de la sesion `files/bdn-parity` (CSV/HTML/MD de BDN por escenario en `A`, `A-repeat`, `B`, `D`, `E-Redis`, `E-Postgres`, `F`, `A-evidence`; sus `.log`; `failover.txt`; trazas `failover-trace-*.txt`).
+      Antes (727f1df), Orleans: por defecto 11 996 / 14 236 / 14 201 ms y afinado 2051 / 2064 / 2072 ms (D / E Redis / E Postgres).
+      - El failover colocado de LSL sigue bimodal, pero el modo lento baja de ~2,05 s a ~250-280 ms: ~15-35 ms si alguna llamada de la carga ligera estaba en vuelo hacia el host al morir (la conexion perdida lo marca sospechoso), y `Grains.ConnectTimeoutMs` mas la llamada si no (la primera llamada reconecta con el host muerto, Windows reintenta el SYN rechazado y el plazo corta el intento; despues va al siguiente por rango dentro de la misma llamada). En esta sesion E Postgres cayo 4 de 5 veces en el modo lento (traza aparte: 24, 270 y 19 ms) y D y E Redis 5 de 5 en el rapido: azar de la carga ligera, no el almacen (con 3f05689, E Postgres dio 36 ms de mediana).
+      - F: domina la eleccion de Raft (1-2 s aleatorios); 1300 frente a 1464 ms es ruido entre sesiones.
+      - Orleans afinado da ~2,05-2,16 s en todas las series, y por defecto 11-14 s (sondas: 3 x 5 s).
+    - Interpretacion:
+      - Resueltas en esta pasada: A x100 (1,20x -> 0,60x, `PerRead` por defecto), C (N/A -> WIN, red de grains en texto plano), E Postgres x100 (0,85x -> 0,45x, tandas) y el failover de E Postgres frente a Orleans afinado (empate -> 7,8x, plazo corto de connect).
+      - **E Redis, 1 llamada, primera corrida (LOSE en la media, 1,53x):** las iteraciones 2-7 de `Lsl_Call` dieron 0,9-1,4 ms y las demas 422-606 us (mediana 521,6 frente a 519,1 us de Orleans): una perturbacion de unos 7 s (Redis con AOF `everysec` en Docker Desktop/WSL2, o el host), no un modo del codigo. La repeticion de la misma sesion da WIN (380,6 frente a 479,7 us), como la medida de antes (448,9 frente a 556,2 us). Casi todo el tiempo es la ida y vuelta a Redis (~0,4 ms en este contenedor) a los dos lados; el coste propio de LSL es el de D (67,6 frente a 107,3 us). Proximo paso: medir E con `LaunchCount` > 1 o mas iteraciones para que una perturbacion asi no decida la fila.
+      - **E Postgres, 1 llamada (0,93x, dentro del error):** los dos esperan el commit de Postgres (~2 ms, `synchronous_commit` por defecto); preparar quita ~0,1 ms. Sin relajar la durabilidad no queda margen del lado de LSL.
+      - **Modo lento del failover colocado (~250-280 ms; gana igual 7,8x al Orleans afinado):** los proximos pasos piden tocar LSL (fuera de las reglas de esta pasada, no hechos):
+        1. Que `Client.TcpConnection` avise cuando su lector ve caer la conexion (RST) aunque no haya llamada en vuelo, para sospechar del host al momento.
+        2. En Windows, connect sin reintentos de SYN (`SIO_TCP_INITIAL_RTO` con `MaxSynRetransmissions = 0`) en el socket de LSL.
+        - Sin tocar LSL quedaria una llamada de cobertura en `PlacedRouter` (si el connect al dueno no termina en ~50-100 ms, probar el siguiente por rango), pero sin poder cancelar con garantia el connect pendiente la llamada podria salir por los dos (rompe el a lo sumo una vez): descartada mientras LSL no exponga ese limite.
+    - Artefactos (no versionados): carpeta de la sesion `files/bdn-parity`; antes: CSV/HTML/MD de BDN por escenario en `A`, `A-repeat`, `B`, `D`, `E-Redis`, `E-Postgres`, `F`, `A-evidence`, sus `.log`, `failover.txt` y trazas `failover-trace-*.txt`; despues, en `after-opt`: `A`, `B`, `C`, `D`, `E-Redis`, `E-Redis-repeat`, `E-Postgres`, `F` con sus `.log`, `failover.txt`, `failover-trace-lsl-pg.txt`, `failover-item2-lsl.txt` (3f05689) y `E-Postgres-item4-before|after|batch` (eb737bb).
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.
