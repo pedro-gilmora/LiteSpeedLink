@@ -8,7 +8,7 @@ using LiteSpeedLink.Benchmarks.Orleans;
 // --probe [rounds]: filas LSL replicadas fuera de BDN (us y B por llamada, mediana; 9 por defecto) para medir antes y despues de un cambio.
 // --parity-failover [runs] [series...]: failover de la paridad A-F (FailoverScenario.Parity.cs); --parity-silo, --parity-lsl-host y
 // --parity-replicated-host: sus procesos hijos. --check-parity: como --check, solo la paridad.
-// --launches N: el job de HarnessConfig con N procesos por fila (el mismo a los dos lados) y columnas de mediana e IC 99,9 % (filas E).
+// --launches N: el job de HarnessConfig con N procesos por fila (el mismo a los dos lados) y columna de mediana (filas E).
 // El resto va a BenchmarkDotNet.
 if (args.Contains("--check") || args.Contains("--check-parity"))
 {

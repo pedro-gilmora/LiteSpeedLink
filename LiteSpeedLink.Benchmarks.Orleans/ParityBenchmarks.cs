@@ -320,9 +320,9 @@ public static class ParityStoreSetup
 {
     public const string Redis = "localhost:6379";
     // Tope del pool igual a los dos lados: el contenedor admite 100 conexiones (97 sin las reservadas) y Orleans x100 abria mas (53300).
-    // Sentencias autopreparadas y sin reinicio al devolver la conexion: opciones de la cadena de Npgsql, al alcance de un usuario de
-    // Orleans, asi que van en la cadena comun (el almacen LSL las pone por defecto si faltan; el ADO.NET de Orleans usa la cadena tal cual).
-    public const string Postgres = "Host=localhost;Port=5432;Username=bench;Password=bench;Database=orleans;Maximum Pool Size=90;Max Auto Prepare=8;No Reset On Close=true";
+    // Sentencias autopreparadas: opcion de la cadena de Npgsql, al alcance de un usuario de Orleans, asi que va en la cadena comun (el
+    // almacen LSL la pone por defecto si falta; el ADO.NET de Orleans usa la cadena tal cual). No Reset On Close no: ver el almacen.
+    public const string Postgres = "Host=localhost;Port=5432;Username=bench;Password=bench;Database=orleans;Maximum Pool Size=90;Max Auto Prepare=8";
 
     /// <summary>Crea el almacen LSL de la corrida (los hosts del proceso lo comparten: sus singletons son estaticos).</summary>
     public static void OpenLsl(ParityStore store)

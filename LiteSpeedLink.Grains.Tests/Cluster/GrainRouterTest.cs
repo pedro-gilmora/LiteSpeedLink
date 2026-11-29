@@ -119,7 +119,7 @@ public class GrainRouterTest
         });
         var failovers = new List<GrainFailover>();
         await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 200 });
-        router.Failover += f => { lock (failovers) failovers.Add(f); };
+        Task raised = FirstFailover(router, failovers);
 
         await router.CallAsync(1, false, Encode(1), default);
         router.CachedLeader(0).Should().Be(first);
@@ -130,7 +130,20 @@ public class GrainRouterTest
         Ms(sent[1].At, sent[2].At).Should().BeGreaterThanOrEqualTo(200 - 20);
         router.CachedLeader(0).Should().Be(second);
         router.Buffered(1).Should().Be(0);
+        await raised.WaitAsync(TimeSpan.FromSeconds(10));
         lock (failovers) failovers.Should().Equal(new GrainFailover(0, first, second, 2));
+    }
+
+    // El evento Failover sale despues de completar la llamada que lo descubre (fuera del cerrojo): se espera a el antes de comprobarlo.
+    static Task FirstFailover(GrainRouter<long, LongCodec> router, List<GrainFailover> into)
+    {
+        var raised = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        router.Failover += f =>
+        {
+            lock (into) into.Add(f);
+            raised.TrySetResult();
+        };
+        return raised.Task;
     }
 
     [Fact]
@@ -406,7 +419,7 @@ public class GrainRouterTest
             : Reply(CallStatus.NotLeader, hint: second + 1));
         var failovers = new List<GrainFailover>();
         await using GrainRouter<long, LongCodec> router = Router(connector);
-        router.Failover += f => { lock (failovers) failovers.Add(f); };
+        Task raised = FirstFailover(router, failovers);
 
         await router.CallAsync(1, false, Encode(1), default);
         router.CachedLeader(0).Should().Be(first);
@@ -416,6 +429,7 @@ public class GrainRouterTest
         sent.Select(s => (s.Host, s.Seq)).Should().Equal((first, 1L), (first, 2L), (second, 2L));
         Ms(sent[1].At, sent[2].At).Should().BeGreaterThanOrEqualTo(retryAfterMs - 20);
         router.CachedLeader(0).Should().Be(second);
+        await raised.WaitAsync(TimeSpan.FromSeconds(10));
         lock (failovers) failovers.Should().Equal(new GrainFailover(0, first, second, 1));
     }
 
