@@ -121,6 +121,68 @@ public class RaftReplicationTest
         Payloads(cluster.Committed[a.Id - 1]).Should().Equal(0xB1, 0xB2);
     }
 
+    // Lider depuesto (a) con 40 entries sin comprometer de su termino; b compromete 40 del suyo con c y luego cae, y c gana la eleccion
+    // con a ya de vuelta: c empieza a sondear a a desde su ultimo indice, justo encima del sufijo en conflicto. La pista del rechazo
+    // (findConflictByTerm a los dos lados) salta todo el termino en conflicto en un rechazo; antes retrocedia un entry por ida y vuelta.
+    [Fact]
+    public void DeposedLeaderSuffixIsSkippedByTerm()
+    {
+        var cluster = new RaftTestCluster();
+        var a = ElectLeader(cluster);
+
+        cluster.Isolated.Add(a.Id);
+        for (int i = 0; i < 40; i++)
+        {
+            a.Propose(new[] { (byte)i }, cluster.Now).Should().BeTrue();
+        }
+
+        cluster.Run(5000);
+        var b = cluster.Leader!;
+        b.Should().NotBeSameAs(a);
+        var c = cluster.Nodes.Single(n => n.Id != a.Id && n.Id != b.Id);
+        for (int i = 0; i < 40; i++)
+        {
+            b.Propose(new[] { (byte)(0x80 + i) }, cluster.Now).Should().BeTrue();
+        }
+
+        cluster.Run(1000);
+        b.CommitIndex.Should().Be(b.Log.LastIndex);
+
+        int rejects = 0;
+        cluster.Drop = m =>
+        {
+            if (m.Type == RaftMessageType.AppendResponse && m.Reject && m.From == a.Id)
+            {
+                rejects++;
+            }
+
+            return false;
+        };
+        cluster.Isolated.Clear();
+        cluster.Isolated.Add(b.Id);
+        cluster.Run(5000);
+
+        cluster.Leader.Should().BeSameAs(c);
+        rejects.Should().BeInRange(1, 2);
+        Entries(a.Log).Select(e => (e.Term, e.Index)).Should().Equal(Entries(c.Log).Select(e => (e.Term, e.Index)));
+        a.CommitIndex.Should().Be(c.CommitIndex);
+    }
+
+    [Theory]
+    [InlineData(9, 3, 9)]
+    [InlineData(9, 2, 6)]
+    [InlineData(9, 1, 3)]
+    [InlineData(5, 0, 0)]
+    [InlineData(20, 2, 6)]
+    public void FindConflictByTermStopsAtTheLastIndexOfALowerOrEqualTerm(long index, long term, long expected)
+    {
+        // Terminos por indice: 1-3 -> 1, 4-6 -> 2, 7-9 -> 3.
+        var log = new RaftLog();
+        log.Append(0, 0, Enumerable.Range(1, 9).Select(i => new RaftEntry((i + 2) / 3, i, RaftEntryKind.Normal, default)).ToArray());
+
+        log.FindConflictByTerm(index, term).Should().Be(expected);
+    }
+
     [Fact]
     public void StaleAppendResponseIsIgnored()
     {

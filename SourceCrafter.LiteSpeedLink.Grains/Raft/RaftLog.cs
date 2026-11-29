@@ -30,6 +30,22 @@ public sealed class RaftLog
         (index == 0 && term == 0) || (TryTerm(index, out long actual) && actual == term);
 
     /// <summary>
+    /// Mayor indice &lt;= <paramref name="index"/> (y &lt;= LastIndex) cuyo termino no supera <paramref name="term"/> (findConflictByTerm de
+    /// etcd): ahi termina lo que pudo coincidir con un log cuyo entry en <paramref name="index"/> es de <paramref name="term"/>, porque los
+    /// terminos no bajan a lo largo del log. Para en la base del snapshot.
+    /// </summary>
+    public long FindConflictByTerm(long index, long term)
+    {
+        index = Math.Min(index, LastIndex);
+        while (index > _baseIndex && TermAt(index) > term)
+        {
+            index--;
+        }
+
+        return index;
+    }
+
+    /// <summary>
     /// Aplica entries tras (prevIndex, prevTerm). Devuelve el indice de coincidencia prevIndex + entries.Length, o -1 si el prefijo no coincide.
     /// Solo se trunca desde la primera discrepancia de termino; los entries que ya coinciden se conservan.
     /// El seguidor debe usar este valor, no LastIndex, para el commit: el log puede tener un sufijo no verificado.

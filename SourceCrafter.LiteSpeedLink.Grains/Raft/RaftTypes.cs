@@ -31,7 +31,8 @@ public sealed class RaftMessage
     public int To { get; set; }
     public long Term { get; set; }
 
-    // Append: termino del prev. Votos: termino del ultimo entry del candidato.
+    // Append: termino del prev. Votos: termino del ultimo entry del candidato. Rechazo de Append: termino del seguidor en RejectHint
+    // (0 si no lo conoce).
     public long LogTerm { get; set; }
 
     // Peticiones: Append, el indice prev; Snapshot, su LastIndex; votos, el ultimo indice del candidato.
@@ -43,7 +44,8 @@ public sealed class RaftMessage
     public long Commit { get; set; }
 
     public bool Reject { get; set; }
-    // Solo en rechazos de Append: el ultimo indice del seguidor (0 en el resto).
+    // Solo en rechazos de Append: el mayor indice del seguidor <= el prev rechazado cuyo termino no supera el del prev del lider
+    // (findConflictByTerm de etcd; 0 en el resto).
     public long RejectHint { get; set; }
 
     // Id de la ronda de heartbeat; se devuelve en las respuestas. 0 en las respuestas a un termino obsoleto.

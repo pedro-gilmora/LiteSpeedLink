@@ -641,7 +641,15 @@ public sealed class RaftNode
         response.To = message.From;
         response.Term = Term;
         response.Reject = match < 0;
-        response.RejectHint = match < 0 ? Log.LastIndex : 0;
+        if (match < 0)
+        {
+            // Pista: el ultimo indice que pudo coincidir con el lider (findConflictByTerm) y su termino aqui. El lider salta todo un
+            // termino en conflicto por ronda en vez de un entry.
+            long hint = Log.FindConflictByTerm(message.Index, message.LogTerm);
+            response.RejectHint = hint;
+            response.LogTerm = Log.TryTerm(hint, out long hintTerm) ? hintTerm : 0;
+        }
+
         // En un rechazo, el prev rechazado: el lider descarta los rechazos obsoletos o duplicados.
         response.Index = match < 0 ? message.Index : match;
         response.Round = message.Round;
@@ -718,7 +726,15 @@ public sealed class RaftNode
                 return;
             }
 
-            _next[peer] = Math.Max(1, Math.Min(_next[peer] - 1, message.RejectHint + 1));
+            // Con el termino del seguidor en su pista, el lider busca en su propio log el ultimo indice que puede coincidir con el
+            // (findConflictByTerm); asi un lider depuesto con un sufijo largo de otro termino se pone al dia en una o dos rondas.
+            long hint = message.RejectHint;
+            if (message.LogTerm > 0)
+            {
+                hint = Log.FindConflictByTerm(hint, message.LogTerm);
+            }
+
+            _next[peer] = Math.Max(1, Math.Min(_next[peer] - 1, hint + 1));
 
             // Respaldo: el par tiene menos de lo que confirmo, asi que perdio su log.
             if (message.RejectHint < _match[peer])
