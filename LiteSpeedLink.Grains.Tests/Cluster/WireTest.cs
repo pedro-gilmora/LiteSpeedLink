@@ -51,6 +51,8 @@ public class WireTest
         actual.RejectHint.Should().Be(expected.RejectHint);
         actual.Round.Should().Be(expected.Round);
         actual.Incarnation.Should().Be(expected.Incarnation);
+        actual.Offset.Should().Be(expected.Offset);
+        actual.Size.Should().Be(expected.Size);
         (actual.Snapshot is null).Should().Be(expected.Snapshot is null);
         if (expected.Snapshot is not null)
         {
@@ -120,6 +122,29 @@ public class WireTest
 
         decoded.Should().HaveCount(1);
         AssertMessageEquals(decoded[0].Message, FullMessage());
+    }
+
+    // Posicion y tamano viajan solo en los mensajes de snapshot; un Append no paga sus bytes.
+    [Theory]
+    [InlineData(RaftMessageType.Snapshot)]
+    [InlineData(RaftMessageType.SnapshotResponse)]
+    public void SnapshotChunkRoundTripsOffsetAndSize(RaftMessageType type)
+    {
+        RaftMessage Chunk() => new() { Type = type, From = 1, To = 2, Term = 3, Index = 40, Offset = 1L << 20, Size = (1L << 31) - 1,
+            Snapshot = type == RaftMessageType.Snapshot ? new RaftSnapshot(40, 3, new byte[] { 7 }) : null };
+        var writer = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(writer, Chunk());
+        ReadOnlySpan<byte> source = writer.WrittenSpan;
+        RaftMessage decoded = RaftWire.ReadMessage(ref source);
+
+        source.IsEmpty.Should().BeTrue();
+        AssertMessageEquals(decoded, Chunk());
+
+        var append = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(append, new RaftMessage { Type = RaftMessageType.Append, Offset = 5, Size = 6 });
+        var plain = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(plain, new RaftMessage { Type = RaftMessageType.Append });
+        append.WrittenCount.Should().Be(plain.WrittenCount);
     }
 
     [Fact]

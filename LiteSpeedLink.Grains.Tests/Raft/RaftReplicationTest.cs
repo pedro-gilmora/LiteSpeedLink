@@ -483,7 +483,7 @@ public class RaftReplicationTest
 
     // C queda aislado mientras el lider compromete 50 entries y compacta hasta 40: al volver necesita un snapshot. Sin Run tras
     // compactar, el primer snapshot hacia C sale en el siguiente latido, ya con C conectado.
-    static (RaftNode Leader, RaftNode Lagging) LagBehindCompaction(RaftTestCluster cluster)
+    static (RaftNode Leader, RaftNode Lagging) LagBehindCompaction(RaftTestCluster cluster, byte[]? snapshot = null)
     {
         var leader = ElectLeader(cluster);
         var lagging = Follower(cluster, leader);
@@ -494,17 +494,125 @@ public class RaftReplicationTest
         }
 
         cluster.Run(1000);
-        leader.Compact(40, new byte[] { 40 });
+        leader.Compact(40, snapshot ?? new byte[] { 40 });
         leader.Log.FirstIndex.Should().Be(41);
         return (leader, lagging);
     }
 
+    static readonly byte[] TenBytes = [.. Enumerable.Range(1, 10).Select(i => (byte)i)];
+
+    // Trozos de 4 bytes: 0-4, 4-8, 8-10. Cada confirmacion envia el siguiente en el acto (la entrega es inmediata: todo en el mismo tick).
     [Fact]
-    public void SnapshotIsNotResentEveryHeartbeat()
+    public void LargeSnapshotTravelsInChunks()
+    {
+        var cluster = new RaftTestCluster(options: new RaftOptions { MaxAppendBytes = 4 });
+        var (leader, lagging) = LagBehindCompaction(cluster, TenBytes);
+        var chunks = new List<(long Offset, long Size, int Length, long At)>();
+        cluster.Drop = m =>
+        {
+            if (m.Type == RaftMessageType.Snapshot && m.To == lagging.Id) chunks.Add((m.Offset, m.Size, m.Snapshot!.Data.Length, cluster.Now));
+            return false;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(1000);
+
+        chunks.Select(c => (c.Offset, c.Size, c.Length)).Should().Equal((0L, 10L, 4), (4L, 10L, 4), (8L, 10L, 2));
+        chunks.Select(c => c.At).Distinct().Should().ContainSingle();
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        lagging.CommitIndex.Should().Be(leader.CommitIndex);
+        leader.MatchIndexOf(lagging.Id).Should().Be(leader.Log.LastIndex);
+    }
+
+    // El segundo trozo se pierde una vez: en el siguiente latido se repite desde lo confirmado (4), no desde el principio.
+    [Fact]
+    public void LostChunkIsResentFromTheLastAck()
+    {
+        var cluster = new RaftTestCluster(options: new RaftOptions { MaxAppendBytes = 4 });
+        var (leader, lagging) = LagBehindCompaction(cluster, TenBytes);
+        var chunks = new List<(long Offset, long At)>();
+        cluster.Drop = m =>
+        {
+            if (m.Type != RaftMessageType.Snapshot || m.To != lagging.Id) return false;
+            chunks.Add((m.Offset, cluster.Now));
+            return chunks.Count == 2;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(3000);
+
+        chunks.Select(c => c.Offset).Should().Equal(0, 4, 4, 8);
+        (chunks[2].At - chunks[1].At).Should().BeInRange(
+            cluster.Options.HeartbeatIntervalMs, 2 * cluster.Options.HeartbeatIntervalMs);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        lagging.CommitIndex.Should().Be(leader.CommitIndex);
+    }
+
+    // El seguidor responde cuantos bytes tiene de ese snapshot: 0 sin el principio (o de otro remitente), lo mismo ante un repetido,
+    // y el total al completarlo, que es cuando lo instala.
+    [Fact]
+    public void FollowerAnswersWhatItHoldsOfTheSnapshot()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        var follower = Follower(cluster, leader);
+        var other = cluster.Nodes.First(n => n.Id != leader.Id && n.Id != follower.Id);
+        var answers = new List<long>();
+        cluster.Drop = m =>
+        {
+            if (m.Type != RaftMessageType.SnapshotResponse) return false;
+            answers.Add(m.Offset);
+            return true;
+        };
+
+        long lastIndex = leader.CommitIndex + 10;
+        void Chunk(int from, int offset, int length) => cluster.Deliver(new RaftMessage
+        {
+            Type = RaftMessageType.Snapshot, From = from, To = follower.Id, Term = leader.Term,
+            Snapshot = new RaftSnapshot(lastIndex, leader.Term, TenBytes.AsMemory(offset, length)), Offset = offset, Size = 10,
+        });
+
+        Chunk(leader.Id, 4, 4);
+        Chunk(leader.Id, 0, 4);
+        Chunk(leader.Id, 0, 4);
+        Chunk(other.Id, 4, 4);
+        Chunk(leader.Id, 4, 4);
+        cluster.Installed[follower.Id - 1].Should().BeEmpty();
+        Chunk(leader.Id, 8, 2);
+
+        answers.Should().Equal(0, 4, 4, 0, 8, 10);
+        var installed = cluster.Installed[follower.Id - 1].Should().ContainSingle().Subject;
+        installed.LastIndex.Should().Be(lastIndex);
+        installed.Data.ToArray().Should().Equal(TenBytes);
+        follower.CommitIndex.Should().Be(lastIndex);
+    }
+
+    [Theory]
+    [InlineData(-1, 10)]
+    [InlineData(8, 10)]
+    [InlineData(0, -1)]
+    public void InvalidChunkIsDroppedWithoutAnswer(long offset, long size)
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        var follower = Follower(cluster, leader);
+        var answers = 0;
+        cluster.Drop = m => m.Type == RaftMessageType.SnapshotResponse && ++answers > 0;
+        cluster.Deliver(new RaftMessage
+        {
+            Type = RaftMessageType.Snapshot, From = leader.Id, To = follower.Id, Term = leader.Term,
+            Snapshot = new RaftSnapshot(leader.CommitIndex + 10, leader.Term, new byte[] { 1, 2, 3, 4 }), Offset = offset, Size = size,
+        });
+
+        answers.Should().Be(0);
+        cluster.Installed[follower.Id - 1].Should().BeEmpty();
+    }
+
+    // Sin respuesta, un trozo se repite como mucho una vez por latido (como un Append), no en cada mensaje.
+    [Fact]
+    public void UnansweredChunkIsResentAtMostOncePerHeartbeat()
     {
         var cluster = new RaftTestCluster();
         var (leader, lagging) = LagBehindCompaction(cluster);
-        int snapshots = 0;
+        var sentAt = new List<long>();
         cluster.Drop = m =>
         {
             if (m.Type != RaftMessageType.Snapshot || m.To != lagging.Id)
@@ -512,18 +620,19 @@ public class RaftReplicationTest
                 return false;
             }
 
-            snapshots++;
+            sentAt.Add(cluster.Now);
             return true;
         };
         cluster.Isolated.Clear();
         cluster.Run(900);
 
         leader.Role.Should().Be(RaftRole.Leader);
-        snapshots.Should().Be(1);
+        sentAt.Count.Should().BeInRange(2, 900 / cluster.Options.HeartbeatIntervalMs + 1);
+        sentAt.Zip(sentAt.Skip(1), (a, b) => b - a).Should().OnlyContain(gap => gap >= cluster.Options.HeartbeatIntervalMs);
     }
 
     [Fact]
-    public void LostSnapshotIsResentAfterElectionTimeout()
+    public void LostSnapshotIsResentAfterAHeartbeat()
     {
         var cluster = new RaftTestCluster();
         var (leader, lagging) = LagBehindCompaction(cluster);
@@ -543,14 +652,16 @@ public class RaftReplicationTest
 
         sentAt.Should().HaveCount(2);
         (sentAt[1] - sentAt[0]).Should().BeInRange(
-            cluster.Options.ElectionTimeoutMinMs, cluster.Options.ElectionTimeoutMinMs + cluster.Options.HeartbeatIntervalMs);
+            cluster.Options.HeartbeatIntervalMs, 2 * cluster.Options.HeartbeatIntervalMs);
         cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.LastIndex.Should().Be(40);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
         cluster.Committed[lagging.Id - 1][^1].Index.Should().Be(leader.CommitIndex);
     }
 
+    // Instalado pero sin respuesta: el latido que repite el trozo lleva tambien el latido vacio, que lo descubre. Como mucho una
+    // repeticion y al dia en dos latidos.
     [Fact]
-    public void InstalledSnapshotWithLostResponseResumesWithoutResend()
+    public void InstalledSnapshotWithLostResponseResumesWithinTwoHeartbeats()
     {
         var cluster = new RaftTestCluster();
         var (leader, lagging) = LagBehindCompaction(cluster);
@@ -574,10 +685,10 @@ public class RaftReplicationTest
             }
         });
 
-        snapshots.Should().Be(1);
+        snapshots.Should().BeInRange(1, 2);
         cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.LastIndex.Should().Be(40);
         caughtUpAt.Should().BePositive();
-        (caughtUpAt - sentAt).Should().BeLessThan(cluster.Options.ElectionTimeoutMinMs);
+        (caughtUpAt - sentAt).Should().BeLessThanOrEqualTo(2 * cluster.Options.HeartbeatIntervalMs);
         leader.MatchIndexOf(lagging.Id).Should().BeGreaterThanOrEqualTo(40);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
     }

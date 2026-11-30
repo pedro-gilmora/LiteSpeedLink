@@ -79,10 +79,19 @@ public static class RaftWire
 
         RaftSnapshot? snapshot = message.Snapshot;
         Varint.WriteByte(writer, snapshot is null ? (byte)0 : (byte)1);
-        if (snapshot is null) return;
-        GrainWire.WriteLong(writer, snapshot.LastIndex);
-        GrainWire.WriteLong(writer, snapshot.LastTerm);
-        Varint.WriteBytes(writer, snapshot.Data.Span);
+        if (snapshot is not null)
+        {
+            GrainWire.WriteLong(writer, snapshot.LastIndex);
+            GrainWire.WriteLong(writer, snapshot.LastTerm);
+            Varint.WriteBytes(writer, snapshot.Data.Span);
+        }
+
+        // Solo los mensajes de snapshot llevan posicion y tamano: el resto no paga bytes.
+        if (message.Type is RaftMessageType.Snapshot or RaftMessageType.SnapshotResponse)
+        {
+            GrainWire.WriteLong(writer, message.Offset);
+            GrainWire.WriteLong(writer, message.Size);
+        }
     }
 
     public static RaftMessage ReadMessage(ref ReadOnlySpan<byte> source, RaftMessagePool? pool = null)
@@ -158,6 +167,13 @@ public static class RaftWire
             long lastTerm = GrainWire.ReadLong(ref source);
             message.Snapshot = new RaftSnapshot(lastIndex, lastTerm, CopyBytes(ref source));
         }
+
+        if (message.Type is RaftMessageType.Snapshot or RaftMessageType.SnapshotResponse)
+        {
+            message.Offset = GrainWire.ReadLong(ref source);
+            message.Size = GrainWire.ReadLong(ref source);
+        }
+
         return message;
     }
 

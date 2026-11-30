@@ -49,9 +49,14 @@ public sealed class RaftNode
     // Lider: ultima encarnacion en Recovering aislada por par (0 = ninguna); se devuelve en cada Append/Snapshot a ese par.
     readonly long[] _fencedIncarnation;
 
-    // Lider: instante del ultimo Snapshot enviado a cada par (long.MinValue = ninguno en vuelo). Mientras no pase
-    // ElectionTimeoutMinMs ni llegue su SnapshotResponse, el par solo recibe latidos vacios.
+    // Lider: instante del ultimo trozo de snapshot enviado a cada par (long.MinValue = ninguno en vuelo). Mientras no pase
+    // HeartbeatIntervalMs ni llegue su SnapshotResponse, el par solo recibe latidos vacios.
     readonly long[] _snapshotSentAt;
+
+    // Lider: snapshot que se envia a cada par (null = ninguno) y bytes que el par ya confirmo. Con algo confirmado se termina ese
+    // aunque se compacte otro: empezar de nuevo con cada compactacion podria no acabar nunca.
+    readonly RaftSnapshot?[] _snapshotSending;
+    readonly long[] _snapshotAcked;
 
     // Rondas sin confirmacion tras las que el lider se retira: ElectionTimeoutMinMs expresado en latidos. Minimo 2: con 1, la
     // ronda recien creada nunca esta confirmada y el lider se retiraria en su primer latido.
@@ -84,6 +89,11 @@ public sealed class RaftNode
     long _round;
 
     RaftSnapshot? _snapshotToInstall;
+
+    // Seguidor: snapshot a medias, de un lider y termino concretos; los trozos llegan en orden (uno en vuelo).
+    byte[]? _partial;
+    long _partialReceived, _partialTerm, _partialIndex, _partialLastTerm;
+    int _partialFrom;
 
     // Lider: primer entry propuesto sin enviar (0 = ninguno); un latido lo envia todo y lo limpia.
     long _unsentFrom;
@@ -197,6 +207,8 @@ public sealed class RaftNode
         _matchFloor = new long[_voters.Length];
         _fencedIncarnation = new long[_voters.Length];
         _snapshotSentAt = new long[_voters.Length];
+        _snapshotSending = new RaftSnapshot?[_voters.Length];
+        _snapshotAcked = new long[_voters.Length];
         _sorted = new long[_voters.Length];
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs);
         _roundSentAt = new (long, long)[_quorumRounds];
@@ -659,19 +671,33 @@ public sealed class RaftNode
 
     void HandleSnapshot(RaftMessage message)
     {
-        if (message.Snapshot is not { } snapshot)
+        if (message.Snapshot is not { } chunk)
         {
             return;
         }
 
         long incarnation = Recovering ? Incarnation : 0;
+        long held = message.Size;
 
         // Lo ya comprometido coincide con el lider; solo un snapshot posterior sustituye estado.
-        if (snapshot.LastIndex > CommitIndex)
+        if (chunk.LastIndex > CommitIndex)
         {
-            Log.Restore(snapshot);
-            _snapshotToInstall = snapshot;
-            CommitIndex = AppliedIndex = snapshot.LastIndex;
+            held = TakeChunk(message, chunk, out RaftSnapshot? snapshot);
+            if (held < 0)
+            {
+                return;
+            }
+
+            if (snapshot is not null)
+            {
+                Log.Restore(snapshot);
+                _snapshotToInstall = snapshot;
+                CommitIndex = AppliedIndex = snapshot.LastIndex;
+            }
+        }
+        else
+        {
+            _partial = null;
         }
 
         EndRecovery(message);
@@ -680,10 +706,61 @@ public sealed class RaftNode
             Type = RaftMessageType.SnapshotResponse,
             To = message.From,
             Term = Term,
-            Index = snapshot.LastIndex,
+            Index = chunk.LastIndex,
             Round = message.Round,
             Incarnation = incarnation,
+            Offset = held,
+            Size = message.Size,
         });
+    }
+
+    // Junta los trozos en orden y devuelve los bytes que tiene de ese snapshot (Size = completo, en snapshot; -1 = trozo invalido,
+    // descartado sin responder). Un trozo repetido o fuera de orden no cambia nada: la respuesta dice desde donde seguir.
+    long TakeChunk(RaftMessage message, RaftSnapshot chunk, out RaftSnapshot? snapshot)
+    {
+        snapshot = null;
+        long size = message.Size, offset = message.Offset;
+        int length = chunk.Data.Length;
+        if (size < 0 || size > Array.MaxLength || offset < 0 || offset > size - length || (length == 0 && offset < size))
+        {
+            return -1;
+        }
+
+        if (offset == 0 && length == size)
+        {
+            _partial = null;
+            snapshot = chunk;
+            return size;
+        }
+
+        bool same = _partial is not null && _partialFrom == message.From && _partialTerm == message.Term
+            && _partialIndex == chunk.LastIndex && _partialLastTerm == chunk.LastTerm && _partial.Length == size;
+        if (same && offset < _partialReceived)
+        {
+            return _partialReceived;
+        }
+
+        if (offset == 0)
+        {
+            _partial = new byte[size];
+            (_partialFrom, _partialTerm, _partialIndex, _partialLastTerm, _partialReceived) = (message.From, message.Term, chunk.LastIndex, chunk.LastTerm, 0);
+            same = true;
+        }
+
+        if (!same || offset != _partialReceived)
+        {
+            return same ? _partialReceived : 0;
+        }
+
+        chunk.Data.Span.CopyTo(_partial.AsSpan((int)offset));
+        _partialReceived += length;
+        if (_partialReceived == size)
+        {
+            snapshot = new RaftSnapshot(chunk.LastIndex, chunk.LastTerm, _partial);
+            _partial = null;
+        }
+
+        return _partialReceived;
     }
 
     // El aprendiz termina al alcanzar el commit del lider actual, siempre que ese commit sea de su termino (asi incluye todo lo
@@ -707,11 +784,13 @@ public sealed class RaftNode
             _fencedIncarnation[peer] = message.Incarnation;
             FenceMatch(peer);
 
-            // El snapshot en vuelo iba a la encarnacion anterior: la nueva puede recibir uno ya.
+            // El snapshot en vuelo iba a la encarnacion anterior: la nueva puede recibir uno ya, desde el principio.
             _snapshotSentAt[peer] = long.MinValue;
+            _snapshotSending[peer] = null;
+            _snapshotAcked[peer] = 0;
         }
 
-        // El snapshot en vuelo ya respondio (aceptado o rechazado): el siguiente envio puede volver a ser un Snapshot.
+        // El trozo en vuelo ya respondio (aceptado o rechazado): el siguiente envio puede volver a ser un Snapshot.
         if (message.Type == RaftMessageType.SnapshotResponse)
         {
             _snapshotSentAt[peer] = long.MinValue;
@@ -746,6 +825,30 @@ public sealed class RaftNode
             return;
         }
 
+        if (message.Type == RaftMessageType.SnapshotResponse)
+        {
+            // Snapshot a medias: el par dice cuantos bytes tiene (0 si perdio lo anterior) y el siguiente trozo sale ya. Uno de otro
+            // snapshot (obsoleto) solo deja libre el envio.
+            if (message.Offset < message.Size)
+            {
+                if (_snapshotSending[peer] is { } sending && sending.LastIndex == message.Index && sending.Data.Length == message.Size
+                    && message.Offset >= 0)
+                {
+                    _snapshotAcked[peer] = message.Offset;
+                    SendAppend(peer, now);
+                }
+
+                return;
+            }
+
+            // Instalado (o ya cubierto). Uno anterior al que se envia no tira el avance de este.
+            if (_snapshotSending[peer] is not { } current || current.LastIndex <= message.Index)
+            {
+                _snapshotSending[peer] = null;
+                _snapshotAcked[peer] = 0;
+            }
+        }
+
         // Una respuesta obsoleta nunca baja match ni next; una anterior al suelo solo avanza next.
         if (message.Index > _match[peer] && message.Round >= _matchFloor[peer])
         {
@@ -762,6 +865,8 @@ public sealed class RaftNode
             if (_next[peer] >= Log.FirstIndex)
             {
                 _snapshotSentAt[peer] = long.MinValue;
+                _snapshotSending[peer] = null;
+                _snapshotAcked[peer] = 0;
             }
 
             if (_next[peer] <= Log.LastIndex)
@@ -845,6 +950,8 @@ public sealed class RaftNode
         Array.Clear(_matchFloor);
         Array.Clear(_fencedIncarnation);
         Array.Fill(_snapshotSentAt, long.MinValue);
+        Array.Clear(_snapshotSending);
+        Array.Clear(_snapshotAcked);
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Noop, default));
         MaybeCommit();
         BroadcastHeartbeat(now);
@@ -894,8 +1001,9 @@ public sealed class RaftNode
         }
     }
 
-    // Append desde next del par (vacio si esta al dia, asi el latido reenvia lo perdido); Snapshot si next ya esta compactado,
-    // como mucho uno por ElectionTimeoutMinMs mientras no responda.
+    // Append desde next del par (vacio si esta al dia, asi el latido reenvia lo perdido); Snapshot si next ya esta compactado, en
+    // trozos de MaxAppendBytes, uno en vuelo: el siguiente sale al confirmarse el anterior, y uno sin respuesta se repite desde lo
+    // confirmado en el primer latido que llegue tras HeartbeatIntervalMs (un trozo no pesa mas que un Append, que tambien se repite).
     // Commit lleva el CommitIndex completo: el seguidor solo compromete min(Commit, match) y el aprendiz lo usa para salir de Recovering.
     void SendAppend(int peer, long now)
     {
@@ -912,20 +1020,38 @@ public sealed class RaftNode
         if (next < Log.FirstIndex)
         {
             long sentAt = _snapshotSentAt[peer];
-            if (sentAt == long.MinValue || now - sentAt >= _options.ElectionTimeoutMinMs)
+            if (sentAt == long.MinValue || now - sentAt >= _options.HeartbeatIntervalMs)
             {
+                // Sin nada confirmado se toma el snapshot mas reciente; con algo confirmado se sigue con el mismo hasta acabar.
+                if (_snapshotSending[peer] is null || _snapshotAcked[peer] == 0)
+                {
+                    _snapshotSending[peer] = Log.Snapshot;
+                    _snapshotAcked[peer] = 0;
+                }
+
+                RaftSnapshot snapshot = _snapshotSending[peer]!;
+                int offset = (int)_snapshotAcked[peer];
+                int length = Math.Min(_options.MaxAppendBytes, snapshot.Data.Length - offset);
                 _snapshotSentAt[peer] = now;
                 Send(new RaftMessage
                 {
                     Type = RaftMessageType.Snapshot,
                     To = _voters[peer],
                     Term = Term,
-                    Snapshot = Log.Snapshot,
+                    Snapshot = length == snapshot.Data.Length ? snapshot : new RaftSnapshot(snapshot.LastIndex, snapshot.LastTerm, snapshot.Data.Slice(offset, length)),
+                    Offset = offset,
+                    Size = snapshot.Data.Length,
                     Commit = CommitIndex,
                     Round = _round,
                     Incarnation = _fencedIncarnation[peer],
                 });
-                return;
+
+                // El primer trozo, o el siguiente tras un ack, va solo. Uno repetido por falta de respuesta lleva ademas el latido vacio:
+                // si el par ya lo instalo y solo se perdio su respuesta, ese latido lo descubre (si no, el trozo se repetiria siempre).
+                if (sentAt == long.MinValue)
+                {
+                    return;
+                }
             }
 
             // Snapshot en vuelo: latido vacio con la ronda, para que el ack del par cuente en CheckQuorum y en el lease. Su prev

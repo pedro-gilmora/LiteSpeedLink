@@ -61,7 +61,7 @@ public sealed class RaftSimulation
 
     readonly RaftSimulationSettings _s;
     readonly IRaftSimulationApp? _app;
-    readonly RaftOptions _options = new();
+    readonly RaftOptions _options;
     readonly Random _rng;
 
     // Una de cada cuatro semillas: temporizacion en el peor caso para el lease (relojes en +-MaxDrift exacto, timeouts de
@@ -118,6 +118,8 @@ public sealed class RaftSimulation
         _faultBudget = _n - _quorum;
         _rng = new Random(settings.Seed);
         _worstCase = settings.Seed % 4 == 0;
+        // Semillas impares: trozos de 2 KB, asi un snapshot viaja en decenas de trozos y los fallos caen a mitad de un envio.
+        _options = new RaftOptions { MaxAppendBytes = settings.Seed % 2 == 1 ? 2048 : 1024 * 1024 };
         _voters = new int[_n];
         _nodes = new RaftNode?[_n];
         _persisted = new HardState[_n];

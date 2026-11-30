@@ -300,6 +300,63 @@ public sealed class NetworkTest
     }
 
     [LoopbackAliasFact]
+    public async Task SnapshotLargerThanADeliverTravelsInChunks()
+    {
+        const int calls = 40, blob = 1024 * 1024;
+        const long key = 7;
+        // Los resultados durables que el cliente nunca confirma se quedan en el estado: ~40 MB en una particion. Un snapshot se toma
+        // cuando lo registrado iguala al anterior, asi que el ultimo cubre >= ~32 MB, mas que el tope de un Deliver (16 MB). El host 1
+        // llega despues de compactar y solo se pone al dia con ese snapshot, en trozos de MaxAppendBytes; antes iba en un solo sobre
+        // que se contaba en OversizeFrames y nunca llegaba.
+        await using var cluster = new NetworkCluster(partitions: 1, partitionOptions: new PartitionOptions { SnapshotMinBytes = 1 << 20 });
+        await cluster.StartAsync(0);
+        await cluster.StartAsync(2);
+        for (long seq = 1; seq <= calls; seq++)
+        {
+            GrainReply reply = await InvokeOnLeader(new CallRequest<long>(99, key, seq, 0, true));
+            reply.Result.Length.Should().Be(blob);
+        }
+
+        int leader = Array.FindIndex(cluster.Units, u => u?.Replica(0) is { IsLeader: true });
+        PartitionReplica<long, LongCodec, CounterState, CounterCodec> leading = cluster.Units[leader]!.Replica(0)!;
+        long snapshotBytes = await leading.ReadStateAsync(s =>
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            s.WriteSnapshot(writer);
+            return (long)writer.WrittenCount;
+        });
+        snapshotBytes.Should().BeGreaterThan(16 * 1024 * 1024);
+
+        await cluster.StartAsync(1);
+        GrainUnit<long, LongCodec, CounterState, CounterCodec> unit1 = cluster.Units[1]!;
+        long deadline = Environment.TickCount64 + ClusterTime.Ms(60_000);
+        while (unit1.Replica(0) is not { } replica
+            || await replica.ReadStateAsync(s => s.TryGetState(key, out ReadOnlyMemory<byte> state) ? BinaryPrimitives.ReadInt64LittleEndian(state.Span) : -1) != calls)
+        {
+            if (Environment.TickCount64 > deadline) throw new TimeoutException("Host 1 did not install the snapshot.");
+            await Task.Delay(50);
+        }
+
+        foreach (int i in new[] { 0, 2 }) cluster.Nodes[i]!.PeerStats(1).OversizeFrames.Should().Be(0);
+
+        async Task<GrainReply> InvokeOnLeader(CallRequest<long> request)
+        {
+            long until = Environment.TickCount64 + ClusterTime.Ms(30_000);
+            while (true)
+            {
+                foreach (int i in new[] { 0, 2 })
+                {
+                    GrainReply reply = await cluster.Units[i]!.InvokeAsync(request, Operations[2].Handler, Encode(blob), default);
+                    if (reply.Status == CallStatus.Ok) return reply;
+                }
+
+                if (Environment.TickCount64 > until) throw new TimeoutException("No leader accepted the call.");
+                await Task.Delay(20);
+            }
+        }
+    }
+
+    [LoopbackAliasFact]
     public async Task RouterCallsThroughTheNetwork()
     {
         await using var cluster = new NetworkCluster();

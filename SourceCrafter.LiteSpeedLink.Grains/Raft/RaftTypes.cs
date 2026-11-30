@@ -58,6 +58,11 @@ public sealed class RaftMessage
 
     public RaftSnapshot? Snapshot { get; set; }
 
+    // Snapshot: posicion del trozo (Snapshot.Data) dentro del snapshot y tamano total. SnapshotResponse: bytes que el seguidor ya tiene
+    // de ese snapshot y su tamano total (completo e instalado cuando son iguales). 0 en el resto.
+    public long Offset { get; set; }
+    public long Size { get; set; }
+
     // Array de Entries propio de un mensaje del pool: el siguiente uso con la misma longitud lo reutiliza (lo vacia Reset).
     RaftEntry[]? _owned;
 
@@ -83,7 +88,7 @@ public sealed class RaftMessage
     {
         Type = default;
         From = To = 0;
-        Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = 0;
+        Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = Offset = Size = 0;
         Reject = false;
         Snapshot = null;
         _entries = Array.Empty<RaftEntry>();

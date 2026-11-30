@@ -168,6 +168,14 @@ the bytes already held: synchronously at apply in P2b (every `SnapshotEveryEntri
 path), asynchronously in P2c (log-bytes trigger, serialization off the apply thread over immutable byte references). A replica that falls behind receives `InstallSnapshot`. Followers keep state as
 serialized bytes and deserialize only when they become leader, and then per key on first use.
 
+`InstallSnapshot` travels in chunks of `MaxAppendBytes` (1 MB), as in the Raft paper (offset, total size), one chunk in flight per
+peer: each acknowledgement sends the next chunk at once, and an unanswered chunk is resent from the last acknowledged offset on the
+first heartbeat at least `HeartbeatIntervalMs` after it was sent, together with the empty heartbeat Append (which finds a snapshot
+already installed whose answer was lost). The leader finishes the snapshot it started once a chunk is acknowledged, even if it
+compacts again meanwhile. The follower assembles chunks in order from one leader and term and installs only the complete snapshot;
+it answers how many bytes it holds (0 without the prefix), so a duplicate or out-of-order chunk just tells the leader where to
+resume. The ceiling is the size of one array (~2 GB) instead of one transport message (16 MB).
+
 ### 6.3 Leader leases (safe definition)
 
 These are standard Raft leader leases with CheckQuorum:
