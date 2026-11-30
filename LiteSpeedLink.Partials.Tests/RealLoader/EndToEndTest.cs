@@ -105,6 +105,35 @@ public class EndToEndTest
             host.Stop();
         }
     }
+
+    [Fact]
+    public async Task Lifecycle_StartersBeforeListening_StoppersAroundTheContainerRelease()
+    {
+        Lifecycle.Clear();
+        var host = LifecycleOpsHost.Start(0);
+        Assert.Equal("start", string.Join(",", Lifecycle.Steps));
+
+        // Crea el singleton liberable del contenedor.
+        Assert.Equal(1, await new LifecycleLink("127.0.0.1", ((IPEndPoint)host.LocalEndpoint).Port).LifecycleOps.PingAsync());
+
+        host.Stop();
+
+        Assert.True(SpinWait.SpinUntil(() => Lifecycle.Steps.Length == 4, TimeSpan.FromSeconds(5)), string.Join(",", Lifecycle.Steps));
+        Assert.Equal("start,before,disposed,after", string.Join(",", Lifecycle.Steps));
+    }
+
+    [Fact]
+    public void Lifecycle_FailedStartRunsEveryStopperInReverse()
+    {
+        using var taken = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        taken.ExclusiveAddressUse = true;
+        taken.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
+        taken.Listen();
+        Lifecycle.Clear();
+
+        Assert.ThrowsAny<System.Net.Sockets.SocketException>(() => LifecycleOpsHost.Start(((IPEndPoint)taken.LocalEndPoint!).Port));
+        Assert.Equal("start,after,before", string.Join(",", Lifecycle.Steps));
+    }
 }
 
 [CollectionDefinition(nameof(RealLoaderCollection), DisableParallelization = true)]
@@ -173,3 +202,19 @@ public partial class TcpOpsHost;
 
 [ServiceClient(ServiceConnectionType.Tcp), ServiceUnit<ITcpOps>, ServiceProvider]
 public sealed partial class TcpLink;
+
+public interface ILifecycleOps : IServiceUnit
+{
+    int Ping();
+}
+
+public sealed class LifecycleOps(LifecycleResource resource) : ILifecycleOps
+{
+    public int Ping() => resource is null ? 0 : 1;
+}
+
+[MarkLifecycle, ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true), ServiceProvider, Singleton<LifecycleResource>, Scoped<ILifecycleOps, LifecycleOps>]
+public partial class LifecycleOpsHost;
+
+[ServiceClient(ServiceConnectionType.Tcp), ServiceUnit<ILifecycleOps>, ServiceProvider]
+public sealed partial class LifecycleLink;

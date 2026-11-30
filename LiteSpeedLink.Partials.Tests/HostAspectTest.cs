@@ -397,6 +397,59 @@ public class HostAspectTest
     }
 
     [Fact]
+    public void Lifecycle_SyncStart_StartersStoppersAndUndo()
+    {
+        var r = PartialHarness.Run(Plain("", "[MarkLifecycle, Singleton<LifecycleResource>]").Replace("[ServiceHost]", "[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]"));
+
+        NoErrors(r);
+        Assert.Contains(Lines(
+            "        try",
+            "        {",
+            "            global::PartialProbe.Lifecycle.Step(\"start\", provider, cancelToken).GetAwaiter().GetResult();",
+            "",
+            "            return global::SourceCrafter.LiteSpeedLink.Server.StartTcpServer(",
+            "                port,",
+            "                new __Handler(provider),",
+            "                () =>",
+            "                {",
+            "                    try",
+            "                    {",
+            "                        global::PartialProbe.Lifecycle.Step(\"before\", provider).GetAwaiter().GetResult();",
+            "                    }",
+            "                    finally",
+            "                    {",
+            "                        provider.Dispose();",
+            "                        global::PartialProbe.Lifecycle.Step(\"after\", provider).GetAwaiter().GetResult();",
+            "                    }",
+            "                },",
+            "                null,"), r.Host);
+        Assert.Contains(Lines(
+            "        catch",
+            "        {",
+            "            global::PartialProbe.Lifecycle.Step(\"after\", provider).GetAwaiter().GetResult();",
+            "            global::PartialProbe.Lifecycle.Step(\"before\", provider).GetAwaiter().GetResult();",
+            "            throw;",
+            "        }"), r.Host);
+    }
+
+    [Fact]
+    public void Lifecycle_AsyncStart_AwaitsStartersAndUndo()
+    {
+        var r = PartialHarness.Run(Plain("", "[MarkLifecycle]").Replace("[ServiceHost]", "[ServiceHost(ServiceConnectionType.Quic, AllowUntrustedPeers = true)]"));
+
+        NoErrors(r);
+        Assert.Contains("            await global::PartialProbe.Lifecycle.Step(\"start\", provider, cancelToken).ConfigureAwait(false);\n", r.Host);
+        Assert.Contains(Lines(
+            "            await global::PartialProbe.Lifecycle.Step(\"after\", provider).ConfigureAwait(false);",
+            "            await global::PartialProbe.Lifecycle.Step(\"before\", provider).ConfigureAwait(false);",
+            "            throw;"), r.Host);
+        // onFinalize es sincrono en todos los transportes.
+        Assert.Contains("global::PartialProbe.Lifecycle.Step(\"before\", provider).GetAwaiter().GetResult();", r.Host);
+    }
+
+    static string Lines(params string[] lines) => string.Join("\n", lines);
+
+    [Fact]
     public void Unmarked_IsIdentical()
     {
         var r = PartialHarness.Run(GoldenInput("MemoryHost"));

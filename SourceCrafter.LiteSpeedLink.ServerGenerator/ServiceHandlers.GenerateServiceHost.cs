@@ -169,16 +169,58 @@ public partial class ServiceHandlersGenerator
                 .Indent().Line(typeName).Append(" provider,")
                 .Line(endpointParam).Append(certParam).Append(',')
                 .Line("global::System.Threading.CancellationToken cancelToken)").Unindent()
-                .Open()
-                .Line("return ").Append(awaitKeyword).Append(isLocal ? "new global::SourceCrafter.LiteSpeedLink.LocalHost(" : null).Append("global::SourceCrafter.LiteSpeedLink.Server.").Append(startMethod).Append('(')
+                .Open();
+
+            // Ciclo de vida de los parciales (PartialOutput.AddStarter/AddStopper): sin ellos, la salida de siempre.
+            var (starters, stoppers) = (aspects.Starters, aspects.Stoppers);
+            bool lifecycle = starters.Count + stoppers.Count > 0;
+
+            if (lifecycle)
+            {
+                code.Open("try");
+
+                foreach (var starter in starters)
+                    code.Line(awaitKeyword is null ? starter + ".GetAwaiter().GetResult();" : "await " + starter + ".ConfigureAwait(false);");
+
+                code.Blank();
+            }
+
+            code.Line("return ").Append(awaitKeyword).Append(isLocal ? "new global::SourceCrafter.LiteSpeedLink.LocalHost(" : null).Append("global::SourceCrafter.LiteSpeedLink.Server.").Append(startMethod).Append('(')
                 .Indent().Line(isLocal ? (connectionType is 0 ? "name" : LocalUdsPath) : endpointArg).Append(',')
-                .Line(connectionType > 1 ? "new __Handler(provider)" : "provider.HandleRequestsAsync").Append(',')
-                .Line(containerDisposability switch
-                {
-                    PartialDisposability.AsyncDisposable => "() => provider.DisposeAsync().GetAwaiter().GetResult()",
-                    PartialDisposability.Disposable => "() => provider.Dispose()",
-                    _ => "() => {}"
-                }).Append(',');
+                .Line(connectionType > 1 ? "new __Handler(provider)" : "provider.HandleRequestsAsync").Append(',');
+
+            string? dispose = containerDisposability switch
+            {
+                PartialDisposability.AsyncDisposable => "provider.DisposeAsync().GetAwaiter().GetResult()",
+                PartialDisposability.Disposable => "provider.Dispose()",
+                _ => null
+            };
+
+            if (stoppers.Count == 0)
+                code.Line(dispose is null ? "() => {}" : "() => " + dispose).Append(',');
+            else
+            {
+                // onFinalize: los de antes de los servicios (inverso), la liberacion del contenedor aunque fallen, y los de despues (inverso).
+                code.Line("() =>").Open();
+
+                var before = stoppers.Where(s => s.BeforeServices).Reverse().ToList();
+                var after = stoppers.Where(s => !s.BeforeServices).Reverse().ToList();
+                bool tail = dispose is not null || after.Count > 0;
+
+                if (before.Count > 0 && tail) code.Open("try");
+
+                foreach (var (stopper, _) in before) code.Line(stopper).Append(".GetAwaiter().GetResult();");
+
+                if (before.Count > 0 && tail) code.Close().Open("finally");
+
+                if (dispose is not null) code.Line(dispose).Append(';');
+
+                foreach (var (stopper, _) in after) code.Line(stopper).Append(".GetAwaiter().GetResult();");
+
+                if (before.Count > 0 && tail) code.Close();
+
+                code.Close(",");
+            }
 
             // Tcp/Quic: TLS fijado en compilacion; Tcp sin TLS (None) no tiene parametro y pasa null.
             if (connectionType is 2 or 3) code.Line(certParam is null ? "null," : "certificate,");
@@ -192,7 +234,20 @@ public partial class ServiceHandlersGenerator
             code.Append(udpArg);
 
             code.Append(')').Append(isLocal ? ")" : null).Append(awaitKeyword != null ? ".ConfigureAwait(false)" : null).Append(';')
-                .Unindent().Close();
+                .Unindent();
+
+            if (lifecycle)
+            {
+                // Arranque fallido: deshace todo (inverso) y relanza; el contenedor no se libera, como sin parciales.
+                code.Close().Open("catch");
+
+                for (var i = stoppers.Count - 1; i >= 0; i--)
+                    code.Line(awaitKeyword is null ? stoppers[i].Awaitable + ".GetAwaiter().GetResult();" : "await " + stoppers[i].Awaitable + ".ConfigureAwait(false);");
+
+                code.Line("throw;").Close();
+            }
+
+            code.Close();
         }, containerLocation);
 
         if (connectionType > 1)

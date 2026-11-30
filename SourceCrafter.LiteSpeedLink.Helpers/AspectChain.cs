@@ -19,7 +19,7 @@ namespace SourceCrafter.LiteSpeedLink.Generation;
 /// </summary>
 internal sealed class AspectChain
 {
-    internal static readonly AspectChain Empty = new(PartialSide.Host, [], [], null!, null, "");
+    internal static readonly AspectChain Empty = new(PartialSide.Host, [], [], null!, null, "", [], []);
 
     private readonly PartialSide side;
     private readonly WriterBinding[] bindings;
@@ -29,8 +29,17 @@ internal sealed class AspectChain
     private readonly string containerName;
     private readonly bool[] dropped;
 
-    private AspectChain(PartialSide side, WriterBinding[] bindings, object[] instances, PartialContribution contribution, object?[]? containerRow, string containerName)
+    /// <summary>Host: expresiones de <c>PartialOutput.AddStarter</c>, en orden de escritor.</summary>
+    internal readonly IReadOnlyList<string> Starters;
+
+    /// <summary>Host: expresiones de <c>PartialOutput.AddStopper</c> (y si van antes de los servicios), en orden de escritor.</summary>
+    internal readonly IReadOnlyList<(string Awaitable, bool BeforeServices)> Stoppers;
+
+    private AspectChain(PartialSide side, WriterBinding[] bindings, object[] instances, PartialContribution contribution, object?[]? containerRow, string containerName,
+        IReadOnlyList<string> starters, IReadOnlyList<(string, bool)> stoppers)
     {
+        Starters = starters;
+        Stoppers = stoppers;
         this.side = side;
         this.bindings = bindings;
         this.instances = instances;
@@ -69,6 +78,8 @@ internal sealed class AspectChain
 
         List<WriterBinding> bindings = [];
         List<object> instances = [];
+        List<string> starters = [];
+        List<(string, bool)> stoppers = [];
         object?[]? row = null;
 
         foreach (var binding in LslPartialRegistry.Writers)
@@ -90,7 +101,7 @@ internal sealed class AspectChain
             try
             {
                 if (binding.OverridesOnContainer)
-                    Forward(binding.OnContainer(instance, row ??= LslCodec.Encode(c)), contribution);
+                    Forward(binding.OnContainer(instance, row ??= LslCodec.Encode(c)), contribution, starters, stoppers);
 
                 bindings.Add(binding);
                 instances.Add(instance);
@@ -104,7 +115,7 @@ internal sealed class AspectChain
 
         return bindings.Count == 0
             ? Empty
-            : new(c.Side, [.. bindings], [.. instances], contribution, row ?? LslCodec.Encode(c), c.ClassName);
+            : new(c.Side, [.. bindings], [.. instances], contribution, row ?? LslCodec.Encode(c), c.ClassName, starters, stoppers);
     }
 
     private static readonly char[] OptInSeparators = [';', ','];
@@ -115,7 +126,7 @@ internal sealed class AspectChain
             ? new(value.Split(OptInSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal)
             : [];
 
-    private static void Forward(object?[][] rows, PartialContribution contribution)
+    private static void Forward(object?[][] rows, PartialContribution contribution, List<string> starters, List<(string, bool)> stoppers)
     {
         foreach (var r in rows)
         {
@@ -124,6 +135,8 @@ internal sealed class AspectChain
                 case ["file", string name, string code]: contribution.AddSource(name, code); break;
                 case ["diagnostic", Diagnostic d]: contribution.ReportDiagnostic(d); break;
                 case ["disposer", string member, string kind]: contribution.AddDisposer(member, (PartialDisposability)byte.Parse(kind)); break;
+                case ["starter", string awaitable]: starters.Add(awaitable); break;
+                case ["stopper", string awaitable, string before]: stoppers.Add((awaitable, before == "1")); break;
             }
         }
     }

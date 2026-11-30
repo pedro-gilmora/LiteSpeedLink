@@ -57,7 +57,9 @@ public abstract class LslWriterBase
 
     /// <summary>
     /// Entrada de frontera de <see cref="OnContainer"/>. Filas: <c>{"file", nombre, codigo}</c>,
-    /// <c>{"diagnostic", Diagnostic}</c> y <c>{"disposer", miembro, "1"|"2"}</c> (Disposable/AsyncDisposable).
+    /// <c>{"diagnostic", Diagnostic}</c>, <c>{"disposer", miembro, "1"|"2"}</c> (Disposable/AsyncDisposable), <c>{"starter", expresion}</c>
+    /// y <c>{"stopper", expresion, "1"|"0"}</c> (antes/despues de los servicios). Filas desconocidas se ignoran: anadir tipos no sube
+    /// <see cref="ContractVersion"/>.
     /// </summary>
     public static object?[][] __OnContainer(object writer, object?[] container)
     {
@@ -187,6 +189,26 @@ public sealed class PartialOutput
     public void AddDisposer(string member, bool asyncDisposable)
     {
         if (member is { Length: > 0 }) rows.Add(["disposer", member, asyncDisposable ? "2" : "1"]);
+    }
+
+    /// <summary>
+    /// Host: <paramref name="awaitable"/> (una expresion <c>Task</c>/<c>ValueTask</c> sobre <c>provider</c>, el contenedor, y
+    /// <c>cancelToken</c>) se espera en <c>Start</c> antes de escuchar, en el orden en que se anaden. Si el arranque falla, se ejecutan
+    /// todos los <see cref="AddStopper"/> (en orden inverso) y se relanza.
+    /// </summary>
+    public void AddStarter(string awaitable)
+    {
+        if (awaitable is { Length: > 0 }) rows.Add(["starter", awaitable]);
+    }
+
+    /// <summary>
+    /// Host: <paramref name="awaitable"/> (<c>Task</c>/<c>ValueTask</c> sobre <c>provider</c>) se espera al parar el servidor, en orden
+    /// inverso: antes de liberar el contenedor si <paramref name="beforeServices"/> (sus servicios siguen vivos; la liberacion corre aunque
+    /// falle), o despues. Debe ser idempotente y tolerar que su arranque no llegara a terminar.
+    /// </summary>
+    public void AddStopper(string awaitable, bool beforeServices)
+    {
+        if (awaitable is { Length: > 0 }) rows.Add(["stopper", awaitable, beforeServices ? "1" : "0"]);
     }
 
     internal IReadOnlyList<object?[]> Rows => rows;

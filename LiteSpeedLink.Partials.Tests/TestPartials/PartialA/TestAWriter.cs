@@ -93,6 +93,14 @@ public sealed class TestAWriter : LslHostWriter
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)
     {
+        // Ciclo de vida: Lifecycle registra el orden (start; al parar before, la liberacion del contenedor y after).
+        if (Has(container.Symbol, "MarkLifecycle"))
+        {
+            output.AddStarter("global::PartialProbe.Lifecycle.Step(\"start\", provider, cancelToken)");
+            output.AddStopper("global::PartialProbe.Lifecycle.Step(\"before\", provider)", true);
+            output.AddStopper("global::PartialProbe.Lifecycle.Step(\"after\", provider)", false);
+        }
+
         if (!Has(container.Symbol, "MarkContainer")) return;
 
         output.AddSource("PartialProbe.TestA", "// added by TestA\n"

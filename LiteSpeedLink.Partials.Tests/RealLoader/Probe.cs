@@ -25,6 +25,30 @@ namespace PartialProbe
 
     [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkSelf : global::System.Attribute { }
 
+    [global::System.AttributeUsage(global::System.AttributeTargets.All)] public sealed class MarkLifecycle : global::System.Attribute { }
+
+    /// <summary>Pasos del ciclo de vida que escribe TestA (<c>MarkLifecycle</c>) y la liberacion de un recurso del contenedor, en orden.</summary>
+    public static class Lifecycle
+    {
+        private static readonly global::System.Collections.Concurrent.ConcurrentQueue<string> steps = new();
+
+        public static string[] Steps => steps.ToArray();
+
+        public static global::System.Threading.Tasks.ValueTask Step(string name, object provider, global::System.Threading.CancellationToken token = default)
+        {
+            steps.Enqueue(name);
+            return default;
+        }
+
+        public static void Clear() => steps.Clear();
+    }
+
+    /// <summary>Recurso singleton del contenedor: registra su liberacion en <see cref="Lifecycle"/>.</summary>
+    public sealed class LifecycleResource : global::System.IDisposable
+    {
+        public void Dispose() => _ = Lifecycle.Step("disposed", this);
+    }
+
     public static class Counters
     {
         private static readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, int> counts = new();
