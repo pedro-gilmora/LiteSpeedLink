@@ -54,7 +54,7 @@ public class RaftSimulationTest(ITestOutputHelper output)
         Parallel.For(0, seeds, k => results[k] = new RaftSimulation(settings(k + 1)).Run());
         output.WriteLine(
             $"{seeds} seeds in {watch.Elapsed.TotalSeconds:F1} s: events {results.Sum(r => r.Events)}, leaders {results.Sum(r => r.Leaders)}, "
-            + $"committed {results.Sum(r => r.Committed)}, restarts {results.Sum(r => r.Restarts)}, snapshots installed "
+            + $"committed {results.Sum(r => r.Committed)}, restarts {results.Sum(r => r.Restarts)} (durable {results.Sum(r => r.DurableRestarts)}), snapshots installed "
             + $"{results.Sum(r => r.SnapshotsInstalled)}, leader-unreachable hooks {results.Sum(r => r.Unreachable)}, TimeoutNow handled {results.Sum(r => r.TimeoutNow)}, min committed per seed {results.Min(r => r.Committed)}");
         return results;
     }

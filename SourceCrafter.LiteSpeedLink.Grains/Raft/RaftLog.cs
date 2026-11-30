@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace SourceCrafter.LiteSpeedLink.Raft;
 
@@ -8,6 +9,9 @@ public sealed class RaftLog
     readonly List<RaftEntry> _entries = new();
     long _baseIndex, _baseTerm;
     RaftSnapshot? _snapshot;
+
+    /// <summary>Recibe cada cambio del log para guardarlo (null = solo en memoria).</summary>
+    public IRaftLogJournal? Journal { get; set; }
 
     public long FirstIndex => _baseIndex + 1;
     public long LastIndex => _baseIndex + _entries.Count;
@@ -83,6 +87,8 @@ public sealed class RaftLog
                 Debug.Assert(entries[j].Index is 0 || entries[j].Index == prevIndex + 1 + j);
                 _entries.Add(entries[j] with { Index = prevIndex + 1 + j });
             }
+
+            Journal?.Appended(prevIndex + 1 + i, CollectionsMarshal.AsSpan(_entries)[position..]);
         }
 
         return matchIndex;
@@ -92,6 +98,29 @@ public sealed class RaftLog
     {
         Debug.Assert(entry.Term >= LastTerm);
         _entries.Add(entry with { Index = LastIndex + 1 });
+        Journal?.Appended(LastIndex, CollectionsMarshal.AsSpan(_entries)[^1..]);
+    }
+
+    /// <summary>
+    /// Reaplicacion de un <see cref="IRaftLogJournal.Appended"/> guardado: descarta desde <paramref name="fromIndex"/> y anade
+    /// <paramref name="entries"/> (con sus indices). <paramref name="fromIndex"/> debe estar en [FirstIndex, LastIndex + 1]; si no, los
+    /// datos guardados no son un log coherente.
+    /// </summary>
+    public void ReplaceFrom(long fromIndex, ReadOnlySpan<RaftEntry> entries)
+    {
+        if (fromIndex < FirstIndex || fromIndex > LastIndex + 1)
+        {
+            throw new InvalidDataException($"Log entries from {fromIndex} do not follow a log of [{FirstIndex}, {LastIndex}].");
+        }
+
+        int position = (int)(fromIndex - _baseIndex - 1);
+        _entries.RemoveRange(position, _entries.Count - position);
+        for (int j = 0; j < entries.Length; j++)
+        {
+            _entries.Add(entries[j] with { Index = fromIndex + j });
+        }
+
+        Journal?.Appended(fromIndex, CollectionsMarshal.AsSpan(_entries)[position..]);
     }
 
     // Vacio si from ya esta compactado: en ese caso el lider debe enviar el snapshot. Hasta max entries y maxBytes bytes de datos;
@@ -126,6 +155,12 @@ public sealed class RaftLog
             return;
         }
 
+        CompactCore(snapshot);
+        Journal?.Restored(snapshot);
+    }
+
+    void CompactCore(RaftSnapshot snapshot)
+    {
         Debug.Assert(snapshot.LastIndex > LastIndex || TermAt(snapshot.LastIndex) == snapshot.LastTerm);
         _entries.RemoveRange(0, (int)Math.Min(_entries.Count, snapshot.LastIndex - _baseIndex));
         SetBase(snapshot);
@@ -141,12 +176,15 @@ public sealed class RaftLog
 
         if (snapshot.LastIndex <= LastIndex && Matches(snapshot.LastIndex, snapshot.LastTerm))
         {
-            Compact(snapshot);
-            return;
+            CompactCore(snapshot);
+        }
+        else
+        {
+            _entries.Clear();
+            SetBase(snapshot);
         }
 
-        _entries.Clear();
-        SetBase(snapshot);
+        Journal?.Restored(snapshot);
     }
 
     long TermAt(long index) => _entries[(int)(index - _baseIndex - 1)].Term;

@@ -20,7 +20,7 @@ public sealed record GrainSimulationSettings(
 public sealed record GrainSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
     long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
-    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults);
+    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0);
 
 /// <summary>
 /// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
@@ -124,7 +124,8 @@ public sealed class GrainSimulation : IRaftSimulationApp
         var r = _sim.Run();
         return new GrainSimulationResult(
             r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
-            _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults);
+            _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults,
+            r.DurableRestarts);
     }
 
     public long Identity(RaftEntry entry)

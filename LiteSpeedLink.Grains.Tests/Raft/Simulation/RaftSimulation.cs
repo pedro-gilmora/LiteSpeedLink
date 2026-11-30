@@ -14,7 +14,7 @@ public sealed record RaftSimulationSettings(
 // Failure: primera violacion de invariante (con semilla, paso y tiempo real). LivenessFailure solo si hubo curacion.
 public sealed record RaftSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled,
-    int Unreachable = 0, int TimeoutNow = 0);
+    int Unreachable = 0, int TimeoutNow = 0, int DurableRestarts = 0);
 
 /// <summary>
 /// Capa de aplicacion sobre <see cref="RaftSimulation"/> (P2b: particion y clientes). Sustituye la carga de P2a, los pasos 3-5 del
@@ -77,6 +77,10 @@ public sealed class RaftSimulation
     // Por nodo (posicion = id - 1). null = caido.
     readonly RaftNode?[] _nodes;
     readonly HardState[] _persisted;
+
+    // Semillas % 3 == 2: log en disco (LocalLog). Los cambios del log se guardan en la barrera, con el estado duro; el reinicio parte de ese log.
+    readonly bool _durable;
+    readonly DurableLog[]? _logs;
     readonly double[] _rate;
     readonly long[] _offset;
     readonly bool[] _paused;
@@ -92,7 +96,7 @@ public sealed class RaftSimulation
     readonly RaftRole[] _lastRole;
     readonly int[] _candidates;
     long _partitionEpoch, _incarnations, _payloadSeq, _firstSeqAfterHeal;
-    int _restarts, _installs, _unreachable, _timeoutNow;
+    int _restarts, _durableRestarts, _installs, _unreachable, _timeoutNow;
 
     // Oraculos globales.
     readonly Dictionary<long, int> _leaders = new();
@@ -123,6 +127,8 @@ public sealed class RaftSimulation
         _voters = new int[_n];
         _nodes = new RaftNode?[_n];
         _persisted = new HardState[_n];
+        _durable = settings.Seed % 3 == 2;
+        _logs = _durable ? new DurableLog[_n] : null;
         _rate = new double[_n];
         _offset = new long[_n];
         _paused = new bool[_n];
@@ -153,7 +159,7 @@ public sealed class RaftSimulation
         for (int i = 0; i < _n; i++)
         {
             long incarnation = ++_incarnations;
-            _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, new RaftLog(), Local(i), incarnation);
+            _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, OpenLog(i), Local(i), incarnation);
             _app?.Created(i, _nodes[i]!);
         }
     }
@@ -236,7 +242,8 @@ public sealed class RaftSimulation
         }
 
         string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? _app is null ? CheckLiveness() : _app.Liveness() : null;
-        return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable, _timeoutNow);
+        return new RaftSimulationResult(
+            _failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable, _timeoutNow, _durableRestarts);
     }
 
     void Process(SimEvent ev)
@@ -587,26 +594,91 @@ public sealed class RaftSimulation
 
         NotifyUnreachable(i, 0.7);
         _nodes[i] = null;
+        _logs?[i].Discard();
         _held[i].Clear();
         Schedule(_now + _rng.Next(100, 3001), Kind.Restart, i, ++_crashEpoch[i]);
     }
 
-    // Reinicio con perdida de memoria: estado duro persistido, log y snapshot vacios (hasta LocalLog en P3), encarnacion nueva.
+    // Reinicio con perdida de memoria: estado duro persistido, encarnacion nueva y el log guardado (LocalLog) o vacio (Memory).
     void Restart(int i)
     {
         long incarnation = ++_incarnations;
-        var node = new RaftNode(
-            i + 1, _voters, _options, NodeRandom(i + 1, incarnation), _persisted[i], new RaftLog(), Local(i), incarnation);
+        var log = OpenLog(i);
+        var node = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), _persisted[i], log, Local(i), incarnation);
         _nodes[i] = node;
         _applied[i] = new List<long>();
         _lastCompacted[i] = _checkedIndex[i] = _checkedTerm[i] = _lastCommit[i] = 0;
         _lastRole[i] = node.Role;
         _lastTerm[i] = node.Term;
         _restarts++;
+        if (log.LastIndex > 0)
+        {
+            _durableRestarts++;
+        }
+
+        // La maquina de estados arranca del snapshot guardado; sin app, lo hace la simulacion.
+        if (_app is null && log.Snapshot is { } snapshot)
+        {
+            Install(i, snapshot);
+        }
+
         _app?.Created(i, node);
         if (_now < _s.FaultsUntilMs && _rng.NextDouble() < 0.35)
         {
             Schedule(_now + _rng.Next(20, 1501), Kind.CrashAgain, i, _crashEpoch[i]);
+        }
+    }
+
+    RaftLog OpenLog(int i)
+    {
+        if (_logs is null)
+        {
+            return new RaftLog();
+        }
+
+        _logs[i] ??= new DurableLog();
+        return _logs[i].Open();
+    }
+
+    // Lo que hay en disco: los cambios del log en memoria pasan aqui solo en la barrera (Flush); una caida descarta los pendientes.
+    sealed class DurableLog : IRaftLogJournal
+    {
+        readonly RaftLog _disk = new();
+        readonly List<(long From, RaftEntry[]? Entries, RaftSnapshot? Snapshot)> _pending = new();
+        readonly List<RaftEntry> _slice = new();
+
+        public void Appended(long fromIndex, ReadOnlySpan<RaftEntry> entries) => _pending.Add((fromIndex, entries.ToArray(), null));
+
+        public void Restored(RaftSnapshot snapshot) => _pending.Add((0, null, snapshot));
+
+        public void Flush()
+        {
+            foreach (var (from, entries, snapshot) in _pending)
+            {
+                if (snapshot is not null) _disk.Restore(snapshot);
+                else _disk.ReplaceFrom(from, entries);
+            }
+
+            _pending.Clear();
+        }
+
+        public void Discard() => _pending.Clear();
+
+        // Copia como la reconstruiria la reapertura del WAL: snapshot y luego los entries que le siguen.
+        public RaftLog Open()
+        {
+            _pending.Clear();
+            var log = new RaftLog();
+            if (_disk.Snapshot is { } snapshot)
+            {
+                log.Restore(snapshot);
+            }
+
+            _slice.Clear();
+            _disk.Slice(_disk.FirstIndex, (int)(_disk.LastIndex - _disk.FirstIndex + 1), _slice);
+            log.ReplaceFrom(_disk.FirstIndex, CollectionsMarshal.AsSpan(_slice));
+            log.Journal = this;
+            return log;
         }
     }
 
@@ -668,11 +740,13 @@ public sealed class RaftSimulation
 
     void Drain(int i, RaftNode node)
     {
-        // El estado duro se persiste de forma sincrona antes de enviar los mensajes del mismo drenaje.
+        // El estado duro (y con LocalLog, los cambios del log) se persiste de forma sincrona antes de enviar los mensajes del mismo drenaje.
         if (node.HardStateChanged)
         {
             _persisted[i] = node.HardState;
         }
+
+        _logs?[i].Flush();
 
         node.TakeMessages(_out);
         foreach (var message in _out)

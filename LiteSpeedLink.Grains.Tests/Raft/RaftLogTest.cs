@@ -8,6 +8,108 @@ public class RaftLogTest
 {
     static RaftEntry Entry(long index, long term) => new(term, index, RaftEntryKind.Normal, default);
 
+    // Diario que guarda cada cambio como lo haria el almacen (copia de los entries) y sabe reaplicarlo sobre un log vacio.
+    sealed class Recorder : IRaftLogJournal
+    {
+        public readonly List<(long From, RaftEntry[]? Entries, RaftSnapshot? Snapshot)> Records = [];
+
+        public void Appended(long fromIndex, ReadOnlySpan<RaftEntry> entries) => Records.Add((fromIndex, entries.ToArray(), null));
+
+        public void Restored(RaftSnapshot snapshot) => Records.Add((0, null, snapshot));
+
+        public RaftLog Replay()
+        {
+            var log = new RaftLog();
+            foreach (var (from, entries, snapshot) in Records)
+            {
+                if (snapshot is not null) log.Restore(snapshot);
+                else log.ReplaceFrom(from, entries);
+            }
+
+            return log;
+        }
+    }
+
+    static (long Index, long Term)[] Shape(RaftLog log) =>
+        [(log.FirstIndex - 1, log.TryTerm(log.FirstIndex - 1, out long t) ? t : -1), .. Enumerable.Range((int)log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1)).Select(i => ((long)i, log.TryTerm(i, out long term) ? term : -1))];
+
+    [Fact]
+    public void JournalReportsOnlyChanges()
+    {
+        var recorder = new Recorder();
+        var log = new RaftLog { Journal = recorder };
+
+        log.Append(0, 0, [Entry(1, 1), Entry(2, 1), Entry(3, 1)]);
+        recorder.Records.Should().ContainSingle().Which.From.Should().Be(1);
+
+        log.Append(1, 1, [Entry(2, 1), Entry(3, 1)]);
+        recorder.Records.Should().HaveCount(1, "an append that matches changes nothing");
+
+        log.Append(1, 1, [Entry(2, 1), Entry(3, 2), Entry(4, 2)]);
+        recorder.Records[^1].From.Should().Be(3);
+        recorder.Records[^1].Entries!.Select(e => (e.Index, e.Term)).Should().Equal((3L, 2L), (4L, 2L));
+
+        log.AppendLeader(new RaftEntry(3, 0, RaftEntryKind.Noop, default));
+        recorder.Records[^1].From.Should().Be(5);
+
+        log.Compact(new RaftSnapshot(2, 1, new byte[] { 1 }));
+        recorder.Records[^1].Snapshot!.LastIndex.Should().Be(2);
+        log.Compact(new RaftSnapshot(1, 1, new byte[] { 1 }));
+        recorder.Records[^1].Snapshot!.LastIndex.Should().Be(2, "an older snapshot is ignored and not recorded");
+
+        log.Restore(new RaftSnapshot(9, 4, new byte[] { 2 }));
+        recorder.Records[^1].Snapshot!.LastIndex.Should().Be(9);
+        recorder.Replay().LastIndex.Should().Be(9);
+    }
+
+    [Fact]
+    public void ReplayOfTheJournalRebuildsTheLog()
+    {
+        var random = new Random(7);
+        var recorder = new Recorder();
+        var log = new RaftLog { Journal = recorder };
+        long term = 1;
+        for (int step = 0; step < 1000; step++)
+        {
+            switch (random.Next(5))
+            {
+                case 0 or 1:
+                    log.AppendLeader(new RaftEntry(term, 0, RaftEntryKind.Normal, new byte[] { (byte)step }));
+                    break;
+                case 2:
+                {
+                    // Append de un lider nuevo desde un punto anterior que coincide: trunca y sustituye el sufijo.
+                    long prev = random.NextInt64(log.FirstIndex - 1, log.LastIndex + 1);
+                    log.TryTerm(prev, out long prevTerm);
+                    term++;
+                    log.Append(prev, prevTerm, [.. Enumerable.Range(1, random.Next(1, 4)).Select(k => new RaftEntry(term, prev + k, RaftEntryKind.Normal, new byte[] { 9 }))]);
+                    break;
+                }
+                case 3 when log.LastIndex >= log.FirstIndex:
+                {
+                    long index = random.NextInt64(log.FirstIndex, log.LastIndex + 1);
+                    log.TryTerm(index, out long t);
+                    log.Compact(new RaftSnapshot(index, t, new byte[] { 3 }));
+                    break;
+                }
+                case 4 when random.Next(10) == 0:
+                    term++;
+                    log.Restore(new RaftSnapshot(log.LastIndex + random.Next(1, 5), term, new byte[] { 4 }));
+                    break;
+            }
+
+            Shape(recorder.Replay()).Should().Equal(Shape(log), $"step {step}");
+        }
+    }
+
+    [Fact]
+    public void ReplaceFromOutsideTheLogIsCorruption()
+    {
+        var log = new RaftLog();
+        log.Append(0, 0, [Entry(1, 1)]);
+        FluentActions.Invoking(() => log.ReplaceFrom(3, [Entry(3, 1)])).Should().Throw<InvalidDataException>();
+    }
+
     [Fact]
     public void SliceStopsAtTheByteBudgetButTakesAtLeastOne()
     {
