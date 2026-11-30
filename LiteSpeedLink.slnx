@@ -37,6 +37,7 @@
   <Folder Name="/Tests/">
     <Project Path="Application.Contracts/Application.Contracts.csproj" />
     <Project Path="LiteSpeedLink.Benchmarks/LiteSpeedLink.Benchmarks.csproj" />
+    <Project Path="LiteSpeedLink.Grains.AotSmoke/LiteSpeedLink.Grains.AotSmoke.csproj" />
     <Project Path="LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj" />
     <Project Path="LiteSpeedLink.Partials.MismatchTests/LiteSpeedLink.Partials.MismatchTests.csproj" />
     <Project Path="LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj" />
