@@ -167,9 +167,12 @@ must be deterministic (6.11), and followers apply entries in order (or apply laz
 ### 6.2 Snapshots
 
 A partition's log is truncated by snapshots: the serialized states of its keys plus the dedup table. Snapshots are taken from
-the bytes already held: synchronously at apply in P2b (every `SnapshotEveryEntries` applied entries, O(state) on the apply
-path), asynchronously in P2c (log-bytes trigger, serialization off the apply thread over immutable byte references). A replica that falls behind receives `InstallSnapshot`. Followers keep state as
-serialized bytes and deserialize only when they become leader, and then per key on first use.
+the bytes already held, synchronously at apply (every `SnapshotEveryEntries` applied entries, or `SnapshotMinBytes` logged bytes,
+O(state) on the apply path). Taking them asynchronously (serialization off the apply thread over immutable byte references) is a
+P3 item still open. A replica that falls behind receives `InstallSnapshot`. Followers keep state as
+serialized bytes and deserialize only when they become leader, and then per key on first use. With `Durability = LocalLog` (14) a
+compaction snapshot is not written to disk when it is taken: the host log already holds its entries, and the log's copy-forward
+persists it once per segment rotation. Only an installed snapshot that replaces the log is written before the follower answers.
 
 `InstallSnapshot` travels in chunks of `MaxAppendBytes` (1 MB), as in the Raft paper (offset, total size), one chunk in flight per
 peer: each acknowledgement sends the next chunk at once, and an unanswered chunk is resent from the last acknowledged offset on the
@@ -387,19 +390,27 @@ As implemented (P3a):
 
 - **Majority of a partition's replicas lost** (2 of 3), for example a whole zone when replicas aren't spread across zones: the
   partition is unavailable until enough of them return.
-- **Memory-only state (default)** is lost if a majority of a partition's replicas lose memory before repair. For example, 2 of 3
+- **`Durability = LocalLog` (default since P3b, 14)**: every replica's Raft log and snapshots are on its host's disk, written before
+  any message that depends on them leaves the host, and fsynced every `LocalLogFlushMs` (100 ms). A process crash or restart, of one
+  host or of the whole cluster, loses nothing: a restarted replica is a voter with its data at once. **Loss window:** a power loss
+  (or OS crash) on one host loses up to its last `LocalLogFlushMs` of log; acknowledged writes are lost only if a majority of a
+  partition's replicas lose that window together (two hosts of one partition within ~100 ms). `LocalLogSync` closes the window: it
+  fsyncs before any message leaves (measured ~+1.1 ms per fsync, two in the path of a `[Durable]` call: leader and follower).
+- **`Durability = Memory`** state is lost if a majority of a partition's replicas lose memory before repair. For example, 2 of 3
   crash before the first restarted one has caught up. A restarted replica keeps its persisted Raft hard state and rejoins as a
   **learner**: it neither votes nor counts toward commit until it has caught up with a leader. An empty voter could otherwise elect a
   leader that lacks committed entries. Unrepaired replicas count as unavailable.
-  - Until `Durability = LocalLog` (P3), a restart loses the snapshot as well as the log.
+  - A restart loses the snapshot as well as the log.
   - A learner's acknowledgements count toward commit only after the restart: its replies carry its incarnation, and the leader
     discards its earlier match on the first reply of a new incarnation (incarnation fence). The learner leaves `Recovering` once
     the leader has echoed that incarnation and its log reaches that leader's commit index of the current term.
   - A partition with a majority of replicas in `Recovering` is unavailable even if one follower with full data survived: no
     leader can be elected. Recovery needs an operator reset (P4/G3).
-- **Whole-cluster restart** loses memory-only state. Compile-time option `Durability = LocalLog` adds an append-only log per host
-  with group commit, so state survives restarts. It costs an fsync per batch on durable commits. G3 (an external snapshot store)
-  is the alternative.
+- **Whole-cluster restart** keeps the state with `LocalLog` (partitions found on disk elect leaders at start, without waiting for a
+  call) and loses it with `Memory`. G3 (an external snapshot store) is the alternative.
+- **Restarted host and planned stops**: a `LocalLog` host votes as soon as it starts, but its peers' connections to it come back
+  only after their reconnect (up to `ConnectTimeoutMs` when a connect started while it was down). A rolling restart should wait for
+  the restarted host's replicas to follow a leader before stopping the next host; otherwise a handoff to it can wait that long.
 - **Idle keys**: eviction drops the live object on the leader after `ActivationIdleMs` (default 15 min, like Orleans'
   `CollectionAge`) without calls, once nothing of the key is left to commit (no running, queued or unserialized call, nothing staged
   or proposed but unapplied). The serialized state stays in the partition, so nothing is lost: the next call rebuilds the activation
@@ -479,6 +490,8 @@ The user delegated these technical decisions ("take the best technical decisions
    - The fsync cost lands only on the commit latency of `[Durable]` calls, with group commit. Inputs reply before commit and are
      unaffected.
    - Raft hard state is persisted from P2 regardless (6.4).
+   - Shipped in P3b (user, 2026-11-30): both fsync policies, per unit at compile time. `LocalLog` (default) writes at the barrier
+     and fsyncs every `LocalLogFlushMs` (100 ms, my recommendation, accepted); `LocalLogSync` fsyncs at the barrier. See 8 and 14.
 3. **Raft core: written in-house.**
    - It is required for deterministic simulation, Native AOT and having no runtime dependency.
    - Scope is limited to the standard algorithm, implemented as a pure state machine with the paper's invariants as tests.
@@ -592,16 +605,17 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   its election deadline to `max(end of stickiness, now) + rank x HeartbeatIntervalMs / 2` (`rank` = its order among the
   remaining voters), if earlier. Only *when* changes: stickiness, CheckQuorum and the lease (6.3) are untouched, a stale notice is
   undone by the next heartbeat, and PreVote stops a campaign against a live leader. Failover F: ~1.5 s -> ~1.1 s (W1).
-- **Isolation:** an exception inside a replica's executor discards that replica and rebuilds it as a learner (new incarnation,
-  empty log); other partitions are unaffected. Rebuild budget: at most 3 per partition per 10 s; past that the partition is
+- **Isolation:** an exception inside a replica's executor discards that replica and rebuilds it (new incarnation): with `Memory`
+  from an empty log, as a learner; with `LocalLog` from what its host's log holds (written plus staged), as a voter. Other
+  partitions are unaffected. Rebuild budget: at most 3 per partition per 10 s; past that the partition is
   dead on that host until the host restarts (calls answer `Electing(ElectionTimeoutMinMs)`, its messages are dropped and
   counted; the other replicas keep serving it).
 - **Host fail-stop:** if the store's `CommitAsync`, `Load` or `NextIncarnation` fails, the host faults once and never retries:
   it stops sending and ticking, and pending and new calls answer `NotLeader(0)`. (At `Start` a failing `NextIncarnation` throws
   from `Start` instead.)
 - **Snapshots** trigger when `(entries >= SnapshotEveryEntries || bytes >= SnapshotMinBytes) && bytes >= last snapshot size`
-  (entries and bytes counted since the last snapshot), so their cost is amortized O(1) per logged byte. They stay synchronous
-  until P3.
+  (entries and bytes counted since the last snapshot), so their cost is amortized O(1) per logged byte. They are still synchronous
+  (an open P3 item).
 - **Client router:** the same placement function; a cached leader per partition. Per status:
   - `NotLeader(hint)`: switch to the hint; `NotLeader(0)`: the next replica in rank order.
   - `Electing(RetryAfterMs, hint)`: switch to the hint (if any) and wait `RetryAfterMs`. The values: a replica with no known
@@ -625,3 +639,39 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   `DedupRetentionMs / 8`. At the same cadence, a key with nothing in flight, queued or buffered and idle that long drops its
   router state and its session channel shrinks to its last seq: the next call resumes the sequence (restarting at seq 1 could hit
   a stored outcome of the pair).
+
+## 14. P3b mechanism: `Durability = LocalLog` (as implemented)
+
+- **Surface:** `[Grain(Durability = GrainDurability.LocalLog | LocalLogSync | Memory)]` on the contract (LSLGR018 on the class);
+  the generator emits it into the unit options. `LocalLog = 0` is the default. `GrainsOptions.LocalLogFlushMs` (100) is the
+  host's fsync interval. A store that keeps no logs (`MemoryRaftStateStore`) makes every unit behave as `Memory`.
+- **Journal:** `RaftLog` reports each change to an optional `IRaftLogJournal`: `Appended(fromIndex, entries)` (the suffix from
+  the first changed index; nothing for an append that matches) and `Restored(snapshot)`. A replica of a `LocalLog` unit stages them
+  into the host store; the pump's existing barrier commits the hard state and then the staged log records before any message
+  leaves. `LocalLogSync` (or an installed snapshot) fsyncs in that commit; otherwise a timer fsyncs a dirty log every
+  `LocalLogFlushMs`.
+- **Files:** next to the hard-state file, the directory `StatePath + ".log"` holds segments `wal-{n:D8}.log` (64 MB, rolled with an
+  fsync of the full one) of frames `[len][crc payload][crc header][payload]`, one per commit, and snapshot files
+  `snap-{unit}-{partition}-{index}.bin` (temp file, fsync, durable rename). Records: `Entries(unit, partition, from, entries)` and
+  `Snapshot(unit, partition, index, term, length, crc)`, each with a `Reset` flag when it does not depend on anything earlier of its
+  partition.
+- **Snapshots:** a snapshot the log contains (a compaction, or a matching install) is not written: the segments already hold its
+  entries. Only one that replaces the log is written in the commit, before the follower answers. Persisting every compaction cost
+  2-3 fsyncs per `SnapshotEveryEntries` per replica inside the pump (`Durable_x100` +50%, 3.9 ms tails).
+- **Compaction (copy-forward):** the store keeps a mirror of every partition's log (entry references, no data copied). With more
+  than 4 segments, every partition whose last `Reset` record is in the oldest segment is re-emitted into the head segment as a
+  `Reset` snapshot record (writing its in-memory snapshot first if it is newer than the one on disk) plus its live entries, with an
+  fsync; then the oldest segment is deleted. Superseded snapshot files are deleted after the fsync of the record that replaces them.
+- **Open:** segments in order; a frame that fails its checks ends the replay. A failed frame followed by a valid one, or in a
+  segment other than the last, is corruption and fails the open; otherwise the torn tail is truncated. Records before a
+  partition's first `Reset` are skipped (a partition with skipped records and no `Reset` fails the open), a snapshot file that is
+  missing or does not match its record fails the open, and unreferenced snapshot files are deleted.
+- **Replicas:** a replica starts, and is rebuilt after a fault, from a copy of what its host's log holds (written plus staged), so
+  a rebuild equals a restart. A journaled log is authoritative even when empty: the node is not `Recovering`. At `Start` the host
+  creates the replicas of every partition found on disk, so a whole-cluster restart elects leaders without waiting for a call.
+- **Leadership transfer to a restarted voter:** a follower that knows no leader takes a `TimeoutNow` of its own term (only that
+  term's leader sends one). A voter restarted with its log gets the `TimeoutNow` before any `Append` of its new incarnation.
+- **Measured** (probe 15, 3 interleaved rounds, LocalLog vs Memory): `Durable` +13% (+15 us: one write on the leader and one on
+  the follower before their messages), `Durable_x100` +18% (max 1.4 ms), `Input_x100` equal, bytes per call equal. `LocalLogSync`:
+  `Durable` 2.5 ms, `Durable_x100` 11 ms. Handoff (17.6 ms) and crash failover (1.07 s) unchanged. Memory vs the base before P3b:
+  within noise, equal bytes.

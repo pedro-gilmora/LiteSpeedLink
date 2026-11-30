@@ -157,3 +157,20 @@
   - spec §13: the mechanism;
   - `PLAN.md`.
 - [ ] **Step 7:** Commit: `[Grains] P3b.3: replicas recover from the local log; [Grain(Durability)] (LocalLog by default); whole-cluster restart keeps state`.
+
+## As executed: deviations from this plan
+
+- `LoadLog` returns a fresh copy of what the host's log holds (written plus staged), taken with the store's I/O gate, on every
+  call, not the open-time log once: a replica rebuilt after a fault starts from the durable log (a rebuild equals a restart).
+  An empty log rebuilt under LocalLog would otherwise restart from index 1 below the store's snapshot and fail-stop the host.
+- `IRaftStateStore.KeepsLogs` (false by default): with a store that keeps no logs, a `LocalLog` unit behaves as `Memory` (its
+  log is not authoritative). `RaftNode` treats a journaled log as authoritative even when empty (not `Recovering`): otherwise a
+  whole-cluster restart of a partition whose logs were all empty would have no voter.
+- Snapshots (Task 2 said "always written and fsynced"): measured at +50% `Durable_x100` with 3.9 ms tails, because every
+  compaction cost 2-3 fsyncs in the pump. A snapshot the log contains is now persisted by the copy-forward; only one that
+  replaces the log is written at the barrier, with fsync. `RestoredSnapshotSurvivesRestart` and `IdlePartitionDoesNotPinOldSegments`
+  pin both paths.
+- Found by the rolling restart: a voter restarted with its log ignored a `TimeoutNow` that arrived before any `Append` of its new
+  incarnation. Fixed in `RaftNode` (`RestartedTargetWithItsLogTakesTheTimeoutNow`); the test also waits for the restarted host to
+  follow a leader before the next stop (spec 8).
+- Commits: 0d21b79 (Task 1), 1a31494 (Task 2), e19802f (Task 3), 3738b84 (lazy snapshots, bench switch).
