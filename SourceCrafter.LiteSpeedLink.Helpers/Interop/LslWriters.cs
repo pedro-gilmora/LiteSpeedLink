@@ -22,7 +22,8 @@ public abstract class LslWriterBase
 #if LSL_CONTRACT_MISMATCH
     public const int ContractVersion = 0;
 #else
-    public const int ContractVersion = 1;
+    // 2: filas "starter"/"stopper" (un parcial que las necesita no debe cargar en un generador que las ignoraria).
+    public const int ContractVersion = 2;
 #endif
 
     /// <summary>Orden ascendente (empates por nombre de tipo): el primero queda justo encima del codigo de LSL.</summary>
@@ -58,8 +59,8 @@ public abstract class LslWriterBase
     /// <summary>
     /// Entrada de frontera de <see cref="OnContainer"/>. Filas: <c>{"file", nombre, codigo}</c>,
     /// <c>{"diagnostic", Diagnostic}</c>, <c>{"disposer", miembro, "1"|"2"}</c> (Disposable/AsyncDisposable), <c>{"starter", expresion}</c>
-    /// y <c>{"stopper", expresion, "1"|"0"}</c> (antes/despues de los servicios). Filas desconocidas se ignoran: anadir tipos no sube
-    /// <see cref="ContractVersion"/>.
+    /// y <c>{"stopper", expresion, "1"|"0"}</c> (antes/despues de los servicios). Filas desconocidas se ignoran: un tipo nuevo sube
+    /// <see cref="ContractVersion"/> solo si perderlo cambia el comportamiento (como starter/stopper).
     /// </summary>
     public static object?[][] __OnContainer(object writer, object?[] container)
     {
