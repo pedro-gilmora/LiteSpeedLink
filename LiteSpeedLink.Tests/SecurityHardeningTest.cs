@@ -166,6 +166,36 @@ public class SecurityHardeningTest
         }
     }
 
+    /// <summary>
+    /// TCP keepalive (desactivado por defecto) para detectar un par medio abierto (sin RST): el cliente lo pone en el socket de cada
+    /// (re)conexion y el servidor en cada conexion aceptada (la llamada pasa con el). Un par medio abierto no se puede simular en loopback
+    /// (el SO responde las sondas mientras el socket del par exista): se comprueban las opciones del socket.
+    /// </summary>
+    [Fact]
+    public async Task TcpKeepAliveIsAppliedOnlyWhenSet()
+    {
+        var keepAlive = new TcpKeepAlive(7, 2, 4);
+        using var tcp = Server.StartTcpServer(0, (op, ctx, _) => ctx.ReturnAsync(ctx.Get<int>() + 1), () => { }, tls: TlsMode.None, keepAlive: keepAlive);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)tcp.LocalEndpoint).Port);
+        await using var on = new TcpConnection(endpoint, tls: TlsMode.None) { KeepAlive = keepAlive };
+        await using var off = new TcpConnection(endpoint, tls: TlsMode.None);
+
+        (await on.GetAsync<int, int>(0, 41, Within())).Should().Be(42);
+        (await off.GetAsync<int, int>(0, 41, Within())).Should().Be(42);
+
+        static Socket SocketOf(TcpConnection connection) =>
+            ((TcpClient)typeof(TcpConnection).GetField("_client", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(connection)!).Client;
+
+        Socket socket = SocketOf(on);
+        ((int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)!).Should().NotBe(0);
+        socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime).Should().Be(7);
+        socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval).Should().Be(2);
+        socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount).Should().Be(4);
+        ((int)SocketOf(off).GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)!).Should().Be(0);
+
+        FluentActions.Invoking(() => new TcpKeepAlive(0, 1, 1)).Should().Throw<ArgumentOutOfRangeException>();
+    }
+
     /// <summary>Hallazgo 1: el cliente QUIC aceptaba cualquier certificado; ahora valida el host y el host exige el del cliente.</summary>
     [Fact]
     [System.Runtime.Versioning.RequiresPreviewFeatures]

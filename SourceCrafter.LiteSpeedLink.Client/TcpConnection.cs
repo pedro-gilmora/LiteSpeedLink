@@ -32,6 +32,9 @@ public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = de
     // El cliente que se abre o el ya abierto: Close lo libera en cualquier momento, tambien a mitad del connect o del handshake.
     private TcpClient? _client;
 
+    /// <summary>TCP keepalive de cada (re)conexion (ver <see cref="TcpKeepAlive"/>); null (por defecto): el del SO, desactivado.</summary>
+    public TcpKeepAlive? KeepAlive { get; init; }
+
     private protected override async Task<(Stream, string)> OpenAsync(CancellationToken token)
     {
         var client = new TcpClient { NoDelay = true };
@@ -40,6 +43,8 @@ public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = de
         deadline.CancelAfter(_connectTimeoutMs);
         try
         {
+            if (KeepAlive is { } keepAlive) keepAlive.Apply(client.Client);
+
             switch (endpoint)
             {
                 case DnsEndPoint { Host: string host, Port: int port }:

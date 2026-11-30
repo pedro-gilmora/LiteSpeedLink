@@ -1,4 +1,5 @@
-﻿using System.IO.Pipelines;
+﻿using System.ComponentModel;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -21,6 +22,7 @@ public static partial class Server
     /// <summary>Plazo del handshake TLS: un cliente que no lo completa no retiene la conexion.</summary>
     public const int TlsHandshakeTimeoutMs = 10_000;
 
+    /// <param name="keepAlive">TCP keepalive de cada conexion aceptada (ver <see cref="TcpKeepAlive"/>); null (por defecto): desactivado.</param>
     public static TcpListener StartTcpServer(
         int port,
         RequestHandler handlers,
@@ -32,9 +34,24 @@ public static partial class Server
         TlsMode tls = TlsMode.Default,
         CertificateCheck check = CertificateCheck.Pinned,
         int maxConnectionsPerAddress = MaxConnectionsPerAddress,
-        int idleTimeoutMs = IdleTimeoutMs)
-        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs);
+        int idleTimeoutMs = IdleTimeoutMs,
+        TcpKeepAlive? keepAlive = null)
+        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, keepAlive);
 
+    /// <summary>Firma anterior a <c>keepAlive</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpListener StartTcpServer(int port, RequestHandler handlers, Action onFinalize, X509Certificate2? cert, CancellationToken token, int maxInFlightPerConnection,
+        int maxConnections, TlsMode tls, CertificateCheck check, int maxConnectionsPerAddress, int idleTimeoutMs)
+        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, null);
+
+    /// <summary>Firma anterior a <c>keepAlive</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpListener StartTcpServer<THandler>(int port, THandler handlers, Action onFinalize, X509Certificate2? cert, CancellationToken token, int maxInFlightPerConnection,
+        int maxConnections, TlsMode tls, CertificateCheck check, int maxConnectionsPerAddress, int idleTimeoutMs)
+        where THandler : struct, IRequestHandler
+        => StartTcpServer(port, handlers, onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, null);
+
+    /// <param name="keepAlive">TCP keepalive de cada conexion aceptada (ver <see cref="TcpKeepAlive"/>); null (por defecto): desactivado.</param>
     public static TcpListener StartTcpServer<THandler>(
         int port,
         THandler handlers,
@@ -46,7 +63,8 @@ public static partial class Server
         TlsMode tls = TlsMode.Default,
         CertificateCheck check = CertificateCheck.Pinned,
         int maxConnectionsPerAddress = MaxConnectionsPerAddress,
-        int idleTimeoutMs = IdleTimeoutMs)
+        int idleTimeoutMs = IdleTimeoutMs,
+        TcpKeepAlive? keepAlive = null)
         where THandler : struct, IRequestHandler
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxInFlightPerConnection, 1);
@@ -61,7 +79,7 @@ public static partial class Server
 
         tcpServer.Start();
 
-        ListenClientsAsync(tcpServer, handlers, onFinalize, options, maxInFlightPerConnection, idleTimeoutMs, new SemaphoreSlim(maxConnections), new AddressLimiter(maxConnectionsPerAddress), token);
+        ListenClientsAsync(tcpServer, handlers, onFinalize, options, maxInFlightPerConnection, idleTimeoutMs, keepAlive, new SemaphoreSlim(maxConnections), new AddressLimiter(maxConnectionsPerAddress), token);
 
         return tcpServer;
 
@@ -72,6 +90,7 @@ public static partial class Server
             SslServerAuthenticationOptions? options,
             int limit,
             int idle,
+            TcpKeepAlive? keepAlive,
             SemaphoreSlim connections,
             AddressLimiter addresses,
             CancellationToken token)
@@ -106,7 +125,7 @@ public static partial class Server
                         continue;
                     }
 
-                    _ = HandleConnectionAsync(client, handlers, options, limit, idle, connections, addresses, address, token);
+                    _ = HandleConnectionAsync(client, handlers, options, limit, idle, keepAlive, connections, addresses, address, token);
                 }
             }
             catch (Exception ex)
@@ -126,6 +145,7 @@ public static partial class Server
             SslServerAuthenticationOptions? options,
             int limit,
             int idle,
+            TcpKeepAlive? keepAlive,
             SemaphoreSlim connections,
             AddressLimiter addresses,
             IPAddress? address,
@@ -137,6 +157,7 @@ public static partial class Server
             {
                 // Dentro del try: si falla (socket ya reseteado por el par), el finally devuelve los huecos.
                 client.NoDelay = true;
+                if (keepAlive is { } probe) probe.Apply(client.Client);
 
                 Stream stream = client.GetStream();
 
