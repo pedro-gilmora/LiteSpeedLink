@@ -19,7 +19,7 @@ public enum RaftMessageType : byte
     AppendResponse,
     Snapshot,
     SnapshotResponse,
-    // Reservado para P3 (transferencia de liderazgo); no implementado aun.
+    // Transferencia de liderazgo (spec 6.8): el lider pide al destino, ya al dia, que haga campana sin esperar a su timeout.
     TimeoutNow,
 }
 
@@ -63,6 +63,10 @@ public sealed class RaftMessage
     public long Offset { get; set; }
     public long Size { get; set; }
 
+    // TimeoutNow y los Vote de la campana que provoca: el lider que ordeno la transferencia (0 = ninguna; 0 en el resto). En ambos, Round lleva la
+    // ronda del lider en que salio el TimeoutNow.
+    public long TransferFrom { get; set; }
+
     // Array de Entries propio de un mensaje del pool: el siguiente uso con la misma longitud lo reutiliza (lo vacia Reset).
     RaftEntry[]? _owned;
 
@@ -88,7 +92,7 @@ public sealed class RaftMessage
     {
         Type = default;
         From = To = 0;
-        Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = Offset = Size = 0;
+        Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = Offset = Size = TransferFrom = 0;
         Reject = false;
         Snapshot = null;
         _entries = Array.Empty<RaftEntry>();

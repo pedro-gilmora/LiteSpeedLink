@@ -76,6 +76,20 @@ public sealed class RaftNode
     long _leaseFromRound;
     long _leaseEnd = long.MinValue;
 
+    // Lider: tras abortar una transferencia, solo las rondas posteriores a esta alargan el lease (ver TransferBypassesLease).
+    long _leaseAfterTransferRound;
+
+    // Lider: transferencia de liderazgo en curso (spec 6.8). Destino (id; 0 = ninguna) y su posicion, inicio, y ronda en que salio el
+    // TimeoutNow (0 = aun no).
+    int _transferTarget, _transferPeer;
+    long _transferStart, _transferRound;
+
+    // Lider, por par: su ultima respuesta llego de una encarnacion en Recovering (no puede recibir el liderazgo).
+    readonly bool[] _peerRecovering;
+
+    // Seguidor: mayor ronda recibida del lider actual en este termino (0 al cambiar de termino o de papel).
+    long _leaderRound;
+
     // Reutilizados: ordenaciones (commit y lease) y troceo de entries por envio.
     readonly long[] _sorted;
     readonly List<RaftEntry> _slice = new();
@@ -217,6 +231,7 @@ public sealed class RaftNode
         _snapshotSending = new RaftSnapshot?[_voters.Length];
         _snapshotAcked = new long[_voters.Length];
         _snapshotInFlightEnd = new long[_voters.Length];
+        _peerRecovering = new bool[_voters.Length];
         _sorted = new long[_voters.Length];
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs);
         _roundSentAt = new (long, long)[_quorumRounds];
@@ -332,11 +347,105 @@ public sealed class RaftNode
         }
     }
 
+    /// <summary>Lider: destino de la transferencia de liderazgo en curso (0 = ninguna).</summary>
+    public int TransferTarget => _transferTarget;
+
+    /// <summary>
+    /// Transferencia de liderazgo (spec 6.8). Solo el lider y sin otra en curso; <paramref name="target"/> es otro votante que no esta en
+    /// Recovering (0 = el de mayor match). Devuelve false sin hacer nada si no se puede.
+    /// <para>
+    /// Suelta el lease en el acto y no lo alarga mientras dure: los votos de la campana del destino saltan la stickiness de quien sigue a
+    /// este lider. Mientras dura, <see cref="Propose(ReadOnlyMemory{byte}, long, bool)"/> se niega. Con el destino al dia (match = ultimo
+    /// indice) le envia un TimeoutNow, una vez. Si en ElectionTimeoutMinMs no se ha retirado, aborta y sigue de lider; el lease vuelve
+    /// solo con rondas posteriores a la ventana de la transferencia.
+    /// </para>
+    /// </summary>
+    public bool TransferLeadership(int target, long now)
+    {
+        AssertMonotonic(now);
+        if (Role != RaftRole.Leader || _transferTarget != 0)
+        {
+            return false;
+        }
+
+        int peer = target == 0 ? MostCaughtUpPeer() : IndexOf(target);
+        if (peer < 0 || peer == _self || _peerRecovering[peer])
+        {
+            return false;
+        }
+
+        _transferTarget = _voters[peer];
+        _transferPeer = peer;
+        _transferStart = now;
+        _transferRound = 0;
+        _leaseEnd = long.MinValue;
+
+        // Si el destino va atrasado y Replicate no le envia nada, un Append en el acto en vez de esperar al latido.
+        bool behind = _match[peer] < Log.LastIndex && _next[peer] != _unsentFrom;
+        Replicate(now);
+        if (behind)
+        {
+            SendAppend(peer, now);
+        }
+
+        MaybeSendTimeoutNow();
+        return true;
+    }
+
+    // Par con mayor match que no esta en Recovering (-1 = ninguno).
+    int MostCaughtUpPeer()
+    {
+        int best = -1;
+        for (int i = 0; i < _voters.Length; i++)
+        {
+            if (i != _self && !_peerRecovering[i] && (best < 0 || _match[i] > _match[best]))
+            {
+                best = i;
+            }
+        }
+
+        return best;
+    }
+
+    void MaybeSendTimeoutNow()
+    {
+        int peer = _transferPeer;
+        if (_transferTarget == 0 || _transferRound != 0 || _match[peer] != Log.LastIndex || _peerRecovering[peer])
+        {
+            return;
+        }
+
+        _transferRound = _round;
+        Send(new RaftMessage { Type = RaftMessageType.TimeoutNow, To = _transferTarget, Term = Term, TransferFrom = Id, Round = _round });
+    }
+
+    // Sigue de lider tras una transferencia que no termino: el destino murio o el TimeoutNow se perdio.
+    void AbortTransfer()
+    {
+        _leaseAfterTransferRound = Math.Max(_leaseAfterTransferRound, Math.Max(_round, _transferRound + _quorumRounds));
+        _transferTarget = 0;
+    }
+
+    // Voto de la campana de una transferencia (Vote con TransferFrom) que salta la stickiness de este nodo. Solo si la ordeno el lider al
+    // que sigue, en el termino siguiente al suyo:
+    // - el propio lider, solo con la transferencia en curso (sin lease);
+    // - un seguidor, solo si no ha visto rondas de ese lider posteriores a la ronda del TimeoutNow + _quorumRounds. Al abortar, el lider
+    //   solo recupera lease con rondas posteriores a esa (_leaseAfterTransferRound), asi que una mayoria que se lo da ya no salta la
+    //   stickiness por un voto atrasado. Un lider posterior no es el que se sigue, o es de otro termino: nunca se salta su stickiness.
+    bool TransferBypassesLease(RaftMessage message) =>
+        message.Type == RaftMessageType.Vote && message.TransferFrom != 0 && message.TransferFrom == Leader && message.Term == Term + 1
+        && (Role == RaftRole.Leader ? _transferTarget != 0 : _leaderRound <= message.Round + _quorumRounds);
+
     public void Tick(long now)
     {
         AssertMonotonic(now);
         if (Role == RaftRole.Leader)
         {
+            if (_transferTarget != 0 && now - _transferStart >= _options.ElectionTimeoutMinMs)
+            {
+                AbortTransfer();
+            }
+
             if (now >= _nextHeartbeat)
             {
                 BroadcastHeartbeat(now);
@@ -368,11 +477,14 @@ public sealed class RaftNode
             return;
         }
 
+        bool transfer = false;
         if (message.Term > Term)
         {
+            // Se decide antes de cambiar de termino, que olvida al lider seguido.
+            transfer = TransferBypassesLease(message);
             switch (message.Type)
             {
-                case RaftMessageType.PreVote or RaftMessageType.Vote when InLease(now):
+                case RaftMessageType.PreVote or RaftMessageType.Vote when InLease(now) && !transfer:
                     // Con un lider vivo se ignoran sin subir el termino ni responder.
                     return;
                 case RaftMessageType.PreVote:
@@ -415,10 +527,18 @@ public sealed class RaftNode
         switch (message.Type)
         {
             case RaftMessageType.PreVote:
-                HandleVoteRequest(message, now, preVote: true);
+                HandleVoteRequest(message, now, preVote: true, transfer: false);
                 break;
             case RaftMessageType.Vote:
-                HandleVoteRequest(message, now, preVote: false);
+                HandleVoteRequest(message, now, preVote: false, transfer);
+                break;
+            case RaftMessageType.TimeoutNow:
+                // Del lider de este termino (el mas alto ya se descarto arriba: olvida al lider) y no atrasado: campana en el acto.
+                if (Role == RaftRole.Follower && message.From == Leader && !Recovering && _leaderRound <= message.Round + _quorumRounds)
+                {
+                    BecomeCandidate(now, message.From, message.Round);
+                }
+
                 break;
             case RaftMessageType.PreVoteResponse:
                 if (Role == RaftRole.PreCandidate && message.Term == (message.Reject ? Term : Term + 1))
@@ -436,10 +556,12 @@ public sealed class RaftNode
                 break;
             case RaftMessageType.Append:
                 ContactLeader(message.From, now);
+                _leaderRound = Math.Max(_leaderRound, message.Round);
                 HandleAppend(message);
                 break;
             case RaftMessageType.Snapshot:
                 ContactLeader(message.From, now);
+                _leaderRound = Math.Max(_leaderRound, message.Round);
                 HandleSnapshot(message);
                 break;
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
@@ -460,8 +582,8 @@ public sealed class RaftNode
     }
 
     /// <summary>
-    /// Solo el lider. Devuelve false (sin proponer) si no es lider o si ya hay <see cref="RaftOptions.MaxUncommittedEntries"/>
-    /// entries sin comprometer.
+    /// Solo el lider. Devuelve false (sin proponer) si no es lider, si transfiere el liderazgo o si ya hay
+    /// <see cref="RaftOptions.MaxUncommittedEntries"/> entries sin comprometer.
     /// </summary>
     public bool Propose(ReadOnlyMemory<byte> data, long now) => Propose(data, now, send: true);
 
@@ -472,7 +594,7 @@ public sealed class RaftNode
     public bool Propose(ReadOnlyMemory<byte> data, long now, bool send)
     {
         AssertMonotonic(now);
-        if (Role != RaftRole.Leader || Log.LastIndex - CommitIndex >= _options.MaxUncommittedEntries)
+        if (Role != RaftRole.Leader || _transferTarget != 0 || Log.LastIndex - CommitIndex >= _options.MaxUncommittedEntries)
         {
             return false;
         }
@@ -563,11 +685,11 @@ public sealed class RaftNode
         return snapshot;
     }
 
-    void HandleVoteRequest(RaftMessage message, long now, bool preVote)
+    void HandleVoteRequest(RaftMessage message, long now, bool preVote, bool transfer)
     {
         bool upToDate = message.LogTerm > Log.LastTerm || (message.LogTerm == Log.LastTerm && message.Index >= Log.LastIndex);
         bool free = _votedFor == message.From || (_votedFor == 0 && Leader == 0) || (preVote && message.Term > Term);
-        bool grant = upToDate && free && !Recovering && !InLease(now);
+        bool grant = upToDate && free && !Recovering && (transfer || !InLease(now));
 
         if (grant && !preVote)
         {
@@ -804,6 +926,8 @@ public sealed class RaftNode
             _snapshotAcked[peer] = 0;
         }
 
+        _peerRecovering[peer] = message.Incarnation != 0;
+
         // Un trozo ya respondio; el envio solo queda libre en el acto si es la respuesta al trozo en vuelo (o fin del snapshot), mas
         // abajo. Una respuesta repetida o atrasada no lo libera: si no, cada copia en vuelo arrastraria su propia cadena de trozos.
         if (message.Reject)
@@ -896,6 +1020,11 @@ public sealed class RaftNode
                 SendAppend(peer, now);
             }
         }
+
+        if (peer == _transferPeer)
+        {
+            MaybeSendTimeoutNow();
+        }
     }
 
     // Solo una respuesta a una ronda posterior, enviada ya a la nueva encarnacion, vuelve a subir el match del par.
@@ -936,7 +1065,9 @@ public sealed class RaftNode
 
         Role = RaftRole.Follower;
         Leader = leader;
+        _leaderRound = 0;
         _leaseEnd = long.MinValue;
+        _transferTarget = 0;
         ResetElectionDeadline(now);
     }
 
@@ -949,7 +1080,8 @@ public sealed class RaftNode
         SendVoteRequests(RaftMessageType.PreVote, Term + 1);
     }
 
-    void BecomeCandidate(long now)
+    // transferFrom: lider que ordeno la transferencia (TimeoutNow, 0 = eleccion normal) y round, la ronda de su TimeoutNow; viajan en los Vote.
+    void BecomeCandidate(long now, long transferFrom = 0, long round = 0)
     {
         Term++;
         _partial = null;
@@ -958,8 +1090,9 @@ public sealed class RaftNode
         Role = RaftRole.Candidate;
         Leader = 0;
         ResetElectionDeadline(now);
+        _leaderRound = 0;
         StartVoteRound();
-        SendVoteRequests(RaftMessageType.Vote, Term);
+        SendVoteRequests(RaftMessageType.Vote, Term, transferFrom, round);
     }
 
     void BecomeLeader(long now)
@@ -969,6 +1102,9 @@ public sealed class RaftNode
         _leaderContactUntil = long.MinValue;
         _leaseFromRound = _round;
         _leaseEnd = long.MinValue;
+        _transferTarget = 0;
+        _leaseAfterTransferRound = 0;
+        Array.Clear(_peerRecovering);
         Array.Fill(_ackedRound, _round);
         Array.Fill(_next, Log.LastIndex + 1);
         Array.Clear(_match);
@@ -988,13 +1124,16 @@ public sealed class RaftNode
         _votes[_self] = 1;
     }
 
-    void SendVoteRequests(RaftMessageType type, long term)
+    void SendVoteRequests(RaftMessageType type, long term, long transferFrom = 0, long round = 0)
     {
         for (int i = 0; i < _voters.Length; i++)
         {
             if (i != _self)
             {
-                Send(new RaftMessage { Type = type, To = _voters[i], Term = term, LogTerm = Log.LastTerm, Index = Log.LastIndex });
+                Send(new RaftMessage
+                {
+                    Type = type, To = _voters[i], Term = term, LogTerm = Log.LastTerm, Index = Log.LastIndex, TransferFrom = transferFrom, Round = round,
+                });
             }
         }
     }
@@ -1156,6 +1295,12 @@ public sealed class RaftNode
     // respuesta. Cuentan tambien los acks de pares en Recovering: el contacto les fija la stickiness y ademas no votan.
     void ExtendLease()
     {
+        // Transfiriendo, el lease ya se solto (spec 6.8): los votos de la campana del destino saltan la stickiness.
+        if (_transferTarget != 0)
+        {
+            return;
+        }
+
         for (int i = 0; i < _voters.Length; i++)
         {
             _sorted[i] = i == _self ? _round : _ackedRound[i];
@@ -1164,7 +1309,7 @@ public sealed class RaftNode
         Array.Sort(_sorted);
         long round = _sorted[_voters.Length - _quorum];
         var sent = _roundSentAt[round % _roundSentAt.Length];
-        if (round > _leaseFromRound && sent.Round == round)
+        if (round > _leaseFromRound && round > _leaseAfterTransferRound && sent.Round == round)
         {
             _leaseEnd = Math.Max(_leaseEnd, (long)Math.Floor(sent.SentAt + _leaseSpan));
         }

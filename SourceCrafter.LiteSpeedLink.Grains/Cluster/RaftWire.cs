@@ -92,6 +92,12 @@ public static class RaftWire
             GrainWire.WriteLong(writer, message.Offset);
             GrainWire.WriteLong(writer, message.Size);
         }
+
+        // Igual con la transferencia de liderazgo: solo TimeoutNow y Vote.
+        if (message.Type is RaftMessageType.Vote or RaftMessageType.TimeoutNow)
+        {
+            GrainWire.WriteLong(writer, message.TransferFrom);
+        }
     }
 
     public static RaftMessage ReadMessage(ref ReadOnlySpan<byte> source, RaftMessagePool? pool = null)
@@ -172,6 +178,11 @@ public static class RaftWire
         {
             message.Offset = GrainWire.ReadLong(ref source);
             message.Size = GrainWire.ReadLong(ref source);
+        }
+
+        if (message.Type is RaftMessageType.Vote or RaftMessageType.TimeoutNow)
+        {
+            message.TransferFrom = GrainWire.ReadLong(ref source);
         }
 
         return message;

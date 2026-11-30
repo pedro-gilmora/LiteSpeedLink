@@ -53,6 +53,7 @@ public class WireTest
         actual.Incarnation.Should().Be(expected.Incarnation);
         actual.Offset.Should().Be(expected.Offset);
         actual.Size.Should().Be(expected.Size);
+        actual.TransferFrom.Should().Be(expected.TransferFrom);
         (actual.Snapshot is null).Should().Be(expected.Snapshot is null);
         if (expected.Snapshot is not null)
         {
@@ -142,6 +143,29 @@ public class WireTest
 
         var append = new ArrayBufferWriter<byte>();
         RaftWire.WriteMessage(append, new RaftMessage { Type = RaftMessageType.Append, Offset = 5, Size = 6 });
+        var plain = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(plain, new RaftMessage { Type = RaftMessageType.Append });
+        append.WrittenCount.Should().Be(plain.WrittenCount);
+    }
+
+    // TransferFrom viaja solo en Vote y TimeoutNow; un Append no paga sus bytes.
+    [Theory]
+    [InlineData(RaftMessageType.Vote)]
+    [InlineData(RaftMessageType.TimeoutNow)]
+    public void TransferFromRoundTripsOnVoteAndTimeoutNow(RaftMessageType type)
+    {
+        RaftMessage Message() => new() { Type = type, From = 1, To = 2, Term = 3, LogTerm = 2, Index = 40, Round = 77, TransferFrom = 1 };
+        var writer = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(writer, Message());
+        ReadOnlySpan<byte> source = writer.WrittenSpan;
+        RaftMessage decoded = RaftWire.ReadMessage(ref source);
+
+        source.IsEmpty.Should().BeTrue();
+        AssertMessageEquals(decoded, Message());
+        decoded.TransferFrom.Should().Be(1);
+
+        var append = new ArrayBufferWriter<byte>();
+        RaftWire.WriteMessage(append, new RaftMessage { Type = RaftMessageType.Append, TransferFrom = 5 });
         var plain = new ArrayBufferWriter<byte>();
         RaftWire.WriteMessage(plain, new RaftMessage { Type = RaftMessageType.Append });
         append.WrittenCount.Should().Be(plain.WrittenCount);

@@ -14,7 +14,7 @@ public sealed record RaftSimulationSettings(
 // Failure: primera violacion de invariante (con semilla, paso y tiempo real). LivenessFailure solo si hubo curacion.
 public sealed record RaftSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled,
-    int Unreachable = 0);
+    int Unreachable = 0, int TimeoutNow = 0);
 
 /// <summary>
 /// Capa de aplicacion sobre <see cref="RaftSimulation"/> (P2b: particion y clientes). Sustituye la carga de P2a, los pasos 3-5 del
@@ -92,7 +92,7 @@ public sealed class RaftSimulation
     readonly RaftRole[] _lastRole;
     readonly int[] _candidates;
     long _partitionEpoch, _incarnations, _payloadSeq, _firstSeqAfterHeal;
-    int _restarts, _installs, _unreachable;
+    int _restarts, _installs, _unreachable, _timeoutNow;
 
     // Oraculos globales.
     readonly Dictionary<long, int> _leaders = new();
@@ -236,7 +236,7 @@ public sealed class RaftSimulation
         }
 
         string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? _app is null ? CheckLiveness() : _app.Liveness() : null;
-        return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable);
+        return new RaftSimulationResult(_failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable, _timeoutNow);
     }
 
     void Process(SimEvent ev)
@@ -355,8 +355,20 @@ public sealed class RaftSimulation
             return;
         }
 
-        node.Step(message, Local(to));
-        AfterInput(to);
+        Step(to, node, message);
+    }
+
+    // Cuenta los TimeoutNow atendidos: el destino hace campana en el acto (termino + 1).
+    void Step(int i, RaftNode node, RaftMessage message)
+    {
+        long term = node.Term;
+        node.Step(message, Local(i));
+        if (message.Type == RaftMessageType.TimeoutNow && node.Role == RaftRole.Candidate && node.Term == term + 1)
+        {
+            _timeoutNow++;
+        }
+
+        AfterInput(i);
     }
 
     void Send(RaftMessage message)
@@ -407,7 +419,7 @@ public sealed class RaftSimulation
 
     void InjectFault()
     {
-        switch (_rng.Next(3))
+        switch (_rng.Next(4))
         {
             case 0:
                 Partition();
@@ -415,9 +427,40 @@ public sealed class RaftSimulation
             case 1:
                 Pause();
                 break;
-            default:
+            case 2:
                 Crash(_rng.Next(_n));
                 break;
+            default:
+                Transfer();
+                break;
+        }
+    }
+
+    // Transferencia de liderazgo (spec 6.8) del lider del mayor termino al par mas al dia; los fallos en curso pueden abortarla.
+    void Transfer()
+    {
+        int leader = -1;
+        for (int i = 0; i < _n; i++)
+        {
+            if (_nodes[i] is { Role: RaftRole.Leader } node && !_paused[i] && (leader < 0 || node.Term > _nodes[leader]!.Term))
+            {
+                leader = i;
+            }
+        }
+
+        if (leader < 0 || !_nodes[leader]!.TransferLeadership(0, Local(leader)))
+        {
+            return;
+        }
+
+        int target = _nodes[leader]!.TransferTarget - 1;
+        AfterInput(leader);
+
+        // A veces el destino se pausa en el acto: su TimeoutNow (si salio) se atiende al reanudar, a menudo tras el aborto y con el lider ya
+        // de nuevo con lease. Los votos de esa campana atrasada no deben saltar la stickiness que protege ese lease.
+        if (_rng.NextDouble() < 0.3 && _nodes[target] is not null && !_paused[target])
+        {
+            Pause(target);
         }
     }
 
@@ -503,13 +546,18 @@ public sealed class RaftSimulation
             int i = (start + k) % _n;
             if (_nodes[i] is not null && !_paused[i])
             {
-                // Aviso falso: el lider pausado sigue vivo y su conexion tambien.
-                NotifyUnreachable(i, 0.3);
-                _paused[i] = true;
-                Schedule(_now + _rng.Next(500, 3001), Kind.Resume, i, ++_pauseEpoch[i]);
+                Pause(i);
                 return;
             }
         }
+    }
+
+    void Pause(int i)
+    {
+        // Aviso falso: el lider pausado sigue vivo y su conexion tambien.
+        NotifyUnreachable(i, 0.3);
+        _paused[i] = true;
+        Schedule(_now + _rng.Next(500, 3001), Kind.Resume, i, ++_pauseEpoch[i]);
     }
 
     // Se descarta la caida si dejaria caidos o en Recovering a mas de una minoria de votantes (presupuesto de fallos).
@@ -567,8 +615,7 @@ public sealed class RaftSimulation
         _paused[i] = false;
         while (_failure is null && _nodes[i] is { } node && _held[i].TryDequeue(out var message))
         {
-            node.Step(message, Local(i));
-            AfterInput(i);
+            Step(i, node, message);
             if (_failure is null)
             {
                 CheckGlobal();

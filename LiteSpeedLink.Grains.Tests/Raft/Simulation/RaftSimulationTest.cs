@@ -20,6 +20,7 @@ public class RaftSimulationTest(ITestOutputHelper output)
         var results = RunSeeds(SeedCount(), seed => new RaftSimulationSettings(voters, seed));
         results.Where(r => r.Failure is not null).Select(r => r.Failure).Take(5).Should().BeEmpty();
         results.Sum(r => r.Unreachable).Should().BeGreaterThan(0, "the leader-unreachable hook must be exercised");
+        results.Sum(r => r.TimeoutNow).Should().BeGreaterThan(0, "leadership transfers must be exercised");
     }
 
     [Theory]
@@ -54,7 +55,7 @@ public class RaftSimulationTest(ITestOutputHelper output)
         output.WriteLine(
             $"{seeds} seeds in {watch.Elapsed.TotalSeconds:F1} s: events {results.Sum(r => r.Events)}, leaders {results.Sum(r => r.Leaders)}, "
             + $"committed {results.Sum(r => r.Committed)}, restarts {results.Sum(r => r.Restarts)}, snapshots installed "
-            + $"{results.Sum(r => r.SnapshotsInstalled)}, leader-unreachable hooks {results.Sum(r => r.Unreachable)}, min committed per seed {results.Min(r => r.Committed)}");
+            + $"{results.Sum(r => r.SnapshotsInstalled)}, leader-unreachable hooks {results.Sum(r => r.Unreachable)}, TimeoutNow handled {results.Sum(r => r.TimeoutNow)}, min committed per seed {results.Min(r => r.Committed)}");
         return results;
     }
 }
