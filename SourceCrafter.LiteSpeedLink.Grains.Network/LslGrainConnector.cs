@@ -29,8 +29,13 @@ public sealed class GrainsClient : IAsyncDisposable
     // Llamadas colocadas: conexion con el host abierta por una sonda y no perdida desde entonces (ver PlacedRouter).
     readonly bool[] _open;
     // Routers replicados de este cliente, con clave debil: uno liberado y sin referencias sale solo de la tabla.
-    readonly ConditionalWeakTable<object, Action<int>> _routers = new();
+    readonly ConditionalWeakTable<object, RouterHooks> _routers = new();
+    // Sondas de reconexion en curso (1 = una por host) y su cancelacion al liberar el cliente.
+    readonly int[] _probing;
+    readonly CancellationTokenSource _closing = new();
     int _suspectMs = 2000;
+
+    sealed record RouterHooks(Action<int> Lost, Action<int> Reachable);
 
     GrainsClient(GrainTopology topology, GrainsPeerLink[] links)
     {
@@ -38,6 +43,7 @@ public sealed class GrainsClient : IAsyncDisposable
         _links = links;
         _suspectUntil = new long[links.Length];
         _open = new bool[links.Length];
+        _probing = new int[links.Length];
         for (int i = 0; i < links.Length; i++)
         {
             int host = i;
@@ -51,8 +57,50 @@ public sealed class GrainsClient : IAsyncDisposable
     {
         Volatile.Write(ref _open[host], false);
         Suspect(host);
-        foreach (KeyValuePair<object, Action<int>> router in _routers) router.Value(host);
+        foreach (KeyValuePair<object, RouterHooks> router in _routers) router.Value.Lost(host);
         HostLost?.Invoke(host);
+        if (Interlocked.Exchange(ref _probing[host], 1) == 0) _ = ProbeAsync(host);
+    }
+
+    // Tras una perdida, reabre la conexion con una sonda sin efectos (Deliver sin tramas) cada ProbeIntervalMs durante SuspectMs. Si responde,
+    // el host esta vivo (p. ej. volvio de un reinicio rodante): los routers replicados dejan de sospechar de el ya (sus llamadas siguen
+    // protegidas por los estados de Raft y el plazo del intento). Si no, sigue sospechoso, que es lo que evita seguir pistas viejas hacia un
+    // host caido. Las llamadas colocadas solo confian en una respuesta real (Trust). Nada de esto toca el camino de una llamada.
+    async Task ProbeAsync(int host)
+    {
+        const int ProbeIntervalMs = 100;
+        try
+        {
+            long until = Environment.TickCount64 + SuspectMs;
+            while (!_closing.IsCancellationRequested && Environment.TickCount64 < until)
+            {
+                // Cada intento acotado por lo que queda de ventana: un host que acepta y no responde no retiene la sonda.
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+                attempt.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, until - Environment.TickCount64)));
+                try
+                {
+                    await _links[host].GrainsPeer.DeliverAsync(_topology.Epoch, [], attempt.Token).ConfigureAwait(false);
+                    Opened(host);
+                    foreach (KeyValuePair<object, RouterHooks> router in _routers) router.Value.Reachable(host);
+                    return;
+                }
+                catch (Exception) when (!_closing.IsCancellationRequested)
+                {
+                }
+
+                await Task.Delay(ProbeIntervalMs, _closing.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            Volatile.Write(ref _probing[host], 0);
+        }
     }
 
     /// <summary>
@@ -114,7 +162,7 @@ public sealed class GrainsClient : IAsyncDisposable
         where TCodec : struct, IKeyCodec<TKey>
     {
         var router = new GrainRouter<TKey, TCodec>(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
-        _routers.Add(router, router.HostLost);
+        _routers.Add(router, new RouterHooks(router.HostLost, router.HostReachable));
         return router;
     }
 
@@ -172,6 +220,8 @@ public sealed class GrainsClient : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Sin Dispose del CTS: una sonda aun en vuelo puede leer su token (no tiene timer que liberar).
+        _closing.Cancel();
         foreach (GrainsPeerLink link in _links) await link.DisposeAsync().ConfigureAwait(false);
     }
 

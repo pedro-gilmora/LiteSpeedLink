@@ -318,6 +318,34 @@ public class GrainRouterTest
     }
 
     [Fact]
+    public async Task HandoffHintClearsTheTargetsSuspicion()
+    {
+        // Reinicio rodante: el destino del handoff se cayo y volvio hace poco, y esta sesion aun lo sospecha. Electing con la pista de otro
+        // host solo lo da un lider en handoff, que acaba de replicar a ese destino: esta vivo. Antes la clave esperaba el SuspectMs entero.
+        const int suspectMs = 5000;
+        int leader = Ranks[0], target = Ranks[1], other = Ranks[2];
+        int handingOff = 0;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            if (Volatile.Read(ref handingOff) == 0) return host == leader ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: leader + 1);
+            if (host == leader) return Reply(CallStatus.Electing, hint: target + 1, retryAfterMs: 1);
+            return host == target ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: target + 1);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { SuspectMs = suspectMs });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        router.HostLost(target);
+        router.HostLost(other);
+        Volatile.Write(ref handingOff, 1);
+        long started = Stopwatch.GetTimestamp();
+        Decode(await router.CallAsync(1, false, Encode(2), default)).Should().Be(2);
+
+        Ms(started, Stopwatch.GetTimestamp()).Should().BeLessThan(ClusterTime.Ms(500), "the handoff target is followed at once");
+        connector.Snapshot().Last().Host.Should().Be(target);
+        router.CachedLeader(0).Should().Be(target);
+    }
+
+    [Fact]
     public async Task SingleTimeoutReplaysOnlyThatKey()
     {
         const int partitions = 16;

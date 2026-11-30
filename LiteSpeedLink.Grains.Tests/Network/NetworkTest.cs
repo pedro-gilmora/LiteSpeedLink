@@ -28,7 +28,7 @@ namespace LiteSpeedLink.Grains.Tests;
 /// de cliente.
 /// </summary>
 [Collection("Cluster")]
-public sealed class NetworkTest
+public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 {
     const int Unit = 1;
     const int Partitions = 8;
@@ -299,6 +299,111 @@ public sealed class NetworkTest
         }
     }
 
+    // P3 (spec 9): reinicio rodante bajo carga sin escrituras perdidas ni duplicadas. Cada host se para con handoff (DisposeAsync), vuelve con
+    // su archivo de estado y, sin LocalLog, se pone al dia vacio antes de parar el siguiente. Ninguna llamada paga un timeout de eleccion.
+    [LoopbackAliasFact]
+    public async Task RollingRestartUnderLoadLosesAndDuplicatesNothing()
+    {
+        const int partitions = 8, keys = 32, loops = 4;
+        await using var cluster = new NetworkCluster(partitions: partitions);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, partitions, 3, new GrainRouterOptions());
+
+        long[] succeeded = new long[keys];
+        long failures = 0, calls = 0, maxTicks = 0, measureFrom = long.MaxValue;
+        long origin = System.Diagnostics.Stopwatch.GetTimestamp();
+        double Since(long at) => (at - origin) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        var slow = new List<string>();
+        void Phase(string what) { lock (slow) slow.Add($"--- {what} at {Since(System.Diagnostics.Stopwatch.GetTimestamp()):F0} ms"); }
+        using var stop = new CancellationTokenSource();
+        Task[] load = [.. Enumerable.Range(0, loops).Select(loop => Task.Run(async () =>
+        {
+            for (int n = loop; !stop.IsCancellationRequested; n += loops)
+            {
+                int key = n % keys;
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                try
+                {
+                    await router.CallAsync(key, true, Args(1, 1), default);
+                    Interlocked.Increment(ref succeeded[key]);
+                }
+                catch (Exception)
+                {
+                    Interlocked.Increment(ref failures);
+                }
+
+                long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                Interlocked.Increment(ref calls);
+                // Solo cuentan las llamadas empezadas tras el arranque del cluster (las de antes esperan a la primera eleccion).
+                if (started < Volatile.Read(ref measureFrom)) continue;
+                if (ticks * 1000 / System.Diagnostics.Stopwatch.Frequency > 100)
+                    lock (slow) slow.Add($"key {key} p{cluster.Units.FirstOrDefault(u => u is not null)?.PartitionOf(key)} at {Since(started):F0} ms took {ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F0} ms");
+                for (long seen = Volatile.Read(ref maxTicks); ticks > seen; seen = Volatile.Read(ref maxTicks))
+                {
+                    if (Interlocked.CompareExchange(ref maxTicks, ticks, seen) == seen) break;
+                }
+            }
+        }))];
+
+        Eventually(cluster.AllLed, 30_000);
+        Volatile.Write(ref measureFrom, System.Diagnostics.Stopwatch.GetTimestamp());
+
+        for (int i = 0; i < 3; i++)
+        {
+            Phase($"stop {i}");
+            await cluster.StopAsync(i);
+            Phase($"stopped {i}");
+            Eventually(cluster.AllLed, 30_000);
+            Phase($"all led");
+            await cluster.StartAsync(i);
+            GrainUnit<long, LongCodec, CounterState, CounterCodec> back = cluster.Units[i]!;
+            Eventually(() => Enumerable.Range(0, partitions).All(p => back.Replica(p) is { Recovering: false }), 60_000);
+            Phase($"host {i} caught up");
+        }
+
+        stop.Cancel();
+        await Task.WhenAll(load);
+        lock (slow) foreach (string line in slow) output.WriteLine(line);
+
+        failures.Should().Be(0);
+        calls.Should().BeGreaterThan(keys * 10);
+        for (long key = 0; key < keys; key++)
+        {
+            int p = cluster.Units[0]!.PartitionOf(key);
+            var leader = cluster.Units.Select(u => u!.Replica(p)).Single(r => r is { IsLeader: true })!;
+            long value = await leader.ReadStateAsync(s => s.TryGetState(key, out ReadOnlyMemory<byte> state) ? BinaryPrimitives.ReadInt64LittleEndian(state.Span) : 0);
+            value.Should().Be(succeeded[key], $"key {key}: every acknowledged call applied exactly once");
+        }
+
+        double maxMs = maxTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        output.WriteLine($"calls {calls}, failures {failures}, longest call during the restarts {maxMs:F1} ms");
+        maxMs.Should().BeLessThan(ClusterTime.Ms(ClusterTestKit.Raft.ElectionTimeoutMinMs), "a planned stop pays a round trip, not an election timeout");
+    }
+
+    // Un host perdido y vuelto deja de ser sospechoso en cuanto el cliente reconecta (sonda), sin esperar a que le llegue una llamada.
+    [LoopbackAliasFact]
+    public async Task RestartedHostIsTrustedOnceReachable()
+    {
+        await using var cluster = new NetworkCluster();
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        client.SuspectMs = 30_000;
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions { SuspectMs = 30_000 });
+        // Las particiones nacen con su primera llamada; una por host abre ademas las tres conexiones (sin conexion no hay aviso de perdida).
+        for (long key = 1; key < 64; key++) await router.CallAsync(key, false, Args(0, 1), default);
+        Eventually(cluster.AllLed, 30_000);
+
+        int lost = 0;
+        client.HostLost += host => { if (host == 1) Interlocked.Exchange(ref lost, 1); };
+        await cluster.StopAsync(1);
+        Eventually(() => Volatile.Read(ref lost) == 1);
+        router.Suspected(1).Should().BeTrue();
+
+        await cluster.StartAsync(1);
+        Eventually(() => !router.Suspected(1), 5_000);
+    }
+
     [LoopbackAliasFact]
     public async Task SnapshotLargerThanADeliverTravelsInChunks()
     {
@@ -497,6 +602,15 @@ public sealed class NetworkTest
             Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3 }, partitionOptions ?? new PartitionOptions(), Operations);
             await node.StartAsync();
             return Nodes[i] = node;
+        }
+
+        // Parada planificada: DisposeAsync pasa antes el liderazgo de lo que lidera (handoff) y luego cierra.
+        public async Task StopAsync(int i)
+        {
+            GrainsNode node = Nodes[i]!;
+            Nodes[i] = null;
+            Units[i] = null;
+            await node.DisposeAsync();
         }
 
         // Las particiones nacen al primer uso: una llamada local por particion crea su replica y sus mensajes despiertan a las demas.

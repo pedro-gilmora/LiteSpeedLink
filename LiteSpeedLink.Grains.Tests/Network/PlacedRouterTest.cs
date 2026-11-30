@@ -70,9 +70,10 @@ public sealed class PlacedRouterTest
         peers[ranks[0]].DropAll();
         (await lost.Task.WaitAsync(Timeout)).Should().Be(ranks[0]);
 
-        int accepted = peers[ranks[0]].Accepted;
+        int requests = peers[ranks[0]].Requests.Count;
         (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
-        peers[ranks[0]].Accepted.Should().Be(accepted, "the lost owner is not tried again");
+        // La sonda de reconexion del cliente puede abrir conexion con el dueno (no es una llamada); la llamada no vuelve a el.
+        peers[ranks[0]].Requests.Count.Should().Be(requests, "the lost owner is not tried again");
         peers[ranks[1]].Requests.Should().ContainSingle();
     }
 

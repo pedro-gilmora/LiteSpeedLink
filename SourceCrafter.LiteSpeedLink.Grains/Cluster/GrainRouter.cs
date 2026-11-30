@@ -395,6 +395,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     state.Misses = 0;
                     // Hint = el propio host: lider recien elegido aun sin lease; se espera y se repite en el mismo host.
                     int electingHint = HostOf(reply.LeaderHint);
+                    // Hint = otro host: solo lo da un lider en handoff (spec 6.8), que acaba de replicar a ese destino. Esta vivo aunque esta
+                    // sesion lo sospeche (p. ej. volvio de un reinicio rodante): se sigue ya en vez de esperar SuspectMs.
+                    if (electingHint >= 0 && electingHint != host) _suspectUntil[electingHint] = 0;
                     if (electingHint >= 0 && !Suspect(electingHint)) partition.Leader = electingHint;
                     else Forget(partition, host);
                     holdMs = Hold(state, retryAfterMs);
@@ -529,6 +532,26 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         }
 
         Resume(pumps, holds);
+    }
+
+    /// <summary>
+    /// La conexion con <paramref name="host"/> se volvio a abrir tras una perdida (el cliente la sondea): esta vivo, asi que deja de ser
+    /// sospechoso aunque no haya respondido a una llamada. Sin esto, un host reiniciado al que nadie llamaba seguia sospechoso todo
+    /// <see cref="GrainRouterOptions.SuspectMs"/> y una pista correcta hacia el se trataba como vieja.
+    /// </summary>
+    public void HostReachable(int host)
+    {
+        lock (_gate)
+        {
+            if (!_disposed && (uint)host < (uint)_suspectUntil.Length) _suspectUntil[host] = 0;
+        }
+    }
+
+    /// <summary>Diagnostico: <paramref name="host"/> esta en su ventana de sospecha.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Advanced)]
+    public bool Suspected(int host)
+    {
+        lock (_gate) return (uint)host < (uint)_suspectUntil.Length && Suspect(host);
     }
 
     // Bajo _gate.
