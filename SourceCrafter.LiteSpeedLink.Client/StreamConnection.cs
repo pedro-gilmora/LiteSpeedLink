@@ -60,9 +60,16 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             catch { /* Cancelada o fallida: ya libero lo suyo. */ }
         }
 
-        if (_channel is not null) await _channel.DisposeAsync().ConfigureAwait(false);
-        if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false);
-        _disposing.Dispose();
+        // El flujo (y con el el socket) se libera aunque el canal falle al cerrarse.
+        try
+        {
+            if (_channel is not null) await _channel.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false);
+            _disposing.Dispose();
+        }
     }
 
     private protected ValueTask<MultiplexedChannel> GetChannelAsync(CancellationToken token)
@@ -131,8 +138,14 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     {
         try
         {
-            await channel.DisposeAsync().ConfigureAwait(false);
-            if (stream is not null) await stream.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await channel.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (stream is not null) await stream.DisposeAsync().ConfigureAwait(false);
+            }
         }
         catch
         {

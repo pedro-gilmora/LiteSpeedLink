@@ -989,9 +989,11 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         _disposing = true;
 
         // El transporte puede estar ya cerrado (el remoto corto a mitad de un envio, o el TLS de QUIC fallo con escrituras pendientes): completar
-        // intentaria volcar lo pendiente. Liberar no debe lanzar; lo pendiente ya fallo a sus llamadas.
+        // intentaria volcar lo pendiente. Con un volcado aun en curso (p. ej. el de una llamada ya cancelada, con el par sin leer), SslStream
+        // rechaza la escritura del cierre (NotSupportedException); el writer libera el flujo igualmente. Liberar no debe lanzar; lo pendiente
+        // ya fallo a sus llamadas.
         try { await _writer.CompleteAsync().ConfigureAwait(false); }
-        catch (Exception ex) when (ex is ObjectDisposedException or IOException or InvalidOperationException or System.Security.Authentication.AuthenticationException) { }
+        catch (Exception ex) when (ex is ObjectDisposedException or IOException or InvalidOperationException or NotSupportedException or System.Security.Authentication.AuthenticationException) { }
 
         // Desbloquea el ReadAsync pendiente aunque el socket siga abierto; el lector se completa cuando el bucle ha salido.
         _reader.CancelPendingRead();
