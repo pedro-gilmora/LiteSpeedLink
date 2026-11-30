@@ -1252,7 +1252,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Reconstrucciones: como mucho 3 por particion en 10 s; despues la particion queda muerta en ese host hasta reiniciarlo.
     - Args en el host: prestados solo hasta que la tarea devuelta completa; la replica los copia una vez en la admision si la llamada se ejecutara (Execute o Parked), o en la cancelacion del llamador si aun no hubo admision. El handler puede sobrevivir a la tarea (cancelacion, fence, fallo, cierre); copiar solo en esas salidas no basta porque el handler ya tiene la memoria prestada. Prueba: `ArgsStayValidAfterEarlyCompletion`.
   - Aplazado:
-    - Antes de publicar: pruebas del almacen en Linux/WSL y prueba de humo de NativeAOT en Linux (resolucion de `libc`).
+    - Antes de publicar: pruebas del almacen en Linux/WSL y prueba de humo de NativeAOT en Linux (resolucion de `libc`). Hecho: Grains.Tests 356/356 en Debian 13 (WSL2, SDK 10.0.404) con Redis y Postgres; `LiteSpeedLink.Grains.AotSmoke` (tres hosts generados con mTLS, estado de Raft en archivo, caida del lider y relevo) pasa con Native AOT en linux-x64 y win-x64. Abierto: 6 avisos IL3050 en el host generado de `IGrainsPeer.Invoke` (`ReturnAsync<byte[]>`: el `[DynamicallyAccessedMembers(All)]` que pide MemoryPack arrastra `Array.CreateInstance`); funciona, pero cada app AOT con grains los ve. Arreglo propuesto (cambio de LSL, pendiente de aprobacion): ruta no generica para `byte[]` en el generador.
     - Activaciones sin desalojo por inactividad dentro de un termino. Hecho en W1 (item 3a): `ActivationIdleMs`.
     - `Faulted` traga en silencio las excepciones de sus suscriptores.
     - Router: un cerrojo para todo, claves nunca borradas (ponytail; compactadas en W1, item 3b); `Failover.Replayed` solo cuenta lo repetido al detectar el cambio. Hecho en P2c2: ventana de sospecha propia (`SuspectMs`) y plazos barridos por el timer (sin CTS por intento).
@@ -1267,7 +1267,7 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Ciclo de vida del transporte: enlazar tras `Start` y pararlo antes de liberar el almacen.
     - Indice propio del host desde configuracion explicita (nunca deducido de la red).
     - `Partitions`, `Replicas` y `DedupRetentionMs` fijados en compilacion a ambos lados (cliente y host generados de los mismos contratos).
-    - Almacen en Linux y prueba de humo de NativeAOT antes de publicar.
+    - Almacen en Linux y prueba de humo de NativeAOT antes de publicar. Hecho (ver Aplazado).
     - CI: `GRAINS_TEST_TIME_SCALE` para escalar las cotas de los tests de Cluster en maquinas lentas.
     - Generador, atributos, `IGrainContext`, contrato `IRaft` de LSL, TCP, TLS mutuo, certificados y enlace JSON. Snapshots asincronos en P3.
 - [x] **P2c2. Red, superficie del desarrollador y extremo a extremo** (plan `docs/superpowers/plans/2026-11-27-lsl-grains-p2c2-network-surface.md`; tareas 1-3 y revision final hechas).
