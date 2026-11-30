@@ -379,6 +379,39 @@ public sealed class NetworkTest
         FluentActions.Invoking(() => GrainsNode.Create(plain.Options, HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*no certificates*");
     }
 
+    /// <summary>
+    /// TCP keepalive de los enlaces desde <see cref="GrainsOptions"/>: por defecto 5 s / 1 s / 3 sondas en la conexion de cada host; 0 lo
+    /// desactiva; valores negativos o nulos se rechazan al crear. El listener de pares aplica los mismos (mismas credenciales).
+    /// </summary>
+    [Fact]
+    public async Task KeepAliveComesFromTheOptions()
+    {
+        static SourceCrafter.LiteSpeedLink.TcpKeepAlive?[] KeepAlives(GrainsClient client)
+        {
+            var links = (Array)typeof(GrainsClient).GetField("_links", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(client)!;
+            return [.. links.Cast<object>().Select(link => ((SourceCrafter.LiteSpeedLink.Client.TcpConnection)link.GetType()
+                .GetProperty("Connection", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(link)!).KeepAlive)];
+        }
+
+        GrainsOptions Options(int time, int interval = 1) => new()
+        {
+            Epoch = 1,
+            Hosts = [new() { Address = "127.0.0.1:5000" }, new() { Address = "127.0.0.2:5000" }],
+            KeepAliveTimeSeconds = time,
+            KeepAliveIntervalSeconds = interval,
+        };
+
+        new GrainsOptions().KeepAliveTimeSeconds.Should().Be(5);
+        await using (GrainsClient on = GrainsClient.Create(Options(5), ClientCert, Ca))
+            KeepAlives(on).Should().Equal(new SourceCrafter.LiteSpeedLink.TcpKeepAlive(5, 1, 3), new SourceCrafter.LiteSpeedLink.TcpKeepAlive(5, 1, 3));
+
+        await using (GrainsClient off = GrainsClient.Create(Options(0), ClientCert, Ca))
+            KeepAlives(off).Should().AllSatisfy(k => k.Should().BeNull());
+
+        FluentActions.Invoking(() => GrainsClient.Create(Options(5, interval: 0), ClientCert, Ca)).Should().Throw<ArgumentException>().WithMessage("*keepalive*");
+        FluentActions.Invoking(() => GrainsNode.Create(Options(-1), HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*keepalive*");
+    }
+
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
         int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs) : IAsyncDisposable

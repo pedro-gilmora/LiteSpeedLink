@@ -66,9 +66,9 @@ public sealed partial class GrainsPeerLink
     internal static GrainsPeerLink Connect(string address, ClusterCredentials credentials)
     {
         (string host, int port) = GrainsAddress.Parse(address);
-        return new(new DnsEndPoint(host, port).AsTcpConnection(credentials.Certificate, credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, CertificateCheck.Chain,
+        return new(new Client.TcpConnection(new DnsEndPoint(host, port), credentials.Certificate, tls: credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, check: CertificateCheck.Chain,
             maxMessageSize: static id => __MaxMessageSize(id), chainPolicy: credentials.Plaintext ? null : ClusterTrust.Policy(credentials.ClusterCa!),
-            connectTimeoutMs: credentials.ConnectTimeoutMs));
+            connectTimeoutMs: credentials.ConnectTimeoutMs) { KeepAlive = credentials.KeepAlive });
     }
 }
 
@@ -79,8 +79,8 @@ public sealed partial class GrainsPeerLink
 /// </summary>
 internal sealed class ClusterCredentials
 {
-    ClusterCredentials(X509Certificate2? certificate, X509Certificate2? clusterCa, int connectTimeoutMs)
-        => (Certificate, ClusterCa, ConnectTimeoutMs) = (certificate, clusterCa, connectTimeoutMs);
+    ClusterCredentials(X509Certificate2? certificate, X509Certificate2? clusterCa, GrainsOptions options)
+        => (Certificate, ClusterCa, ConnectTimeoutMs, KeepAlive) = (certificate, clusterCa, options.ConnectTimeoutMs, KeepAliveOf(options));
 
     public X509Certificate2? Certificate { get; }
 
@@ -88,7 +88,18 @@ internal sealed class ClusterCredentials
 
     public int ConnectTimeoutMs { get; }
 
+    /// <summary>De <see cref="GrainsOptions.KeepAliveTimeSeconds"/> y siguientes; null si esta desactivado (0).</summary>
+    public TcpKeepAlive? KeepAlive { get; }
+
     public bool Plaintext => ClusterCa is null;
+
+    static TcpKeepAlive? KeepAliveOf(GrainsOptions options)
+    {
+        if (options.KeepAliveTimeSeconds == 0) return null;
+        if (options.KeepAliveTimeSeconds < 0 || options.KeepAliveIntervalSeconds <= 0 || options.KeepAliveRetryCount <= 0)
+            throw new ArgumentException($"Grains keepalive needs positive values or KeepAliveTimeSeconds = 0 (was {options.KeepAliveTimeSeconds} s, every {options.KeepAliveIntervalSeconds} s, {options.KeepAliveRetryCount} probes).");
+        return new TcpKeepAlive(options.KeepAliveTimeSeconds, options.KeepAliveIntervalSeconds, options.KeepAliveRetryCount);
+    }
 
     public static ClusterCredentials Of(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, bool host)
     {
@@ -97,14 +108,14 @@ internal sealed class ClusterCredentials
         {
             if (certificate is not null || clusterCa is not null)
                 throw new ArgumentException("Plaintext grains options (GrainsSetup.Plaintext, GrainsClient.CreatePlaintext) take no certificates.");
-            return new(null, null, options.ConnectTimeoutMs);
+            return new(null, null, options);
         }
 
         ArgumentNullException.ThrowIfNull(certificate);
         ArgumentNullException.ThrowIfNull(clusterCa);
         if (!certificate.HasPrivateKey)
             throw new ArgumentException($"The {(host ? "host" : "client")} certificate '{certificate.Subject}' has no private key.", nameof(certificate));
-        return new(certificate, clusterCa, options.ConnectTimeoutMs);
+        return new(certificate, clusterCa, options);
     }
 }
 

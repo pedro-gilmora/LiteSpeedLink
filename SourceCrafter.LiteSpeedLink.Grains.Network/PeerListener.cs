@@ -28,6 +28,7 @@ internal sealed class PeerListener : IAsyncDisposable
     // Texto plano: IPs de cada host segun la configuracion (literal o resuelta al crear el nodo); la identidad de un par sale solo de aqui.
     readonly IPAddress[][]? _hostAddresses;
     readonly IPeerSink _sink;
+    readonly TcpKeepAlive? _keepAlive;
     readonly CancellationTokenSource _stop = new();
     readonly SemaphoreSlim _slots = new(Server.MaxConnections);
     readonly AddressLimiter _addresses = new(Server.MaxConnectionsPerAddress);
@@ -44,6 +45,7 @@ internal sealed class PeerListener : IAsyncDisposable
         _listener.Server.NoDelay = true;
         _hosts = topology.Hosts.Select(h => ClusterTrust.NameOf(h.Address)).ToArray();
         _sink = sink;
+        _keepAlive = credentials.KeepAlive;
         if (credentials.Plaintext)
         {
             _hostAddresses = Array.ConvertAll(_hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!));
@@ -165,6 +167,7 @@ internal sealed class PeerListener : IAsyncDisposable
         {
             using TcpClient client = tcp;
             client.NoDelay = true;
+            if (_keepAlive is { } keepAlive) keepAlive.Apply(client.Client);
             if (_tls is null)
             {
                 // Texto plano: identidad solo por la configuracion (IP de origen -> host).

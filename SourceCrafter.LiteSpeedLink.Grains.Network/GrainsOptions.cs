@@ -36,6 +36,18 @@ public sealed class GrainsOptions
     public int ConnectTimeoutMs { get; set; } = DefaultConnectTimeoutMs;
 
     /// <summary>
+    /// TCP keepalive de los enlaces entre hosts y de los clientes (los dos extremos): tras estos segundos sin trafico el SO sondea al par cada
+    /// <see cref="KeepAliveIntervalSeconds"/>, y tras <see cref="KeepAliveRetryCount"/> sondas sin respuesta la conexion cae (el cliente
+    /// marca al host sospechoso). Detecta un host apagado o una red cortada (sin RST) aunque el enlace este ocioso. Solo sondea enlaces
+    /// ociosos: sin coste por llamada. 0 lo desactiva. Por defecto 5 s, cada 1 s, 3 sondas (~8 s).
+    /// </summary>
+    public int KeepAliveTimeSeconds { get; set; } = 5;
+
+    public int KeepAliveIntervalSeconds { get; set; } = 1;
+
+    public int KeepAliveRetryCount { get; set; } = 3;
+
+    /// <summary>
     /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
     /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Plaintext"/>.
     /// </summary>
