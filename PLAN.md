@@ -1489,6 +1489,13 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
         Failover (mediana de 5): D 22 ms, E Redis 26 ms, E Postgres 36 ms, F 1104 ms; Orleans por defecto 14 156 / 14 184 / 14 195 ms, afinado 2073 / 2070 / 2059 ms: WIN en todo.
       - Abierto tras W1: E Postgres 1 llamada es bimodal entre corridas (pierde en una, gana en otra): el commit sincrono de Postgres en WSL2 domina y LSL anade un salto por la cola de lotes del almacen incluso con una sola escritura. Siguiente: escribir en linea cuando no hay lote en curso (sin salto), medido A/B intercalado con mas procesos.
       - Artefactos: `files/bdn-parity/w1/<item>` (sondeos A/B, BDN, simulaciones) y `files/bdn-parity/w1/final`.
+    - **W2 (cambios en LSL/DI aprobados; misma regla A/B):**
+      - 1 Costura de ciclo de vida en parciales `AddStarter`/`AddStopper` (69b484e) y grains la usa en vez de parchear `__Start` (52670a0): binarios de LSL identicos, grains +-2 %. `ContractVersion` 2 (193ffcb): un generador anterior que ignoraria las filas starter/stopper rechaza el parcial (SCLSL029) en vez de arrancar un host sin su nodo.
+      - 2 `MultiplexedChannel.DisposeAsync` tolera la `NotSupportedException` de una escritura cancelada que aun vacia y `StreamConnection` siempre suelta el socket (96f8a18): repro 3/3 antes, 5/5 verde despues; tiempo en ruido.
+      - 3 TCP keepalive en cliente y servidor, apagado por defecto (895c3f0); grains lo enciende 5 s / 1 s / 3 sondas (10d1d98): transporte +-1,3 %, grains replicado -1..-4 %.
+      - 4 DI: `[JsonSetting]` enlazado por codigo generado (seguro con recorte/AOT; DI 1670ea0, puntero 7b90652/c35df64), con las reglas de `ConfigurationBinder` incluidos hexadecimales (`#`, `0x`, `&h`) y `Uri` vacio (null, no sobrescribe). Publicado recortado y AOT sin avisos IL. LSL sigue en DI 2.26.329.330 de NuGet hasta publicar DI.
+      - 5 Escritura Postgres en linea sin lote en curso (5fd5a6f), revertida (1f09cc8): tiempo neutro (+0,6 % 1 llamada, -1,3 % x100), -0,48 KB por llamada sola pero +6,7 KB por x100 (la primera sale sola y las 99 restantes en otra ida y vuelta). Sin el cambio, E Postgres 1 llamada gana en las dos corridas base (1,938 / 1,956 ms y 1,859 / 2,065 ms).
+      - Artefactos: `files/bdn-parity/w2/<item>`.
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.
