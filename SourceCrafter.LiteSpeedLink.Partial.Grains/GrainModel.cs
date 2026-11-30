@@ -82,14 +82,17 @@ internal sealed class GrainModel
         "Grain unit '{0}' is replicated or placed across hosts ([GrainCluster]) and needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicationOnClass = new("LSLGR018", "Replication declared on the grain class",
-        "Grain '{0}' sets Replicas or Partitions on its class; declare them on the contract's [Grain], which is what the generated client sees.",
+        "Grain '{0}' sets Replicas, Partitions or Id on its class; declare them on the contract's [Grain], which is what the generated client sees.",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ClientRule = new("LSLGR019", "Client of an invalid grain contract",
         "Client '{0}' can't route grain contract '{1}': {2} ({3})", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor UnitIdCollision = new("LSLGR020", "Grain unit id collision",
-        "Replicated grain contracts '{0}' and '{1}' hash to the same unit id ({2}) in '{3}': rename one of them.", Category, DiagnosticSeverity.Error, true);
+        "Grain contracts '{0}' and '{1}' share unit id {2} in '{3}': give one of them a distinct [Grain(Id = ...)].", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor BadUnitId = new("LSLGR027", "Invalid grain unit id",
+        "Grain unit '{0}' sets Id = {1}; a unit id is positive (or 0 to derive it from the contract name).", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicatedStorage = new("LSLGR021", "Storage on a replicated grain unit",
         "Grain unit '{0}' sets Storage but is replicated (Replicas = {1}): replicated grains keep their state in the cluster, not in an IGrainStorage.",
@@ -157,8 +160,11 @@ internal sealed class GrainModel
     /// <summary>Va al cluster: replicada o colocada.</summary>
     public bool IsClustered => IsReplicated || IsPlaced;
 
-    /// <summary>Id de la unidad en el cluster: hash estable del nombre del contrato (igual en host y cliente).</summary>
+    /// <summary>Id de la unidad en el cluster: el <c>[Grain(Id)]</c> del contrato o, sin el, un hash estable de su nombre (igual en host y cliente).</summary>
     public int UnitId { get; private set; }
+
+    /// <summary><c>[Grain(Id)]</c> del contrato (0 = sin fijar).</summary>
+    public int ExplicitId { get; private set; }
 
     /// <summary>Operaciones replicadas o colocadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
     public List<ReplicatedOp> Operations { get; } = [];
@@ -216,7 +222,7 @@ internal sealed class GrainModel
         if (model.IsPlaced && contractGrain is null)
             model.Diagnostics.Add(Diagnostic.Create(PlacedClassOnly, unitLocation, name, container.Symbol!.Name));
 
-        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions") == true)
+        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions" or "Id") == true)
             model.Diagnostics.Add(Diagnostic.Create(ReplicationOnClass, unitLocation, name));
 
         if (model.IdleTimeoutMs <= 0 || model.TurnTimeoutMs <= 0)
@@ -382,6 +388,7 @@ internal sealed class GrainModel
             {
                 case "Replicas" when arg.Value.Value is int replicas: Replicas = replicas; break;
                 case "Partitions" when arg.Value.Value is int partitions: Partitions = partitions; break;
+                case "Id" when arg.Value.Value is int id: ExplicitId = id; break;
             }
         }
     }
@@ -450,7 +457,11 @@ internal sealed class GrainModel
             KeyFullName = keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         }
 
-        UnitId = StableId(ContractName = contract.ToDisplayString());
+        if (ExplicitId < 0)
+            Diagnostics.Add(Diagnostic.Create(BadUnitId, unitLocation, name, ExplicitId));
+
+        ContractName = contract.ToDisplayString();
+        UnitId = ExplicitId > 0 ? ExplicitId : StableId(ContractName);
     }
 
     private void ReadOperation(IMethodSymbol method, IParameterSymbol key, Location? location)

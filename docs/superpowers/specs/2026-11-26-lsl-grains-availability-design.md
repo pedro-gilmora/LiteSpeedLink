@@ -79,6 +79,9 @@ Anti-goals (failure even if it "works")
 
 > **Superseded by the shipped P2c2 surface** (this sketch is kept for the design history):
 > - `[Grain(Replicas = 3|5, Partitions = N)]` goes on the **contract** (the client only sees the contract), not on the class.
+> - `[Grain(Id = N)]` (also on the contract) fixes the unit id the cluster places and persists by. Without it the id is a 31-bit
+>   hash of the contract's full name, so renaming the contract or its namespace moves all of its state; set it before deploying.
+>   Ids are positive (LSLGR027) and unique per container (LSLGR020).
 > - The grain class implements `IGrainState<TState>` (`TState` `[MemoryPackable]`, parameterless constructor); the live state
 >   is the activation, and an instance field would be unreplicated state.
 > - The generated client raises a `<Unit>Failover` event of `Action<GrainFailover>`, with

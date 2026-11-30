@@ -18,6 +18,13 @@ public sealed class GrainAttribute : Attribute
     public int Partitions { get; set; } = 1024;
 
     /// <summary>
+    /// Id de la unidad en el cluster (replicada o colocada), positivo y fijo. 0 (por defecto) lo deriva del nombre completo del contrato, asi
+    /// que renombrar el contrato o su namespace mueve la colocacion de todo su estado (y, con estado persistido, lo deja huerfano): fijarlo
+    /// antes de desplegar. Solo en el contrato, como <see cref="Replicas"/> y <see cref="Partitions"/>.
+    /// </summary>
+    public int Id { get; set; }
+
+    /// <summary>
     /// Solo con <c>Replicas = 1</c>: clave del <see cref="IGrainStorage"/> <c>Singleton</c> del contenedor del host que guarda el estado;
     /// la clase implementa <see cref="IPersistentGrain{TState}"/>. Va en la clase o en el contrato (solo lo usa el host).
     /// </summary>

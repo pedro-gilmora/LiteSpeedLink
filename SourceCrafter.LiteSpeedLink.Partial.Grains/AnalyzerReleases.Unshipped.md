@@ -31,3 +31,4 @@ LSLGR023 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid persistent grain
 LSLGR024 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain storage not registered
 LSLGR025 | SourceCrafter.LiteSpeedLink.Grains | Error | Placed grain without [Grain] on its contract
 LSLGR026 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported placed operation shape
+LSLGR027 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain unit id

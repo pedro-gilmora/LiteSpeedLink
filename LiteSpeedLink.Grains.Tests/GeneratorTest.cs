@@ -615,7 +615,42 @@ public class GeneratorTest
     public void MissingNetworkReportsLSLGR017() => RejectedReplicated(Replicated(), "LSLGR017", network: false);
 
     [Fact]
-    public void ReplicasOnClassReportsLSLGR018() => RejectedReplicated(Replicated(classGrain: "[Grain(Replicas = 3)]"), "LSLGR018", contract: false);
+    public void ReplicasOnClassReportsLSLGR018()
+    {
+        RejectedReplicated(Replicated(classGrain: "[Grain(Replicas = 3)]"), "LSLGR018", contract: false);
+        RejectedReplicated(Replicated(classGrain: "[Grain(Id = 7)]"), "LSLGR018", contract: false);
+    }
+
+    [Fact]
+    public void ExplicitIdIsTheUnitIdOnHostAndClient()
+    {
+        var r = RunReplicated(Replicated(grain: "[Grain(Replicas = 3, Id = 4242)]"));
+        NoErrors(r);
+        string all = string.Concat(r.Sources.Values);
+        Assert.Contains("_State>(4242, new()", all);
+        Assert.Contains("_Key>(4242,", all);
+    }
+
+    [Fact]
+    public void NegativeIdReportsLSLGR027() => RejectedReplicated(Replicated(grain: "[Grain(Replicas = 3, Id = -1)]"), "LSLGR027");
+
+    [Fact]
+    public void ExplicitIdsCollideOrResolveACollision()
+    {
+        // Mismo Id explicito en dos contratos: LSLGR020. Y un Id explicito en uno de los dos que colisionaban por hash lo resuelve.
+        static string Two(string first, string second) => Replicated(registration: "[Transient<IUnit268724, Unit1>, Transient<IUnit698200, Unit2>]", extra: $$"""
+            {{first}} public interface IUnit268724 : IServiceUnit { ValueTask Add([GrainKey] long id); }
+            {{second}} public interface IUnit698200 : IServiceUnit { ValueTask Add([GrainKey] long id); }
+            public sealed class Unit1 : IUnit268724, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            public sealed class Unit2 : IUnit698200, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            """).Replace("ServiceUnit<ICounter>", "ServiceUnit<IUnit268724>, ServiceUnit<IUnit698200>");
+
+        var same = RunReplicated(Two("[Grain(Replicas = 3, Id = 9)]", "[Grain(Replicas = 3, Id = 9)]"));
+        Assert.Contains(same.All, d => d.Id == "LSLGR020" && d.GetMessage().Contains("unit id 9 "));
+
+        var resolved = RunReplicated(Two("[Grain(Replicas = 3, Id = 9)]", "[Grain(Replicas = 3)]"));
+        Assert.DoesNotContain(resolved.All, d => d.Id == "LSLGR020");
+    }
 
     [Fact]
     public void PartitionsAbove65536ReportLSLGR008()
