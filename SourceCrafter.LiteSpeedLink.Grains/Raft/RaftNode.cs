@@ -358,6 +358,16 @@ public sealed class RaftNode
     }
 
     /// <summary>
+    /// Lider: el votante <paramref name="id"/> confirmo una de las dos ultimas rondas de latido (esta vivo y al habla). Un par caido o recien
+    /// reiniciado conserva su ultimo match, que en una particion quieta empata con el de uno vivo: sin esto podia ser destino de un handoff.
+    /// </summary>
+    public bool PeerActive(int id)
+    {
+        int i = IndexOf(id);
+        return i >= 0 && i != _self && Role == RaftRole.Leader && _ackedRound[i] >= _round - 2;
+    }
+
+    /// <summary>
     /// Transferencia de liderazgo (spec 6.8). Solo el lider y sin otra en curso; <paramref name="target"/> es otro votante que no esta en
     /// Recovering (0 = el de mayor match). Devuelve false sin hacer nada si no se puede.
     /// <para>
@@ -376,7 +386,7 @@ public sealed class RaftNode
         }
 
         int peer = target == 0 ? MostCaughtUpPeer() : IndexOf(target);
-        if (peer < 0 || peer == _self || _peerRecovering[peer])
+        if (peer < 0 || peer == _self || _peerRecovering[peer] || _ackedRound[peer] < _round - 2)
         {
             return false;
         }
@@ -399,13 +409,13 @@ public sealed class RaftNode
         return true;
     }
 
-    // Par con mayor match que no esta en Recovering (-1 = ninguno).
+    // Par con mayor match que no esta en Recovering y confirmo una ronda reciente (-1 = ninguno).
     int MostCaughtUpPeer()
     {
         int best = -1;
         for (int i = 0; i < _voters.Length; i++)
         {
-            if (i != _self && !_peerRecovering[i] && (best < 0 || _match[i] > _match[best]))
+            if (i != _self && !_peerRecovering[i] && _ackedRound[i] >= _round - 2 && (best < 0 || _match[i] > _match[best]))
             {
                 best = i;
             }
@@ -934,6 +944,12 @@ public sealed class RaftNode
         }
 
         _peerRecovering[peer] = message.Incarnation != 0;
+
+        // El destino de la transferencia volvio como aprendiz (reinicio): nunca aceptara el TimeoutNow; se aborta ya, sin esperar la ventana.
+        if (_transferTarget != 0 && peer == _transferPeer && _peerRecovering[peer])
+        {
+            AbortTransfer();
+        }
 
         // Un trozo ya respondio; el envio solo queda libre en el acto si es la respuesta al trozo en vuelo (o fin del snapshot), mas
         // abajo. Una respuesta repetida o atrasada no lo libera: si no, cada copia en vuelo arrastraria su propia cadena de trozos.

@@ -331,7 +331,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         for (int k = 0; k < _voters.Length; k++)
         {
             int id = _voters[(Partition + k) % _voters.Length];
-            if (id != SelfId && !_node.PeerRecovering(id) && _node.MatchIndexOf(id) > best)
+            if (id != SelfId && !_node.PeerRecovering(id) && _node.PeerActive(id) && _node.MatchIndexOf(id) > best)
             {
                 best = _node.MatchIndexOf(id);
                 target = id;

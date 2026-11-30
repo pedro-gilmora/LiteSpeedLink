@@ -21,6 +21,42 @@ public class RaftLeaderTransferTest
 
     static long LeaseSpan(RaftOptions o) => (long)(o.ElectionTimeoutMinMs * (1 - o.MaxDrift) / (1 + o.MaxDrift) - o.LeaseMarginMs);
 
+    // Revision: un par caido conserva su match, que en una particion quieta empata con el de uno vivo. No puede ser destino.
+    [Fact]
+    public void TransferSkipsAPeerThatStoppedAnswering()
+    {
+        var (cluster, leader, target, other) = Elected();
+        cluster.Isolated.Add(target.Id);
+        cluster.Run(4 * cluster.Options.HeartbeatIntervalMs);
+        leader.MatchIndexOf(target.Id).Should().Be(leader.MatchIndexOf(other.Id), "an idle partition: the dead peer's match still ties");
+
+        leader.PeerActive(target.Id).Should().BeFalse();
+        leader.PeerActive(other.Id).Should().BeTrue();
+        leader.TransferLeadership(target.Id, cluster.Now).Should().BeFalse();
+        leader.TransferLeadership(0, cluster.Now).Should().BeTrue();
+        leader.TransferTarget.Should().Be(other.Id);
+    }
+
+    // Revision: el destino vuelve como aprendiz (reinicio) a mitad de la transferencia: nunca aceptara el TimeoutNow, asi que se aborta
+    // con su primera respuesta, no tras ElectionTimeoutMinMs.
+    [Fact]
+    public void TransferAbortsWhenTheTargetRestarts()
+    {
+        var (cluster, leader, target, _) = Elected();
+        cluster.Drop = m => m.Type == RaftMessageType.TimeoutNow;
+        leader.TransferLeadership(target.Id, cluster.Now).Should().BeTrue();
+        cluster.Drain(leader.Id);
+
+        cluster.Restart(target.Id);
+        long restartedAt = cluster.Now;
+        cluster.Run(3 * cluster.Options.HeartbeatIntervalMs);
+
+        leader.Role.Should().Be(RaftRole.Leader);
+        leader.TransferTarget.Should().Be(0);
+        (cluster.Now - restartedAt).Should().BeLessThan(cluster.Options.ElectionTimeoutMinMs);
+        leader.Propose(Data, cluster.Now).Should().BeTrue();
+    }
+
     [Fact]
     public void TransferMovesLeadershipToTheTarget()
     {

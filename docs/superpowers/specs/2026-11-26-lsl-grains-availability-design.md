@@ -302,8 +302,11 @@ As implemented (P3a):
 - **Trigger.** Disposing a host's `GrainsNode` hands off first, then stops; the generated `StopGrainsAsync` gets it unchanged. The
   whole step is bounded by `GrainsOptions.HandoffTimeoutMs` (5000; 0 = no handoff, a stop is then a crash for the cluster).
   Partitions move `GrainsHostOptions.HandoffBatch` (64) at a time.
-- **Target.** The follower with the highest match that is not `Recovering`, scanning from a start rotated by partition, so one host
-  does not receive every leadership. With no such follower the partition is not handed off and stops as before.
+- **Target.** The follower with the highest match that is not `Recovering` and acknowledged one of the last two heartbeat rounds,
+  scanning from a start rotated by partition, so one host does not receive every leadership. A dead or just-restarted follower keeps
+  its last match, which ties a live one's on an idle partition, so the recent acknowledgement is what makes the target live. With no
+  such follower the partition is not handed off and stops as before. If the target answers as a restarted learner mid-transfer, the
+  leader aborts at once instead of waiting out the transfer window.
 - **Partition.** From the start of the handoff, new calls and calls waiting for a sequence gap answer `Electing(RetryAfterMs =
   HeartbeatIntervalMs / 4, hint = target)` without being admitted. Calls already admitted run, commit and publish under the lease
   as usual. Once nothing of the partition is unsettled (no call open, nothing staged, held or proposed but unapplied), it asks the
