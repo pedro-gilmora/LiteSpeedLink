@@ -2,7 +2,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\Jobs.Contracts\Jobs.Contracts.csproj" />
-		<PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
 		<!--<PackageReference Include="SourceCrafter.LiteSpeedLink.Server" Version="$(LiteSpeedLinkVersion)" />
 		<PackageReference Include="SourceCrafter.LiteSpeedLink.ServerGenerator" Version="$(LiteSpeedLinkVersion)" PrivateAssets="all" />-->
 		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />

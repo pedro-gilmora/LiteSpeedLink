@@ -1,6 +1,6 @@
 # LiteSpeedLink
 
-Compile-time, contract-first RPC for .NET 10. A C# interface is the contract; Roslyn source generators emit the host dispatcher and the typed client from it. Everything known at compile time (operation id, wire shape, transport, processors, retry, stream batching) is decided by the generator, so the hot path has no reflection, no runtime negotiation and no per-call delegates.
+Compile-time, contract-first RPC for .NET 11. A C# interface is the contract; Roslyn source generators emit the host dispatcher and the typed client from it. Everything known at compile time (operation id, wire shape, transport, processors, retry, stream batching) is decided by the generator, so the hot path has no reflection, no runtime negotiation and no per-call delegates.
 
 Client and host are meant to be generated from the **same contract**. They are not general-purpose, runtime-agnostic endpoints: there is no protocol negotiation, version handshake or discovery.
 

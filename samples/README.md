@@ -1,6 +1,6 @@
 # LiteSpeedLink samples
 
-Proyectos independientes que consumen los paquetes publicados en nuget.org (`LiteSpeedLinkVersion` en `Directory.Build.props`). Solo necesitan el SDK de .NET 10: sin bases de datos, certificados ni navegador.
+Proyectos independientes que consumen los paquetes publicados en nuget.org (`LiteSpeedLinkVersion` en `Directory.Build.props`). Solo necesitan el SDK de .NET 11: sin bases de datos, certificados ni navegador.
 
 | Sample | Plantilla | Transporte | Muestra |
 |---|---|---|---|

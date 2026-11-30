@@ -34,8 +34,10 @@ public partial class ServiceHandlersGenerator
         var serviceHost = container.ContainerType;
         var model = container.SemanticModel;
 
+        // LoggerFactory (Microsoft.Extensions.Logging), no ILogger: desde .NET 11 las Abstractions vienen en el marco compartido y ILogger
+        // existe siempre, pero el codigo emitido crea la factoria y sus filtros.
         bool
-            isMsLoggerInstalled = compilation.GetTypeByMetadataName("Microsoft.Extensions.Logging.ILogger") != null,
+            isMsLoggerInstalled = compilation.GetTypeByMetadataName("Microsoft.Extensions.Logging.LoggerFactory") != null,
             isMsConsoleLoggerInstalled = compilation.GetTypeByMetadataName("Microsoft.Extensions.Logging.ConsoleLoggerExtensions") != null;
 
         // La disposability efectiva del contenedor la calcula el generador de DI: aqui ya no

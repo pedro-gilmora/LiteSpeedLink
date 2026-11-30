@@ -76,7 +76,11 @@ static class PartialHarness
             "SourceCrafter.DependencyInjection.Metadata", "MemoryPack.Core", "SourceCrafter.DependencyInjection.MsConfiguration.Metadata",
             "Microsoft.Extensions.Configuration", "Microsoft.Extensions.Configuration.Abstractions", "Microsoft.Extensions.Configuration.Binder",
             "Microsoft.Extensions.Configuration.Json", "Microsoft.Extensions.Configuration.FileExtensions", "Microsoft.Extensions.Primitives"])
-            refs.Add(MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")));
+        {
+            // Desde .NET 11 las Abstractions, Options y Primitives van en el marco compartido (ya referenciado arriba), no en la salida.
+            string path = Path.Combine(AppContext.BaseDirectory, name + ".dll");
+            if (File.Exists(path)) refs.Add(MetadataReference.CreateFromFile(path));
+        }
 
         return refs;
     });
@@ -116,7 +120,8 @@ static class PartialHarness
         var compilation = CSharpCompilation.Create(
             "Probe",
             trees,
-            [.. References.Value, .. references.Select(name => MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")))],
+            [.. References.Value, .. references.Select(name => Path.Combine(AppContext.BaseDirectory, name + ".dll")).Where(File.Exists)
+                .Select(path => MetadataReference.CreateFromFile(path))],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true));
 
         var driver = CSharpGeneratorDriver.Create([Generator.Value.AsSourceGenerator()], parseOptions: ParseOptions,

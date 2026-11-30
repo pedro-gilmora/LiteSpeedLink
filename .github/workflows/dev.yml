@@ -120,7 +120,7 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: 10.0.x
+        dotnet-version: 11.0.x
 
     - name: Test grain stores
       run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release --filter "FullyQualifiedName~LiteSpeedLink.Grains.Tests.Persistence"
@@ -148,7 +148,7 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: 10.0.x
+        dotnet-version: 11.0.x
 
     - name: Save GitHub Event Payload
       env:

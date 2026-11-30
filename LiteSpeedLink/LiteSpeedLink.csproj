@@ -2,7 +2,7 @@
 
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<PublishAot>true</PublishAot>
@@ -70,9 +70,9 @@
 	</ItemGroup>-->
 	
 	<ItemGroup>
-		<PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.12" />
-		<PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.9" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.9" />
+		<PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
 		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />

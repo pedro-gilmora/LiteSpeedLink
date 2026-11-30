@@ -7,7 +7,7 @@
 		hosting ni TLS) y P1 (un host, GrainTable) no debe arrastrarlos. Solo quien usa grains replicados (Replicas > 1) lo referencia.
 	-->
 	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<LangVersion>latest</LangVersion>
@@ -24,7 +24,7 @@
 			Logging.Console el generador no anade AddConsole: una factoria sin proveedores, que no escribe nada (como NullLoggerFactory).
 			Un paquete de libreria no debe escribir en la consola de la app; el host LSL no admite hoy un logger del contenedor.
 		-->
-		<PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
 		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" PrivateAssets="all" />
 		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
