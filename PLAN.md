@@ -1183,12 +1183,12 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - `SeedsAreReproducible`: misma semilla, mismo hash de traza.
   - Contrato del llamador (resumen de clase de `RaftNode`): drenaje en orden estado duro (persistir antes de `TakeMessages`) -> mensajes -> `TakeSnapshotToInstall` -> `TakeCommitted` (sin no-ops) -> `Compact` opcional, aplicacion sincrona dentro del drenaje; un llamador a la vez; reloj monotono; mismos `ElectionTimeoutMinMs`/`MaxDrift` en todos los votantes; encarnacion unica por arranque; un `Random` por nodo; numero impar de votantes >= 3 (`Replicas = 1` va por P1); hasta LocalLog nunca se construye con snapshot persistido.
   - Aplazado:
-    - Pista de rechazo por primer indice del termino en conflicto (`findConflictByTerm` de etcd); hoy retrocede de uno en uno sobre la cola.
+    - Pista de rechazo por primer indice del termino en conflicto (`findConflictByTerm` de etcd); hoy retrocede de uno en uno sobre la cola. Hecho en W1 (item 5): a los dos lados, un rechazo por termino en conflicto.
     - Limitar snapshots en vuelo (hoy se reenvian en cada latido hasta el ack). Debe entrar antes de P2b, con ~1024 particiones. Cerrado en P2b.
     - Limite de entries sin comprometer (cerrado en P2b: `MaxUncommittedEntries`) y pipelining (sigue abierto: stop-and-wait por par).
     - Contador de campana para PreVote, solo si hace falta (pre-votos duplicados del mismo termino; solo vivacidad).
     - P2c: aislar excepciones por particion; el `InvalidOperationException` de dos lideres no debe tumbar el host.
-    - Asignacion de `RaftMessage` (~20k objetos/s por host, aceptable); valorar un struct en P2c.
+    - Asignacion de `RaftMessage` (~20k objetos/s por host, aceptable); valorar un struct en P2c. Hecho en W1 (item 4): `RaftMessagePool` para Append y su respuesta.
 - [x] **P2b. Estado replicado de grains sobre Raft** (`SourceCrafter.LiteSpeedLink.Grains`, espacio `SourceCrafter.LiteSpeedLink.Replication`; plan `docs/superpowers/plans/2026-11-27-lsl-grains-p2b-replicated-state.md`). Un entry por clave y `Flush` (sello de tiempo de log, estado nuevo opcional y registros de llamadas); `PartitionState` comprometido con dedup por (cliente, clave), ack del cliente, expiracion por tiempo de log y snapshots cada `SnapshotEveryEntries`; `PartitionMachine` con admision (orden por par, huecos aparcados `GapWaitMs`, `Pending` ante duplicados en vuelo), publicacion solo con lease y en el termino de inicio del ticket y fencing por `ActivationEpoch`; `GrainClientSession` con seqs por clave, ack = min(prefijo recibido, watermark), buffer, repeticion y confirmacion. En Raft cierra dos aplazados de P2a: snapshots en vuelo limitados y `MaxUncommittedEntries` (sin pipelining).
   - Pruebas unitarias: `PartitionStateTest`, `PartitionMachineTest`, `GrainClientSessionTest` y las nuevas de Raft (`RaftReplicationTest`, `RaftElectionTest`). Grains.Tests: 165.
   - Simulacion (`Replication/Simulation/GrainSimulation`): compone `RaftSimulation` mediante `IRaftSimulationApp` (carga, pasos 3-5 del drenaje, eventos propios y vivacidad); P2a no cambia (mismos hashes de traza en 160 ejecuciones antes y despues). Una `PartitionMachine` por nodo conducida segun su contrato; 3 clientes en hosts que no caen, con la misma red (retardo, perdida, duplicados); 8 claves, ~30 % durables; handler determinista con estado (count, hash), ~2 % de fallos por hash(cliente, seq) y ~1 % mas por hash(count, cliente, seq), que dependen del estado (un fallo publicado antes del commit no casaria con el flujo); relojes con origenes hasta 1e9 ms aparte; en una de cada tres semillas `DedupRetentionMs = 5000` y huecos de inactividad mas largos. Invariantes tras cada evento:
@@ -1211,8 +1211,8 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Menores: el lider pendiente de la lectura por lease responde `Electing` con pista = si mismo (el cliente reintenta en el mismo nodo); `Debug.Assert` en vez de la rama inalcanzable de `_held`; `Retry` ante ClientAck invalido documentado (frontera de confianza); ClientAck en `KeyEntry` como delta varint `Seq - ClientAck` (>= 1, mismo formato 1, sin formato persistido aun); copias de `Read` comentadas (no fijar buffers de log compactados); prueba del cercado con `NotLeader(hint)`.
   - Decisiones: lider listo = `CanServeLeaseRead` (todo lo comprometido aplicado, activaciones desde bytes comprometidos); base de tiempo de los sellos = tiempo de log (`LastTimestamp`), no el reloj de cada lider; par desconocido parte del `ClientAck` y uno conocido nunca queda por debajo de el; un fallo del handler consume el seq; `Pending` para duplicados en vuelo; `Electing`/`NotLeader`/`Retry`/conexion perdida repiten todo, `Pending` solo su seq tras `RetryAfterMs`; el host confirma lo no confirmado dentro de `DedupRetentionMs / 4` de inactividad (spec 6.6).
   - Aplazado:
-    - P2c: un cliente que nunca hace ack hace crecer su lista de resultados hasta expirar (frontera de confianza).
-    - P2c: los canales por clave de `GrainClientSession` nunca se borran (continuidad de seq); acotarlos.
+    - P2c: un cliente que nunca hace ack hace crecer su lista de resultados hasta expirar (frontera de confianza). Hecho en W1 (item 3c): `MaxStoredOutcomes`.
+    - P2c: los canales por clave de `GrainClientSession` nunca se borran (continuidad de seq); acotarlos. Hecho en W1 (item 3b): registro magro con el ultimo seq.
     - P2c: un durable repetido tras expirar su registro responde Ok sin resultado; antes de que el cliente generado deserialice el resultado hace falta una senal distinguible (indicador `stored` en la admision o un estado propio).
     - Aparcados: busqueda lineal, y `ParkedAt` no se reinicia (tras grabar el predecesor, un hueco posterior puede expirar enseguida).
     - Los dos borrados de `_snapshotSentAt` (encarnacion nueva y puesta al dia) no tienen prueba propia (solo afectan a la latencia).
@@ -1253,9 +1253,9 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
     - Args en el host: prestados solo hasta que la tarea devuelta completa; la replica los copia una vez en la admision si la llamada se ejecutara (Execute o Parked), o en la cancelacion del llamador si aun no hubo admision. El handler puede sobrevivir a la tarea (cancelacion, fence, fallo, cierre); copiar solo en esas salidas no basta porque el handler ya tiene la memoria prestada. Prueba: `ArgsStayValidAfterEarlyCompletion`.
   - Aplazado:
     - Antes de publicar: pruebas del almacen en Linux/WSL y prueba de humo de NativeAOT en Linux (resolucion de `libc`).
-    - Activaciones sin desalojo por inactividad dentro de un termino.
+    - Activaciones sin desalojo por inactividad dentro de un termino. Hecho en W1 (item 3a): `ActivationIdleMs`.
     - `Faulted` traga en silencio las excepciones de sus suscriptores.
-    - Router: un cerrojo para todo, claves nunca borradas (ponytail); `Failover.Replayed` solo cuenta lo repetido al detectar el cambio. Hecho en P2c2: ventana de sospecha propia (`SuspectMs`) y plazos barridos por el timer (sin CTS por intento).
+    - Router: un cerrojo para todo, claves nunca borradas (ponytail; compactadas en W1, item 3b); `Failover.Replayed` solo cuenta lo repetido al detectar el cambio. Hecho en P2c2: ventana de sospecha propia (`SuspectMs`) y plazos barridos por el timer (sin CTS por intento).
     - Tope de reconstrucciones fijo (ponytail): backoff o cuarentena.
     - Un solo plazo vencido de una llamada cuenta como perdida del host (repeticion de todas sus particiones). Hecho en P2c2: repeticion por clave ante un plazo vencido; perdida del host solo con perdida de conexion.
     - Ticks en vacio: ~100k elementos de executor/s por host con 1024 particiones; ticks guiados por plazos (proximo heartbeat o timeout de eleccion). Hecho en W1 (item 1): `ReplicaTimers`, una cola de prioridad por host; en vacio, 3 hosts x 1024 particiones vivas pasan de ~220k a ~24k elementos de trabajo/s.
@@ -1467,6 +1467,28 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Lectura: todas las corridas de D/E cayeron en el modo rapido (13-44 ms: la llamada tras la muerte ya va al siguiente host; la variacion es la activacion y la lectura del estado en el siguiente). F: eleccion de Raft (1-2 s aleatorios), sin cambios. E Redis 1 llamada ya no depende de una perturbacion de un proceso: con 3 procesos y 45 iteraciones LSL gana con IC disjuntos.
       - Abierto: E Postgres 1 llamada sigue dentro del error (0,97x en media, 0,94x en mediana): los dos esperan el mismo commit sincrono y el margen propio de LSL (~0,1 ms) es del orden del ruido del fsync en WSL2. Sin relajar la durabilidad no se encontro mas margen. No Reset On Close: entender el estancamiento de ~48 ms antes de volver a probarlo. F: solo una eleccion adelantada (cambio de Raft) bajaria del timeout.
       - Artefactos: `files/bdn-parity/after-weakness`: `E-Redis`, `E-Postgres` (BDN, `--launches 3`) con sus `.log`, `failover.txt`, `failover-item1-lsl-placed.txt` y `failover-item1-lsl-f.txt` (tras 81f3e7f), `E-Postgres-noreset-48ms`, `E-Redis-pre-revert` y `diag/fast-current|fast-reset` (No Reset On Close con y sin); sondeos de Postgres en `files/pgprobe`.
+    - **W1 (debilidades sin tocar LSL; regla: cada cambio medido A/B y solo se queda si no empeora >3 % el tiempo ni sube los bytes):**
+      - 4bb145b ticks por plazos (`ReplicaTimers`): en vacio 3 hosts x 1024 particiones ~220k -> ~24,5k elementos/s; por llamada igual.
+      - 05cc8b3 campana priorizada al perder el host del lider (`LeaderUnreachable(now, rank)`: plazo = max(fin de stickiness, ahora) + rango x latido/2; seguridad y lease intactos, 3000 semillas P2a/P2b en verde con ~39k disparos): failover F ~1,48 s -> ~1,10 s.
+      - 5ac33a1 memoria acotada: desalojo por inactividad de activaciones replicadas (`ActivationIdleMs`, en la rueda de plazos), compactacion de claves ociosas del router y la sesion a un registro con el ultimo seq, tope de resultados guardados por (cliente, clave) (`MaxStoredOutcomes`; los descartados responden `Expired`). Sin cambio por llamada.
+      - dca0e14 asignacion replicada por llamada 4,7 -> 2,7 KB (`RaftMessagePool`, lectura con pool y un bloque por mensaje, tramas con prefijo reservado, `PooledMap` en vez de cajas async). BDN: Input 70,6 us 2,70 KB (antes 71,9 us 4,75 KB), Input x100 690 us 264 KB (797 us 445 KB). Hallado por la simulacion de 3000 semillas y corregido: un input fallido repetido tras expirar y recrearse por encima respondia Ok; ahora `Expired`.
+      - c4653f8 pista de rechazo por termino en conflicto (etcd `findConflictByTerm`): un lider depuesto con cola larga se pone al dia en un rechazo (antes 41 en la prueba).
+      - Item 6 (estancamiento de ~48 ms con No Reset On Close): causa = el lote de 99 sentencias pasa de una escritura de 8 KB de Npgsql y el proxy TCP de Docker Desktop hacia WSL2 suma Nagle + ACK retardado (~40 ms); ni el pool, ni hambre del pool de hilos, ni LSL. Con `Write Buffer Size >= 16 KB` desaparece, pero ni eso ni No Reset On Close pasan la regla (x100 +8 %/+17 %, sin ganancia en 1 llamada): no se queda nada.
+      - Matriz final W1 (misma configuracion; E con 3 procesos), LSL frente a Orleans:
+
+        | Escenario | 1 llamada | x100 |
+        |---|---|---|
+        | A 1 host | 52,7 / 59,3 us, 538 / 1528 B: WIN | 184,7 / 321,6 us, 61 / 153 KB: WIN |
+        | B 1 host mTLS | 56,8 / 72,1 us, 499 / 1920 B: WIN | 157,3 / 426,9 us: WIN |
+        | C 3 hosts | 54,6 / 77,3 us, 734 / 1891 B: WIN | 268,7 / 376,0 us: WIN |
+        | D 3 hosts mTLS | 66,0 / 96,8 us, 766 / 2399 B: WIN | 282,9 / 412,7 us: WIN |
+        | E Redis | 379,3 / 428,5 us, 2,37 / 5,72 KB: WIN | 1349,5 / 1812,4 us: WIN |
+        | E Postgres | corrida 1: 2387 / 2046 us LOSE; repeticion: 2007 / 2159 us WIN (bytes 4,3 / 10,8 KB) | 4866 / 10 021 us: WIN |
+        | F (R = 3, sin almacen) | Durable 124,9 us 2,84 KB frente a Orleans E 428,5 (Redis) / 2046-2159 (Postgres): WIN | 824,6 us frente a 1812 / 10 021: WIN |
+
+        Failover (mediana de 5): D 22 ms, E Redis 26 ms, E Postgres 36 ms, F 1104 ms; Orleans por defecto 14 156 / 14 184 / 14 195 ms, afinado 2073 / 2070 / 2059 ms: WIN en todo.
+      - Abierto tras W1: E Postgres 1 llamada es bimodal entre corridas (pierde en una, gana en otra): el commit sincrono de Postgres en WSL2 domina y LSL anade un salto por la cola de lotes del almacen incluso con una sola escritura. Siguiente: escribir en linea cuando no hay lote en curso (sin salto), medido A/B intercalado con mas procesos.
+      - Artefactos: `files/bdn-parity/w1/<item>` (sondeos A/B, BDN, simulaciones) y `files/bdn-parity/w1/final`.
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.

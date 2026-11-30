@@ -536,7 +536,18 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   one incarnation per run, at `Start`, shared by every replica first created in that run; any re-creation of a partition's
   replica (rebuild after a fault) takes a new one, so a fresh empty log never reuses the echo of the replica it replaces.
 - **Coalescing:** messages to the same peer from every partition and unit are batched into one transport frame per host cycle:
-  `[count varint]([unit varint][partition varint][message])*`.
+  `[count varint]([unit varint][partition varint][message])*`. Appends and their responses come from a host-wide message pool:
+  the pump returns sent ones once serialized, a replica returns received ones after its step, and the frame is written behind
+  a reserved count prefix; the per-peer send queue copies each frame into a delivered array of the same length when it has one.
+  A receiver copies a multi-entry message's data into one block (never a slice of the frame, which would pin it in the log).
+- **Log repair:** a rejected Append answers the follower's last index that can match the leader (the largest index <= the
+  rejected prev whose term is <= the leader's prev term, etcd's `findConflictByTerm`) with its term there; the leader probes from
+  its own last index with a term <= that one. A deposed leader with a long suffix of another term catches up in one rejection,
+  not one per entry. The hint never drops below the confirmed match, so a lower hint still means a lost log.
+- **Leader-host loss:** when the transport sees the connection to a host drop, every follower whose leader is that host moves
+  its election deadline to `max(end of stickiness, now) + rank x HeartbeatIntervalMs / 2` (`rank` = its order among the
+  remaining voters), if earlier. Only *when* changes: stickiness, CheckQuorum and the lease (6.3) are untouched, a stale notice is
+  undone by the next heartbeat, and PreVote stops a campaign against a live leader. Failover F: ~1.5 s -> ~1.1 s (W1).
 - **Isolation:** an exception inside a replica's executor discards that replica and rebuilds it as a learner (new incarnation,
   empty log); other partitions are unaffected. Rebuild budget: at most 3 per partition per 10 s; past that the partition is
   dead on that host until the host restarts (calls answer `Electing(ElectionTimeoutMinMs)`, its messages are dropped and
@@ -550,9 +561,9 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
 - **Client router:** the same placement function; a cached leader per partition. Per status:
   - `NotLeader(hint)`: switch to the hint; `NotLeader(0)`: the next replica in rank order.
   - `Electing(RetryAfterMs, hint)`: switch to the hint (if any) and wait `RetryAfterMs`. The values: a replica with no known
-    leader answers `Electing(HeartbeatIntervalMs, 0)` (an election can end at any moment; waiting `ElectionTimeoutMinMs` added
-    up to that much to a failover); a new leader not yet ready, and a re-elected leader's fence, answer
-    `Electing(HeartbeatIntervalMs, self)`; a dead or faulted replica answers `Electing(ElectionTimeoutMinMs, 0)`.
+    leader answers `Electing(HeartbeatIntervalMs / 4, 0)` (an election can end at any moment; waiting `ElectionTimeoutMinMs`, or
+    a whole heartbeat, added up to that much to a failover); a new leader not yet ready, and a re-elected leader's fence, answer
+    `Electing(HeartbeatIntervalMs / 4, self)`; a dead or faulted replica answers `Electing(ElectionTimeoutMinMs, 0)`.
   - `Pending`: resend that seq only, after `RetryAfterMs`.
   - `Retry`: full replay of the key to the same target.
   - `Failed` surfaces as `GrainCallException` (UTF-8 message); `Expired` as `GrainResultExpiredException`.
@@ -562,7 +573,7 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
     the host **suspect** for `SuspectMs` (2000 ms, the default `ElectionTimeoutMaxMs`: followers stop naming a dead leader by
     the time their election timer fires, so a stale hint cannot outlive the window) or until it answers. A suspect host is not
     chosen, and a hint naming it counts as "leader unknown": an `Electing` one waits its `RetryAfterMs` as usual, and a
-    `NotLeader` one holds the key like `Electing` with no leader, for `SuspectHintHoldMs` (200 ms, never past the end of the
+    `NotLeader` one holds the key like `Electing` with no leader, for `SuspectHintHoldMs` (50 ms, never past the end of the
     suspicion), instead of a replay per `RedirectBackoffMs`. A live leader whose connection dropped once is used again within
     `SuspectMs` + `RedirectBackoffMs`.
   - After a full round of the partition's replicas without progress it waits `RedirectBackoffMs` before the next attempt.
