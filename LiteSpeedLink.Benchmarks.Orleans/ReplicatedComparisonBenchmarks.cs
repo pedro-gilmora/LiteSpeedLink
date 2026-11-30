@@ -168,15 +168,22 @@ public sealed class LslGrainsCluster : IAsyncDisposable
     readonly List<TcpListener> _listeners = [];
     GrainsClient? _grains;
 
-    LslGrainsCluster() => Directory.CreateDirectory(_root);
+    LslGrainsCluster(bool handoff)
+    {
+        _handoff = handoff;
+        Directory.CreateDirectory(_root);
+    }
+
+    // Con handoff, parar un host pasa antes su liderazgo (spec 6.8); sin el (por defecto), parar es una caida para el cluster.
+    readonly bool _handoff;
 
     public ReplicatedBenchHost?[] Hosts { get; } = new ReplicatedBenchHost?[HostCount];
 
     public LslReplicatedRemote Link { get; private set; } = null!;
 
-    public static LslGrainsCluster Start()
+    public static LslGrainsCluster Start(bool handoff = false)
     {
-        var cluster = new LslGrainsCluster();
+        var cluster = new LslGrainsCluster(handoff);
         try
         {
             for (int i = 0; i < HostCount; i++) cluster.StartHost(i);
@@ -200,6 +207,7 @@ public sealed class LslGrainsCluster : IAsyncDisposable
         Hosts[i] = ReplicatedBenchHost.Last;
     }
 
+    // Sin handoff (Start por defecto) el host cae sin traspaso, como un proceso muerto; con Start(handoff: true), parada planificada.
     public async Task KillAsync(int i)
     {
         await Hosts[i]!.StopGrainsAsync();
@@ -211,6 +219,7 @@ public sealed class LslGrainsCluster : IAsyncDisposable
         Epoch = 1,
         Self = self,
         StatePath = self is int i ? Path.Combine(_root, $"host-{i}.state") : null,
+        HandoffTimeoutMs = _handoff ? new GrainsOptions().HandoffTimeoutMs : 0,
         Hosts = [.. Enumerable.Range(0, HostCount).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}" })],
     };
 

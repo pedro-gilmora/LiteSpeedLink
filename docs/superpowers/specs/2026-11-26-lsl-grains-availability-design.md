@@ -298,6 +298,34 @@ If the leader crashes mid-transfer, this falls back to a normal election plus cl
 lost and nothing is replayed. The pause is about one round trip, since committed state is already on the target. Partitions are
 moved in batches. Most real downtime is planned, which is why this matters most.
 
+As implemented (P3a):
+- **Trigger.** Disposing a host's `GrainsNode` hands off first, then stops; the generated `StopGrainsAsync` gets it unchanged. The
+  whole step is bounded by `GrainsOptions.HandoffTimeoutMs` (5000; 0 = no handoff, a stop is then a crash for the cluster).
+  Partitions move `GrainsHostOptions.HandoffBatch` (64) at a time.
+- **Target.** The follower with the highest match that is not `Recovering`, scanning from a start rotated by partition, so one host
+  does not receive every leadership. With no such follower the partition is not handed off and stops as before.
+- **Partition.** From the start of the handoff, new calls and calls waiting for a sequence gap answer `Electing(RetryAfterMs =
+  HeartbeatIntervalMs / 4, hint = target)` without being admitted. Calls already admitted run, commit and publish under the lease
+  as usual. Once nothing of the partition is unsettled (no call open, nothing staged, held or proposed but unapplied), it asks the
+  node for the transfer.
+- **Raft.** `TransferLeadership` drops the lease at once and does not extend it while transferring; `Propose` refuses. When the
+  target's match reaches the last index, the leader sends `TimeoutNow` once (term, `TransferFrom`, round). The target campaigns at
+  once in the next term, without PreVote, and its votes carry `TransferFrom` and that round. A transfer vote bypasses a voter's
+  stickiness only if `TransferFrom` is the leader that voter follows, in the term right after its own, and the voter has seen no
+  round of that leader later than the `TimeoutNow` round plus `ElectionTimeoutMinMs` worth of heartbeats. A delayed transfer vote
+  therefore never overrides a newer leader.
+- **Abort.** If the leader has not stepped down `ElectionTimeoutMinMs` after the start (target dead, `TimeoutNow` lost), it aborts
+  and stays leader; its lease returns only with rounds after the transfer's window, the same bound the voters' bypass uses, so a
+  late transfer vote can never meet a leader that holds a lease.
+- **Client.** An `Electing` reply whose hint names another host is sent only by a leader handing off; the router follows it at once
+  and clears that host's suspicion (it is alive: the leader just replicated to it). After a connection loss the client also probes
+  the host (an empty `Deliver`, each attempt bounded by the suspect window) and clears the replicated routers' suspicion as soon as it
+  answers, so a host that comes back from a rolling restart is trusted again before anyone calls it. Placed calls still trust only a
+  real reply.
+- **Measured** (3 hosts on loopback, mTLS, default Raft options): the client-visible pause when the leader's host stops is 32 ms
+  median (max 46) with handoff, against 1066 ms (max 1076) for a crash of the same host. A rolling restart of all three hosts under
+  4 concurrent durable loops loses and duplicates nothing, and its longest call stays below the election timeout.
+
 ### 6.9 Streams (subscriptions)
 
 - A `[GrainKey]` stream is a **subscription to the key's event log**. It does not hold the key's turn; operations append events

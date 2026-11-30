@@ -77,6 +77,12 @@ if (args.Length > 0 && args[0] == "--failover")
     return 0;
 }
 
+if (args.Length > 0 && args[0] == "--handoff")
+{
+    await FailoverScenario.RunHandoffAsync(args.Length > 1 ? int.Parse(args[1]) : 5);
+    return 0;
+}
+
 int launchesAt = Array.IndexOf(args, "--launches");
 int launches = launchesAt >= 0 ? int.Parse(args[launchesAt + 1]) : 1;
 var rest = args.Where((a, i) => a != "--fast" && (launchesAt < 0 || (i != launchesAt && i != launchesAt + 1))).ToArray();

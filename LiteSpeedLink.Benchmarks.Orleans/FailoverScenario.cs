@@ -61,15 +61,34 @@ public static partial class FailoverScenario
             + $"Orleans tuned {Median(tuned):F0} ms [{string.Join(", ", tuned.Select(v => v.ToString("F0")))}]");
     }
 
+    /// <summary>
+    /// Parada planificada (<c>--handoff [runs]</c>): lo mismo que el failover de LSL, pero el host lider se para con handoff (spec 6.8) en
+    /// vez de caer. Se intercala con caidas (<c>--failover</c> sin handoff) en el mismo proceso para comparar en las mismas condiciones.
+    /// </summary>
+    public static async Task RunHandoffAsync(int runs)
+    {
+        var planned = new List<double>();
+        var crash = new List<double>();
+        for (int run = 0; run < runs; run++)
+        {
+            planned.Add(await LslOnceAsync(handoff: true));
+            crash.Add(await LslOnceAsync(handoff: false));
+            Console.WriteLine($"run {run + 1}: handoff {planned[^1]:F1} ms, crash {crash[^1]:F0} ms");
+        }
+
+        Console.WriteLine($"Median of {runs}: handoff {Median(planned):F1} ms (max {planned.Max():F1}) [{string.Join(", ", planned.Select(v => v.ToString("F1")))}], "
+            + $"crash {Median(crash):F0} ms (max {crash.Max():F0}) [{string.Join(", ", crash.Select(v => v.ToString("F0")))}]");
+    }
+
     internal static double Median(List<double> values)
     {
         var sorted = values.Order().ToList();
         return sorted.Count % 2 == 1 ? sorted[sorted.Count / 2] : (sorted[sorted.Count / 2 - 1] + sorted[sorted.Count / 2]) / 2;
     }
 
-    static async Task<double> LslOnceAsync()
+    static async Task<double> LslOnceAsync(bool handoff = false)
     {
-        await using var cluster = LslGrainsCluster.Start();
+        await using var cluster = LslGrainsCluster.Start(handoff);
         var probe = cluster.Link.FailoverProbe;
         await probe.AddAndGetAsync(0, 1);
 
