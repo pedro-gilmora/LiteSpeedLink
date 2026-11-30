@@ -40,7 +40,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         }
     }
 
-    public TOut? Get<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public TOut? Get<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -57,7 +57,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         return MemoryRpc.Call(op, WriteOp, ReadValue<TOut>, this, _timeout, token);
     }
 
-    public bool Send<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    public bool Send<TIn>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -95,7 +95,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         return true;
     }
 
-    public IEnumerable<TOut> Enumerate<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IEnumerable<TOut> Enumerate<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -111,7 +111,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         return OpenStream<TOut, long>(op, WriteOp, token).ToBlockingEnumerable(token);
     }
 
-    public ValueTask<TOut?> GetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public ValueTask<TOut?> GetAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -123,7 +123,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
          [CallerMemberName] string name = "") => MemoryRpc.CallAsync(op, WriteOp, ReadValue<TOut>, this, _timeout, token);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    public async ValueTask SendAsync<TIn>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -139,7 +139,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         => 
         await MemoryRpc.CallAsync(op, WriteOp, ReadValue<byte>, this, _timeout, token).ConfigureAwait(false);
 
-    public IAsyncEnumerable<TOut> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IAsyncEnumerable<TOut> EnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op,
          TIn payload,
          CancellationToken token = default,
@@ -148,7 +148,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         OpenStream<TOut, TIn>((op, payload), token);
 
     /// <summary>Como <see cref="EnumerateAsync{TIn, TOut}(long, TIn, CancellationToken, string)"/> con el watchdog fijado por el contrato ([Stream(IdleTimeoutMs)]).</summary>
-    public IAsyncEnumerable<TOut> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IAsyncEnumerable<TOut> EnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, int idleTimeoutMs, CancellationToken token = default) =>
         new StreamEnumerable<TOut, (long op, TIn payload)>(this, (op, payload), WriteRequest, token, idleTimeoutMs);
 
@@ -169,7 +169,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
     /// (excepcion, <c>Failed</c>, <c>NotFound</c>) o el watchdog de inactividad (<c>_timeout</c> sin items, rearmado por
     /// cada lote) terminan el enumerable con error; cancelar o abandonar la enumeracion detiene al productor del host.
     /// </summary>
-    private IAsyncEnumerable<TOut> OpenStream<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    private IAsyncEnumerable<TOut> OpenStream<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut, TIn>
         ((long op, TIn payload) request, CancellationToken token) =>
         OpenStream<TOut, (long op, TIn payload)>(request, WriteRequest, token);
 
@@ -217,7 +217,7 @@ public sealed class MemoryConnection(string contextId, int timeout = 5000, Syste
         Deserialize<TOut>(item)!;
 
     /// <summary>Escribe <c>[opId][cuerpo]</c> directamente en el nodo de memoria compartida.</summary>
-    private static void WriteRequest<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(IBufferWriter<byte> writer, (long op, TIn payload) state)
+    private static void WriteRequest<TIn>(IBufferWriter<byte> writer, (long op, TIn payload) state)
     {
         Framing.WriteOpId(writer.GetSpan(Framing.OpIdSize), state.op);
         writer.Advance(Framing.OpIdSize);

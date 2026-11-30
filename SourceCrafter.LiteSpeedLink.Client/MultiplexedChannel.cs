@@ -81,7 +81,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<TOut?> GetAsync<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var channel = this;
@@ -133,7 +133,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    public async ValueTask SendAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var channel = this;
 
@@ -154,7 +154,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<Response> UnaryAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    private async ValueTask<Response> UnaryAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var sink = _sinks.TryTake(out var pooled) ? pooled : new();
 
@@ -304,7 +304,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     public IAsyncEnumerable<TOut?> EnumerateAsync<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(long op, TIn? payload, bool hasPayload, CancellationToken token)
         => new StreamEnumerable<TIn, TOut>(this, op, payload, hasPayload, token);
 
@@ -313,7 +313,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     /// <see cref="StreamEnumerator{TIn, TOut}"/> del pool. Perezoso como el iterador: la peticion sale en el primer <c>MoveNextAsync</c>.
     /// </summary>
     private sealed class StreamEnumerable<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(
         MultiplexedChannel channel, long op, TIn? payload, bool hasPayload, CancellationToken token)
         : IAsyncEnumerable<TOut?>
@@ -328,7 +328,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     /// </summary>
     // ponytail: usar el enumerador tras DisposeAsync toca la enumeracion que lo reutilice; await foreach nunca lo hace.
     private sealed class StreamEnumerator<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut> : IAsyncEnumerator<TOut?>
     {
         private static readonly ConcurrentBag<StreamEnumerator<TIn, TOut>> s_pool = [];
@@ -514,7 +514,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> SendRequestAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(
+    private async ValueTask<int> SendRequestAsync<TIn>(
         long op, TIn? payload, bool hasPayload, object sink, CancellationToken token)
     {
         // Nada enviado todavia: con la conexion cerrada o retirada se reintenta en otra (UnprocessedRequestException).

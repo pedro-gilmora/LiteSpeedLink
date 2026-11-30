@@ -128,7 +128,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
         }
     }
 
-    public async ValueTask<TOut?> GetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public async ValueTask<TOut?> GetAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         if (_mux.Length > 0) return await (await GetMuxAsync(token).ConfigureAwait(false)).GetAsync<TIn, TOut>(op, payload, true, token).ConfigureAwait(false);
@@ -144,7 +144,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
         return await call.ReadValueAsync<TOut>(token).ConfigureAwait(false);
     }
 
-    public async ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    public async ValueTask SendAsync<TIn>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         if (_mux.Length > 0) { await (await GetMuxAsync(token).ConfigureAwait(false)).SendAsync(op, payload, true, token).ConfigureAwait(false); return; }
@@ -172,7 +172,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
     }
 
     // Streams por el pool como las unarias; los largos o suscripciones van por Dedicated ([DedicatedStream]) para evitar HOL.
-    public IAsyncEnumerable<TOut?> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IAsyncEnumerable<TOut?> EnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
         => EnumerateCoreAsync<TIn, TOut>(op, payload, true, token);
 
@@ -180,7 +180,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
         (long op, CancellationToken token = default, [CallerMemberName] string name = "")
         => EnumerateCoreAsync<byte, TOut>(op, default, false, token);
 
-    private IAsyncEnumerable<TOut?> EnumerateCoreAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private IAsyncEnumerable<TOut?> EnumerateCoreAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         if (_mux.Length == 0) return EnumerateDedicatedAsync<TIn, TOut>(op, payload, hasPayload, token);
@@ -190,7 +190,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
             : MuxThenEnumerateAsync<TIn, TOut>(mux, op, payload, hasPayload, token);
     }
 
-    private static async IAsyncEnumerable<TOut?> MuxThenEnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private static async IAsyncEnumerable<TOut?> MuxThenEnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (Task<MultiplexedChannel> mux, long op, TIn? payload, bool hasPayload, [EnumeratorCancellation] CancellationToken token)
     {
         var channel = await mux.WaitAsync(token).ConfigureAwait(false);
@@ -198,7 +198,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
             yield return item;
     }
 
-    private async IAsyncEnumerable<TOut?> EnumerateDedicatedAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private async IAsyncEnumerable<TOut?> EnumerateDedicatedAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn? payload, bool hasPayload, [EnumeratorCancellation] CancellationToken token)
     {
         await using var call = await StartAsync(op, payload, hasPayload, token).ConfigureAwait(false);
@@ -207,7 +207,7 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
             yield return item;
     }
 
-    private async ValueTask<Call> StartAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    private async ValueTask<Call> StartAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var stream = await OpenStreamAsync(token).ConfigureAwait(false);
 

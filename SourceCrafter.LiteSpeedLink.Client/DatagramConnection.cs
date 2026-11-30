@@ -83,7 +83,7 @@ public sealed class UdpConnection(EndPoint endpoint) : IDisposable, IAsyncConnec
         }
     }
 
-    public async ValueTask<TOut?> GetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public async ValueTask<TOut?> GetAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         var (id, responses) = await SendRequestAsync(op, payload, true, token).ConfigureAwait(false);
@@ -99,7 +99,7 @@ public sealed class UdpConnection(EndPoint endpoint) : IDisposable, IAsyncConnec
         finally { _pending.TryRemove(id, out _); }
     }
 
-    public async ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    public async ValueTask SendAsync<TIn>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         var (id, responses) = await SendRequestAsync(op, payload, true, token).ConfigureAwait(false);
@@ -126,7 +126,7 @@ public sealed class UdpConnection(EndPoint endpoint) : IDisposable, IAsyncConnec
         finally { _pending.TryRemove(id, out _); }
     }
 
-    public IAsyncEnumerable<TOut?> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IAsyncEnumerable<TOut?> EnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "") =>
         EnumerateCoreAsync<TIn, TOut>(op, payload, true, token);
 
@@ -134,7 +134,7 @@ public sealed class UdpConnection(EndPoint endpoint) : IDisposable, IAsyncConnec
         (long op, CancellationToken token = default, [CallerMemberName] string name = "") =>
         EnumerateCoreAsync<byte, TOut>(op, default, false, token);
 
-    private async IAsyncEnumerable<TOut?> EnumerateCoreAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private async IAsyncEnumerable<TOut?> EnumerateCoreAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn? payload, bool hasPayload, [EnumeratorCancellation] CancellationToken token)
     {
         var (id, responses) = await SendRequestAsync(op, payload, hasPayload, token).ConfigureAwait(false);
@@ -182,7 +182,7 @@ public sealed class UdpConnection(EndPoint endpoint) : IDisposable, IAsyncConnec
         }
     }
 
-    private async ValueTask<(int, Channel<byte[]>)> SendRequestAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    private async ValueTask<(int, Channel<byte[]>)> SendRequestAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         TryInitialize();
 

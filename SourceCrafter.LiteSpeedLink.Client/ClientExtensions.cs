@@ -57,19 +57,19 @@ public static partial class ClientExtensions
         return true;
     }
 
-    public static bool Send<[DynamicallyAccessedMembers(All)] TIn>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static bool Send<TIn>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         c.SendAsync(op, payload, token, name).AsTask().GetAwaiter().GetResult();
         return true;
     }
 
-    public static TOut? Get<[DynamicallyAccessedMembers(All)] TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static TOut? Get<TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.GetAsync<TIn, TOut>(op, payload, token, name).AsTask().GetAwaiter().GetResult();
 
     public static TOut? Get<[DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.GetAsync<TOut>(op, token, name).AsTask().GetAwaiter().GetResult();
 
-    public static IEnumerable<TOut?> Enumerate<[DynamicallyAccessedMembers(All)] TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static IEnumerable<TOut?> Enumerate<TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.EnumerateAsync<TIn, TOut>(op, payload, token, name).ToBlockingEnumerable(token);
 
     public static IEnumerable<TOut?> Enumerate<[DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, CancellationToken token = default, [CallerMemberName] string name = "")

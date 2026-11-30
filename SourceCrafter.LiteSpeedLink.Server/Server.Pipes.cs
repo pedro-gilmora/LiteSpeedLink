@@ -508,7 +508,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     // ponytail: umbral fijo; los items de stream se agrupan hasta 32 KB o hasta que corre el flush diferido.
     private const int EagerFlushBytes = 32 * 1024;
 
-    public ValueTask<ResponseStatus> WriteAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public ValueTask<ResponseStatus> WriteAsync<T>(
         int correlationId, ResponseStatus status, T? body, CancellationToken token, bool deferFlush = false)
     {
         // Respuesta final de un handler asincrono (fuera del lote del lector) con otras peticiones en curso: su flush se difiere y un unico
@@ -555,7 +555,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     /// <c>false</c> si la cola ya pasa de <see cref="EagerFlushBytes"/> (la respuesta espera el candado, y este al pipe, como antes: la cola
     /// no crece sin limite con el pipe lleno) o si la trama sola pasa de ese tamano (ver <see cref="BoundedFrame"/>).
     /// </summary>
-    private bool TryEnqueue<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(int correlationId, ResponseStatus status, T? body)
+    private bool TryEnqueue<T>(int correlationId, ResponseStatus status, T? body)
     {
         Debug.Assert(correlated, "Unframed responses (dedicated QUIC) never batch.");
 
@@ -726,7 +726,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     /// </summary>
     private bool Unframed(ResponseStatus status, bool deferFlush) => !correlated && status is ResponseStatus.Success && !deferFlush;
 
-    private void WriteFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(int correlationId, ResponseStatus status, T? body, bool unframed)
+    private void WriteFrame<T>(int correlationId, ResponseStatus status, T? body, bool unframed)
     {
         IBufferWriter<byte> target = writer;
 
@@ -757,7 +757,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<ResponseStatus> WriteSlowAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    private async ValueTask<ResponseStatus> WriteSlowAsync<T>(
         int correlationId, ResponseStatus status, T? body, CancellationToken token, bool deferFlush, bool batched = false)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
@@ -1133,7 +1133,7 @@ public sealed class RequestContext
     public TOut? Get<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>() => Deserialize<TOut>(_body.Span);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ValueTask<ResponseStatus> ReturnAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(TOut? payload)
+    public ValueTask<ResponseStatus> ReturnAsync<TOut>(TOut? payload)
     {
         Complete();
         return _responses.WriteAsync(_correlationId, ResponseStatus.Success, payload, _token);
@@ -1149,7 +1149,7 @@ public sealed class RequestContext
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ValueTask<ResponseStatus> YieldAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(TData item) =>
+    public ValueTask<ResponseStatus> YieldAsync<TData>(TData item) =>
         _responses.WriteAsync(_correlationId, ResponseStatus.Success, item, _token, deferFlush: true);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1177,19 +1177,19 @@ public sealed class RequestContext
         return _responses.WriteAsync(_correlationId, ResponseStatus.Failed, reason, _token);
     }
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IAsyncEnumerable<TData>> value) => EnumerateAsync(value());
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IAsyncEnumerable<TData>> value) => EnumerateAsync(value());
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IEnumerable<TData>> value) => EnumerateAsync(value());
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IEnumerable<TData>> value) => EnumerateAsync(value());
 
     /// <summary>Estudio #1: lo que emite el host generado; la secuencia llega directa, sin clausura. Lote por defecto.</summary>
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IAsyncEnumerable<TData> value)
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(IAsyncEnumerable<TData> value)
         => EnumerateAsync<TData, DefaultBatched>(value);
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IEnumerable<TData> value)
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(IEnumerable<TData> value)
         => EnumerateAsync<TData, DefaultBatched>(value);
 
     /// <summary>Politica fijada en el contrato (<c>[Stream(Batch, MaxDelayMs)]</c>): el host generado emite <typeparamref name="TPolicy"/> y el JIT la pliega.</summary>
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(IAsyncEnumerable<TData> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData, TPolicy>(IAsyncEnumerable<TData> value)
         where TPolicy : struct, IStreamPolicy
     {
         var token = _responses.BeginStream(_correlationId, _token, out var stream);
@@ -1232,7 +1232,7 @@ public sealed class RequestContext
         }
     }
 
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(IEnumerable<TData> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData, TPolicy>(IEnumerable<TData> value)
         where TPolicy : struct, IStreamPolicy
     {
         var token = _responses.BeginStream(_correlationId, _token, out var stream);
@@ -1288,7 +1288,7 @@ public sealed class RequestContext
 
     private const int BatchFlushBytes = 32 * 1024;
 
-    private ValueTask<ResponseStatus> AddToBatchAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(TData item)
+    private ValueTask<ResponseStatus> AddToBatchAsync<TData, TPolicy>(TData item)
         where TPolicy : struct, IStreamPolicy
     {
         var w = _batch ??= _batches.TryTake(out var pooled) ? pooled : new(BatchFlushBytes);

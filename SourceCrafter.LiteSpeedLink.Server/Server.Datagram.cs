@@ -142,7 +142,7 @@ public sealed class UdpRequestContext
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TOut? Get<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>() => Deserialize<TOut>(_body.Span);
 
-    public ValueTask<ResponseStatus> ReturnAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(TOut? payload)
+    public ValueTask<ResponseStatus> ReturnAsync<TOut>(TOut? payload)
     {
         Complete();
         return SendAsync(ResponseStatus.Success, payload, true);
@@ -157,7 +157,7 @@ public sealed class UdpRequestContext
         return FlushAsync(writer, ResponseStatus.Success);
     }
 
-    public ValueTask<ResponseStatus> YieldAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(TData item) =>
+    public ValueTask<ResponseStatus> YieldAsync<TData>(TData item) =>
         SendAsync(ResponseStatus.Success, item, true, _seq++);
 
     public ValueTask<ResponseStatus> EndStreamingAsync()
@@ -180,7 +180,7 @@ public sealed class UdpRequestContext
         return SendAsync(ResponseStatus.Failed, reason, true);
     }
 
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IAsyncEnumerable<TData>> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IAsyncEnumerable<TData>> value)
     {
         await foreach (var item in value().WithCancellation(_token).ConfigureAwait(false))
             if (await YieldAsync(item).ConfigureAwait(false) is ResponseStatus.TooLarge) return ResponseStatus.TooLarge;
@@ -188,7 +188,7 @@ public sealed class UdpRequestContext
         return await EndStreamingAsync().ConfigureAwait(false);
     }
 
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IEnumerable<TData>> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IEnumerable<TData>> value)
     {
         foreach (var item in value())
             if (await YieldAsync(item).ConfigureAwait(false) is ResponseStatus.TooLarge) return ResponseStatus.TooLarge;
@@ -196,7 +196,7 @@ public sealed class UdpRequestContext
         return await EndStreamingAsync().ConfigureAwait(false);
     }
 
-    private ValueTask<ResponseStatus> SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(ResponseStatus status, T? body, bool hasBody, int seq = -1)
+    private ValueTask<ResponseStatus> SendAsync<T>(ResponseStatus status, T? body, bool hasBody, int seq = -1)
     {
         var writer = Header(status, seq);
         if (hasBody) Serialize(writer, body);

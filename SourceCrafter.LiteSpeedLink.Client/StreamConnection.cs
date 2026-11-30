@@ -154,7 +154,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     }
 
     // Canal ya conectado: se devuelve la llamada del canal sin maquina de estados propia (como EnumerateAsync).
-    public ValueTask<TOut?> GetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public ValueTask<TOut?> GetAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "") =>
         Volatile.Read(ref _channel) is { IsUsable: true } channel
             ? channel.GetAsync<TIn, TOut>(op, payload, true, token)
@@ -171,7 +171,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             ? channel.GetRawAsync(op, state, write, read, token)
             : ConnectThenGetRawAsync(op, state, write, read, token);
 
-    public ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>
+    public ValueTask SendAsync<TIn>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "") =>
         Volatile.Read(ref _channel) is { IsUsable: true } channel
             ? channel.SendAsync(op, payload, true, token)
@@ -183,17 +183,17 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             : ConnectThenSendAsync<byte>(op, default, false, token);
 
     // Solo antes de conectar (una vez por conexion).
-    private async ValueTask<TOut?> ConnectThenGetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private async ValueTask<TOut?> ConnectThenGetAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn? payload, bool hasPayload, CancellationToken token) =>
         await (await GetChannelAsync(token).ConfigureAwait(false)).GetAsync<TIn, TOut>(op, payload, hasPayload, token).ConfigureAwait(false);
 
     private async ValueTask<TOut> ConnectThenGetRawAsync<TState, TOut>(long op, TState state, Action<IBufferWriter<byte>, TState> write, RawReader<TOut> read, CancellationToken token) =>
         await (await GetChannelAsync(token).ConfigureAwait(false)).GetRawAsync(op, state, write, read, token).ConfigureAwait(false);
 
-    private async ValueTask ConnectThenSendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token) =>
+    private async ValueTask ConnectThenSendAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token) =>
         await (await GetChannelAsync(token).ConfigureAwait(false)).SendAsync(op, payload, hasPayload, token).ConfigureAwait(false);
 
-    public IAsyncEnumerable<TOut?> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    public IAsyncEnumerable<TOut?> EnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "") =>
         Volatile.Read(ref _channel) is { IsUsable: true } channel
             ? channel.EnumerateAsync<TIn, TOut>(op, payload, true, token)
@@ -206,7 +206,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             : ConnectThenEnumerateAsync<byte, TOut>(op, default, false, token);
 
     /// <summary>Solo antes de conectar (una vez por conexion): despues el canal se devuelve directo, sin iterador intermedio.</summary>
-    private async IAsyncEnumerable<TOut?> ConnectThenEnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
+    private async IAsyncEnumerable<TOut?> ConnectThenEnumerateAsync<TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>
         (long op, TIn? payload, bool hasPayload, [EnumeratorCancellation] CancellationToken token)
     {
         var channel = await GetChannelAsync(token).ConfigureAwait(false);
