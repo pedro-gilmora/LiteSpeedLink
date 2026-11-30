@@ -293,7 +293,19 @@ public static class OrleansSilos
 
 // ---------- LiteSpeedLink: contratos replicados, grains, host y cliente generados ----------
 
-[Grain(Replicas = 3)]
+// Durabilidad de las unidades del banco, fijada en compilacion como en una app: dotnet build -p:BenchDurability=Memory|LocalLog|LocalLogSync.
+static class BenchDurability
+{
+#if BENCH_DURABILITY_MEMORY
+    public const GrainDurability Value = GrainDurability.Memory;
+#elif BENCH_DURABILITY_LOCALLOGSYNC
+    public const GrainDurability Value = GrainDurability.LocalLogSync;
+#else
+    public const GrainDurability Value = GrainDurability.LocalLog;
+#endif
+}
+
+[Grain(Replicas = 3, Durability = BenchDurability.Value)]
 public interface IReplicatedBench : IServiceUnit
 {
     ValueTask Add([GrainKey] long id, int n);
@@ -302,7 +314,7 @@ public interface IReplicatedBench : IServiceUnit
 }
 
 /// <summary>Sonda del failover: una sola particion, asi que su lider es el host con <c>LedPartitions == 1</c>.</summary>
-[Grain(Replicas = 3, Partitions = 1)]
+[Grain(Replicas = 3, Partitions = 1, Durability = BenchDurability.Value)]
 public interface IFailoverProbe : IServiceUnit
 {
     ValueTask Add([GrainKey] long id, int n);

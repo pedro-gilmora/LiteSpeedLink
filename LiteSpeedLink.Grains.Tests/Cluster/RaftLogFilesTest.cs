@@ -77,6 +77,7 @@ public class RaftLogFilesTest
         await using (var store = new FileRaftStateStore(dir.File))
         {
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2), E(1, 3), E(1, 4), E(1, 5)], sync: false);
+            // Compactacion: el WAL ya tiene esos entries; no se escribe (lo guarda el copy-forward).
             store.StageSnapshot(1, 0, new RaftSnapshot(3, 1, "abc"u8.ToArray()), sync: false);
             await CommitAsync(store);
         }
@@ -84,21 +85,30 @@ public class RaftLogFilesTest
         await using (var store = new FileRaftStateStore(dir.File))
         {
             var log = store.LoadLog(1, 0)!;
-            log.Snapshot!.LastIndex.Should().Be(3);
-            log.Snapshot.Data.ToArray().Should().Equal("abc"u8.ToArray());
-            Entries(log).Should().Equal((4, 1, 4), (5, 1, 5));
+            log.Snapshot.Should().BeNull();
+            Entries(log).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3), (4, 1, 4), (5, 1, 5));
+            Directory.GetFiles(LogDir(dir), "snap-*").Should().BeEmpty();
 
-            // Instalacion de un snapshot del lider que no coincide: sustituye el log entero y el fichero anterior desaparece.
+            // Instalacion de un snapshot del lider que no coincide: sustituye el log entero, en la barrera.
             store.StageSnapshot(1, 0, new RaftSnapshot(10, 3, "xyz"u8.ToArray()), sync: false);
             await CommitAsync(store);
         }
 
+        await using (var store = new FileRaftStateStore(dir.File))
+        {
+            var restored = store.LoadLog(1, 0)!;
+            restored.Snapshot!.LastIndex.Should().Be(10);
+            restored.Snapshot.Data.ToArray().Should().Equal("xyz"u8.ToArray());
+            restored.LastIndex.Should().Be(10);
+
+            store.StageSnapshot(1, 0, new RaftSnapshot(20, 4, "new"u8.ToArray()), sync: false);
+            await CommitAsync(store);
+        }
+
+        // El fichero anterior se borra cuando el registro que lo sustituye es durable.
+        Directory.GetFiles(LogDir(dir), "snap-*").Select(Path.GetFileName).Should().Equal("snap-1-0-20.bin");
         await using var reopened = new FileRaftStateStore(dir.File);
-        var restored = reopened.LoadLog(1, 0)!;
-        restored.Snapshot!.LastIndex.Should().Be(10);
-        restored.Snapshot.Data.ToArray().Should().Equal("xyz"u8.ToArray());
-        restored.LastIndex.Should().Be(10);
-        Directory.GetFiles(LogDir(dir), "snap-*").Select(Path.GetFileName).Should().Equal("snap-1-0-10.bin");
+        reopened.LoadLog(1, 0)!.Snapshot!.Data.ToArray().Should().Equal("new"u8.ToArray());
     }
 
     [Fact]
@@ -108,11 +118,11 @@ public class RaftLogFilesTest
         await using (var store = new FileRaftStateStore(dir.File))
         {
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2)], sync: false);
-            store.StageSnapshot(1, 0, new RaftSnapshot(2, 1, "s"u8.ToArray()), sync: false);
+            store.StageSnapshot(1, 0, new RaftSnapshot(5, 2, "s"u8.ToArray()), sync: false);
             await CommitAsync(store);
         }
 
-        File.Delete(Path.Combine(LogDir(dir), "snap-1-0-2.bin"));
+        File.Delete(Path.Combine(LogDir(dir), "snap-1-0-5.bin"));
         FluentActions.Invoking(() => new FileRaftStateStore(dir.File)).Should().Throw<InvalidDataException>();
     }
 
@@ -228,11 +238,12 @@ public class RaftLogFilesTest
         }
 
         maxSegments.Should().BeLessThanOrEqualTo(5);
-        Directory.GetFiles(LogDir(dir), "snap-*").Should().ContainSingle();
+        Directory.GetFiles(LogDir(dir), "snap-*").Should().ContainSingle("only the copy-forward writes compaction snapshots, replacing the previous file");
         await using var reopened = new FileRaftStateStore(dir.File);
         Entries(reopened.LoadLog(1, 1)!).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
         var busy = reopened.LoadLog(1, 0)!;
-        busy.Snapshot!.LastIndex.Should().Be(398);
-        Entries(busy).Should().Equal((399, 1, (byte)(399 % 200)), (400, 1, (byte)(400 % 200)));
+        busy.Snapshot!.LastIndex.Should().BeLessThanOrEqualTo(398);
+        busy.LastIndex.Should().Be(400);
+        Entries(busy)[^2..].Should().Equal((399, 1, (byte)(399 % 200)), (400, 1, (byte)(400 % 200)));
     }
 }

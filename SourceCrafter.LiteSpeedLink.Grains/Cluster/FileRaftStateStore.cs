@@ -88,7 +88,8 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
         }
     }
 
-    // Siempre con fsync en el commit (sync se ignora): el fichero del snapshot anterior se borra en ese commit.
+    // sync se ignora: solo el snapshot que sustituye el log se escribe en la barrera, y con fsync; uno que el log contiene (compactacion)
+    // lo guarda el copy-forward del WAL.
     public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot, bool sync)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(unit);

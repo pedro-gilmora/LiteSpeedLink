@@ -13,6 +13,9 @@
 		<ServerGarbageCollection>false</ServerGarbageCollection>
 		<Optimize>true</Optimize>
 		<DefineConstants>$(DefineConstants);DISG_META</DefineConstants>
+		<!-- Durabilidad de las unidades replicadas del banco (compilacion): Memory, LocalLog (por defecto) o LocalLogSync. -->
+		<BenchDurability Condition="'$(BenchDurability)' == ''">LocalLog</BenchDurability>
+		<DefineConstants>$(DefineConstants);BENCH_DURABILITY_$(BenchDurability.ToUpperInvariant())</DefineConstants>
 	</PropertyGroup>
 
 	<ItemGroup>

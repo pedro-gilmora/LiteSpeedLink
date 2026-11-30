@@ -14,10 +14,14 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// WAL del host para los logs Raft (Durability = LocalLog). Segmentos <c>wal-{n:D8}.log</c> de frames
 /// <c>[len u32][crc payload u32][crc cabecera u32][payload]</c>; cada commit es un frame, asi que se aplica entero o no se aplica.
 /// Registros por particion: Entries (sustituye desde un indice) y Snapshot (su contenido va en <c>snap-{unit}-{partition}-{indice}.bin</c>,
-/// durable antes del registro, y el registro siempre con fsync). Un registro con Reset no depende de nada anterior de su particion:
-/// al reabrir se ignora lo que lo precede, y un segmento se puede borrar cuando ninguna particion tiene su ultimo Reset en el o antes.
-/// Para liberar el segmento mas viejo se reescribe cada particion anclada en el (copy-forward: Reset con el snapshot actual, que
-/// referencia el fichero existente, mas el sufijo vivo).
+/// durable antes del registro). Un registro con Reset no depende de nada anterior de su particion: al reabrir se ignora lo que lo precede,
+/// y un segmento se puede borrar cuando ninguna particion tiene su ultimo Reset en el o antes. Para liberar el segmento mas viejo se
+/// reescribe cada particion anclada en el (copy-forward: Reset con su snapshot actual mas el sufijo vivo).
+/// <para>
+/// Un snapshot que el log contiene (compactacion, o uno instalado que coincide) no se escribe: el WAL ya tiene esos entries, asi que se
+/// guarda de forma perezosa en el copy-forward (una vez por rotacion de segmento, no cada SnapshotEveryEntries). Solo uno que sustituye
+/// el log (instalacion de un seguidor atrasado) se escribe en la barrera, con fsync del fichero y del registro.
+/// </para>
 /// </summary>
 internal sealed class RaftLogFiles : IDisposable
 {
@@ -63,6 +67,8 @@ internal sealed class RaftLogFiles : IDisposable
     {
         public RaftLog Log = new();
         public long Anchor;
+        // Snapshot guardado en disco (-1 = ninguno) y su registro; el del log puede ser mas nuevo y aun no estar guardado.
+        public long FileIndex = -1;
         public long SnapshotLength;
         public uint SnapshotCrc;
         // Solo al abrir: hubo registros antes del primer Reset (muertos si luego aparece uno).
@@ -150,12 +156,9 @@ internal sealed class RaftLogFiles : IDisposable
         _stagedSync |= sync;
     }
 
-    // Siempre con fsync: el fichero del snapshot anterior se borra en este commit.
-    public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot)
-    {
+    // Sin fsync propio: solo el que sustituye el log se escribe en el commit, y ese fuerza el fsync alli.
+    public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot) =>
         _staged.Add(new Staged(unit, partition, 0, 0, 0, snapshot));
-        _stagedSync = true;
-    }
 
     // Pasa lo staged al lote del siguiente Commit; el llamador tiene el cerrojo del almacen.
     public void TakeStaged()
@@ -175,6 +178,7 @@ internal sealed class RaftLogFiles : IDisposable
         {
             StartPayload();
             _anchored.Clear();
+            bool sync = _batchSync;
             foreach (var record in _batch)
             {
                 var key = (record.Unit, record.Partition);
@@ -185,15 +189,20 @@ internal sealed class RaftLogFiles : IDisposable
                     var log = part.Log;
                     // No mas nuevo que la base: Restore lo ignoraria (el diario no los reporta).
                     if (snapshot.LastIndex < log.FirstIndex) continue;
-                    uint crc = WriteSnapshotFile(record.Unit, record.Partition, snapshot);
-                    bool reset = !(snapshot.LastIndex < log.LastIndex && log.Matches(snapshot.LastIndex, snapshot.LastTerm));
-                    if (log.Snapshot is { } previous && previous.LastIndex != snapshot.LastIndex)
-                        _obsolete.Add(SnapshotPath(record.Unit, record.Partition, previous.LastIndex));
-                    if (reset) Reanchor(part);
+
+                    // El log lo contiene: los entries ya estan en el WAL; se guarda en el copy-forward.
+                    if (snapshot.LastIndex <= log.LastIndex && log.Matches(snapshot.LastIndex, snapshot.LastTerm))
+                    {
+                        log.Restore(snapshot);
+                        continue;
+                    }
+
+                    // Sustituye el log: durable antes del ack (barrera), y el fichero anterior se borra tras el fsync de este commit.
+                    PersistSnapshot(part, key, snapshot);
+                    Reanchor(part);
                     part.Log.Restore(snapshot);
-                    part.SnapshotLength = snapshot.Data.Length;
-                    part.SnapshotCrc = crc;
-                    AppendSnapshot(reset, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, crc);
+                    AppendSnapshot(reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                    sync = true;
                 }
                 else
                 {
@@ -205,13 +214,14 @@ internal sealed class RaftLogFiles : IDisposable
                 }
             }
 
-            long segment = WriteFrame();
-            foreach (var part in _anchored) part.Anchor = segment;
-            if (_batchSync) Sync();
+            if (_payload.WrittenCount > FrameHeader)
+            {
+                long segment = WriteFrame();
+                foreach (var part in _anchored) part.Anchor = segment;
+                if (sync) Sync();
+            }
 
-            foreach (string path in _obsolete) File.Delete(path);
-            _obsolete.Clear();
-
+            DeleteObsolete();
             while (_segments.Count > _maxSegments && _segments[0] != _segments[^1]) FreeOldest();
         }
         catch (Exception ex)
@@ -251,7 +261,24 @@ internal sealed class RaftLogFiles : IDisposable
         _anchored.Add(part);
     }
 
-    // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra.
+    // Escribe el fichero (fsync y renombrado durable); el anterior queda para borrar tras el fsync del registro que lo sustituye.
+    void PersistSnapshot(Part part, (int Unit, int Partition) key, RaftSnapshot snapshot)
+    {
+        uint crc = WriteSnapshotFile(key.Unit, key.Partition, snapshot);
+        if (part.FileIndex >= 0 && part.FileIndex != snapshot.LastIndex) _obsolete.Add(SnapshotPath(key.Unit, key.Partition, part.FileIndex));
+        part.FileIndex = snapshot.LastIndex;
+        part.SnapshotLength = snapshot.Data.Length;
+        part.SnapshotCrc = crc;
+    }
+
+    void DeleteObsolete()
+    {
+        foreach (string path in _obsolete) File.Delete(path);
+        _obsolete.Clear();
+    }
+
+    // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra. Aqui se guarda el snapshot
+    // de una particion que solo lo tenia en memoria.
     void FreeOldest()
     {
         long oldest = _segments[0];
@@ -265,6 +292,7 @@ internal sealed class RaftLogFiles : IDisposable
             log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
             if (log.Snapshot is { } snapshot)
             {
+                if (part.FileIndex != snapshot.LastIndex) PersistSnapshot(part, key, snapshot);
                 AppendSnapshot(reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
                 AppendEntries(reset: false, key, log.FirstIndex, CollectionsMarshal.AsSpan(_slice));
             }
@@ -283,6 +311,7 @@ internal sealed class RaftLogFiles : IDisposable
             Sync();
         }
 
+        DeleteObsolete();
         File.Delete(SegmentPath(oldest));
         _segments.RemoveAt(0);
     }
@@ -536,6 +565,7 @@ internal sealed class RaftLogFiles : IDisposable
                 if (data.Length != part.SnapshotLength || FileRaftStateStore.Crc32C(data) != part.SnapshotCrc)
                     throw new InvalidDataException($"El snapshot {Path.GetFileName(path)} no coincide con su registro.");
                 log.Restore(new RaftSnapshot(placeholder.LastIndex, placeholder.LastTerm, data));
+                part.FileIndex = placeholder.LastIndex;
                 keep.Add(path);
             }
 
