@@ -22,8 +22,9 @@ public sealed class PostgresGrainStorageOptions
 /// <summary>
 /// <see cref="IGrainStorage"/> en PostgreSQL: una fila por grain (<c>unit</c>, <c>key</c>) con el estado y su <c>version</c> (el etag).
 /// La primera escritura inserta (<c>ON CONFLICT DO NOTHING</c>); las demas, <c>UPDATE ... WHERE version = etag</c>. Si no cambia nada es
-/// un conflicto, y una lectura aparte da la version guardada que se informa. El borrado deja la fila sin estado (lapida). Las escrituras
-/// concurrentes se agrupan en una tanda (una ida y vuelta, un commit) y las sentencias se preparan en cada conexion.
+/// un conflicto, y una lectura aparte da la version guardada que se informa. El borrado deja la fila sin estado (lapida). Una escritura sin
+/// otra en curso va en linea; las concurrentes se agrupan en una tanda (una ida y vuelta, un commit) y las sentencias se preparan en cada
+/// conexion.
 /// </summary>
 public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDisposable
 {
@@ -82,11 +83,33 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
         await EnsureSchemaAsync().ConfigureAwait(false);
 
-        var write = new PendingWrite(unit, key, state, expected);
-        _writes.Enqueue(write);
-        if (Interlocked.CompareExchange(ref _flushing, 1, 0) == 0) _ = FlushAsync();
+        long? version;
 
-        if (await write.Task.ConfigureAwait(false) is { } version) return Etag(version);
+        // Sin vaciado en curso ni nada en cola: la escritura va sola, en linea (una sentencia, su commit), sin tanda ni salto por la cola. Toma
+        // el turno del vaciado: las que lleguen mientras tanto se encolan y salen juntas en la tanda siguiente.
+        if (_writes.IsEmpty && Interlocked.CompareExchange(ref _flushing, 1, 0) == 0)
+        {
+            try
+            {
+                await using var command = Command(expected is null ? _insert : _update, unit, key);
+                AddState(command.Parameters, state, expected);
+                version = await command.ExecuteScalarAsync().ConfigureAwait(false) as long?;
+            }
+            finally
+            {
+                ReleaseFlush();
+            }
+        }
+        else
+        {
+            var write = new PendingWrite(unit, key, state, expected);
+            _writes.Enqueue(write);
+            if (Interlocked.CompareExchange(ref _flushing, 1, 0) == 0) _ = FlushAsync();
+
+            version = await write.Task.ConfigureAwait(false);
+        }
+
+        if (version is { } written) return Etag(written);
 
         // Conflicto, con la version guardada leida despues (la del instante del conflicto podria ya ser otra).
         var stored = await StoredAsync(unit, key).ConfigureAwait(false);
@@ -108,7 +131,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
             if (batch.Count == 0)
             {
-                Volatile.Write(ref _flushing, 0);
+                Interlocked.Exchange(ref _flushing, 0);
 
                 // Una escritura encolada justo antes de bajar la marca no tendria quien la vacie: se sigue si nadie la tomo.
                 if (_writes.IsEmpty || Interlocked.CompareExchange(ref _flushing, 1, 0) != 0) return;
@@ -127,8 +150,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
                     {
                         var statement = new NpgsqlBatchCommand(write.Expected is null ? _insert : _update);
                         Bind(statement.Parameters, write.Unit, write.Key);
-                        statement.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = write.State });
-                        if (write.Expected is { } expected) statement.Parameters.Add(new NpgsqlParameter<long> { TypedValue = expected });
+                        AddState(statement.Parameters, write.State, write.Expected);
                         command.BatchCommands.Add(statement);
                     }
 
@@ -151,6 +173,20 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
             batch.Clear();
             versions.Clear();
         }
+    }
+
+    // Suelta el turno del vaciado tras una escritura en linea y vacia lo que se encolo mientras. Exchange (barrera completa), no una escritura
+    // volatil: la lectura de la cola no puede adelantarse a la bajada de la marca, o una escritura encolada en ese hueco se quedaria sin vaciar.
+    void ReleaseFlush()
+    {
+        Interlocked.Exchange(ref _flushing, 0);
+        if (!_writes.IsEmpty && Interlocked.CompareExchange(ref _flushing, 1, 0) == 0) _ = FlushAsync();
+    }
+
+    static void AddState(NpgsqlParameterCollection parameters, ReadOnlyMemory<byte> state, long? expected)
+    {
+        parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = state });
+        if (expected is { } version) parameters.Add(new NpgsqlParameter<long> { TypedValue = version });
     }
 
     // La espera de cada escritura: la version nueva, o null si su etag no coincidio.

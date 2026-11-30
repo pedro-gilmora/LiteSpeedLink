@@ -103,6 +103,22 @@ public sealed class PostgresGrainStorageTest : IAsyncLifetime
     [PostgresFact]
     public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(Storage);
 
+    /// <summary>
+    /// Una escritura sola va en linea y las que llegan mientras tanto salen en la tanda siguiente: rondas de 1 a 4 escrituras a la vez
+    /// terminan todas (ninguna queda en la cola sin vaciado al soltar el turno) con su version.
+    /// </summary>
+    [PostgresFact]
+    public async Task InlineAndBatchedWritesHandOff()
+    {
+        var unit = "Test.IUnit." + Guid.NewGuid().ToString("N");
+
+        for (var round = 0; round < 200; round++)
+        {
+            var writes = Enumerable.Range(0, 1 + round % 4).Select(i => Storage.WriteAsync(unit, new byte[] { (byte)i, (byte)round }, new byte[] { 1 }, null).AsTask());
+            (await Task.WhenAll(writes).WaitAsync(TimeSpan.FromSeconds(10))).Should().OnlyContain(etag => etag == "1");
+        }
+    }
+
     [Fact]
     public void TableNameIsAnIdentifier()
     {
