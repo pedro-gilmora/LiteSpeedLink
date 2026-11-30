@@ -171,10 +171,12 @@ serialized bytes and deserialize only when they become leader, and then per key 
 `InstallSnapshot` travels in chunks of `MaxAppendBytes` (1 MB), as in the Raft paper (offset, total size), one chunk in flight per
 peer: each acknowledgement sends the next chunk at once, and an unanswered chunk is resent from the last acknowledged offset on the
 first heartbeat at least `HeartbeatIntervalMs` after it was sent, together with the empty heartbeat Append (which finds a snapshot
-already installed whose answer was lost). The leader finishes the snapshot it started once a chunk is acknowledged, even if it
+already installed whose answer was lost). Only the answer that ends exactly where the chunk in flight ends sends the next chunk at
+once, and the acknowledged offset only moves forward (or back to 0): a late or duplicated answer never starts a second chunk stream.
+The leader finishes the snapshot it started once a chunk is acknowledged, even if it
 compacts again meanwhile. The follower assembles chunks in order from one leader and term and installs only the complete snapshot;
 it answers how many bytes it holds (0 without the prefix), so a duplicate or out-of-order chunk just tells the leader where to
-resume. The ceiling is the size of one array (~2 GB) instead of one transport message (16 MB).
+resume; it drops a half-received snapshot when the term changes or its log already covers it. The ceiling is the size of one array (~2 GB) instead of one transport message (16 MB).
 
 ### 6.3 Leader leases (safe definition)
 

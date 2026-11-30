@@ -585,6 +585,74 @@ public class RaftReplicationTest
         follower.CommitIndex.Should().Be(lastIndex);
     }
 
+    // Revision: la respuesta original del primer trozo llega tarde, despues de su repeticion y con el envio ya mas adelante. No debe
+    // arrancar una segunda cadena de trozos (ni bajar lo confirmado): el trozo 4 sale una sola vez.
+    [Fact]
+    public void LateChunkAckDoesNotStartASecondStream()
+    {
+        var cluster = new RaftTestCluster(options: new RaftOptions { MaxAppendBytes = 4 });
+        var (leader, lagging) = LagBehindCompaction(cluster, TenBytes);
+        var offsets = new List<long>();
+        RaftMessage? late = null;
+        bool droppedEight = false, injected = false;
+        cluster.Drop = m =>
+        {
+            if (m.Type == RaftMessageType.SnapshotResponse && m.From == lagging.Id && late is null)
+            {
+                late = m;
+                return true;
+            }
+
+            if (m.Type != RaftMessageType.Snapshot || m.To != lagging.Id) return false;
+            offsets.Add(m.Offset);
+            if (m.Offset != 8 || droppedEight) return false;
+            droppedEight = true;
+            return true;
+        };
+        cluster.Isolated.Clear();
+        cluster.Run(1000, () =>
+        {
+            if (droppedEight && !injected)
+            {
+                injected = true;
+                cluster.Deliver(late!);
+            }
+        });
+
+        injected.Should().BeTrue();
+        offsets.Should().Equal(0, 0, 4, 8, 8);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        lagging.CommitIndex.Should().Be(leader.CommitIndex);
+    }
+
+    // Revision: un snapshot a medias que ya no se completara suelta su buffer: cuando el log lo cubre y cuando cambia el termino.
+    [Fact]
+    public void AbandonedPartialSnapshotIsReleased()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        var follower = Follower(cluster, leader);
+        cluster.Drop = m => m.Type == RaftMessageType.SnapshotResponse;
+        void FirstChunk(long lastIndex) => cluster.Deliver(new RaftMessage
+        {
+            Type = RaftMessageType.Snapshot, From = leader.Id, To = follower.Id, Term = leader.Term,
+            Snapshot = new RaftSnapshot(lastIndex, leader.Term, TenBytes.AsMemory(0, 4)), Offset = 0, Size = 10,
+        });
+
+        FirstChunk(leader.CommitIndex + 2);
+        follower.PartialSnapshotBytes.Should().Be(10);
+        for (byte i = 0; i < 3; i++) leader.Propose(new[] { i }, cluster.Now).Should().BeTrue();
+        cluster.Run(500);
+        follower.PartialSnapshotBytes.Should().Be(0);
+
+        FirstChunk(leader.CommitIndex + 100);
+        follower.PartialSnapshotBytes.Should().Be(10);
+        cluster.Isolated.Add(leader.Id);
+        cluster.Run(5000);
+        follower.Term.Should().BeGreaterThan(leader.Term);
+        follower.PartialSnapshotBytes.Should().Be(0);
+    }
+
     [Theory]
     [InlineData(-1, 10)]
     [InlineData(8, 10)]
