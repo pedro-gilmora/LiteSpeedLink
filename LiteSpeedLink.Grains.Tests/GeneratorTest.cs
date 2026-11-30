@@ -364,7 +364,7 @@ public class GeneratorTest
         var node = Generated(r, "Host.grains");
         Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
         Assert.Contains("__node.AddUnit<long, __grains_Counter_Key, global::Probe.CounterState, __grains_Counter_State>(", node);
-        Assert.Contains("new() { Partitions = 16, Replicas = 3 }, new() { DedupRetentionMs = 600000 }", node);
+        Assert.Contains("new() { Partitions = 16, Replicas = 3, Durability = global::SourceCrafter.LiteSpeedLink.GrainDurability.LocalLog }, new() { DedupRetentionMs = 600000 }", node);
         // (id de operacion de LSL, handler, [Durable]); las constantes de id las escribe WriteMembers en el host.
         Assert.Contains("new(__grains_Counter_Add_0_Id, __grains_Counter_Add_0, false),", node);
         Assert.Contains("new(__grains_Counter_AddAndGet_1_Id, __grains_Counter_AddAndGet_1, true),", node);
@@ -619,6 +619,21 @@ public class GeneratorTest
     {
         RejectedReplicated(Replicated(classGrain: "[Grain(Replicas = 3)]"), "LSLGR018", contract: false);
         RejectedReplicated(Replicated(classGrain: "[Grain(Id = 7)]"), "LSLGR018", contract: false);
+    }
+
+    [Fact]
+    public void DurabilityOnClassReportsLSLGR018() =>
+        RejectedReplicated(Replicated(classGrain: "[Grain(Durability = GrainDurability.Memory)]"), "LSLGR018", contract: false);
+
+    [Theory]
+    [InlineData("", "LocalLog")]
+    [InlineData(", Durability = GrainDurability.LocalLogSync", "LocalLogSync")]
+    [InlineData(", Durability = GrainDurability.Memory", "Memory")]
+    public void DurabilityIsEmittedIntoTheUnitOptions(string durability, string expected)
+    {
+        var r = RunReplicated(Replicated(grain: $"[Grain(Replicas = 3{durability})]"));
+        NoErrors(r);
+        Assert.Contains($"Durability = global::SourceCrafter.LiteSpeedLink.GrainDurability.{expected} }}", string.Concat(r.Sources.Values));
     }
 
     [Fact]

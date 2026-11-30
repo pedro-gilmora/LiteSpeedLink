@@ -43,8 +43,15 @@ public class RaftLogFilesTest
         var log = reopened.LoadLog(1, 0)!;
         Entries(log).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
         Entries(reopened.LoadLog(1, 5)!).Should().Equal((1, 2, 9));
-        reopened.LoadLog(1, 0).Should().BeNull("the log is handed over once");
         reopened.LoadLog(2, 0).Should().BeNull();
+
+        // Cada LoadLog es una copia nueva con lo staged incluido (la replica reconstruida parte de lo que habra en disco).
+        reopened.StageEntries(1, 0, 4, [E(1, 4)], sync: false);
+        reopened.StageSnapshot(1, 0, new RaftSnapshot(2, 1, "s"u8.ToArray()), sync: false);
+        var copy = reopened.LoadLog(1, 0)!;
+        copy.Snapshot!.LastIndex.Should().Be(2);
+        Entries(copy).Should().Equal((3, 1, 3), (4, 1, 4));
+        reopened.LoadLog(3, 3).Should().BeNull();
     }
 
     [Fact]

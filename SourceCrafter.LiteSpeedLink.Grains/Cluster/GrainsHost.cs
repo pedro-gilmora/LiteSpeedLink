@@ -160,6 +160,15 @@ public sealed class GrainsHost : IAsyncDisposable
         Interlocked.Exchange(ref _incarnation, Store.NextIncarnation());
         _transport.Bind(SelfIndex, OnReceive);
         _timer = new Timer(static state => ((GrainsHost)state!).OnTimer(), this, _options.TickIntervalMs, _options.TickIntervalMs);
+
+        // Reinicio con LocalLog: las particiones con log en disco vuelven ya, no a la primera llamada (el cluster entero elige lideres solo).
+        foreach (var (unit, partition) in Store.PersistedPartitions)
+        {
+            if (_units.TryGetValue(unit, out var runtime))
+            {
+                runtime.Recover(partition);
+            }
+        }
     }
 
     /// <summary>

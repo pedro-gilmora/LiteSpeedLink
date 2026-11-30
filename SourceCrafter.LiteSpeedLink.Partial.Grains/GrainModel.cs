@@ -82,7 +82,7 @@ internal sealed class GrainModel
         "Grain unit '{0}' is replicated or placed across hosts ([GrainCluster]) and needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicationOnClass = new("LSLGR018", "Replication declared on the grain class",
-        "Grain '{0}' sets Replicas, Partitions or Id on its class; declare them on the contract's [Grain], which is what the generated client sees.",
+        "Grain '{0}' sets Replicas, Partitions, Id or Durability on its class; declare them on the contract's [Grain], which is what the generated client sees.",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ClientRule = new("LSLGR019", "Client of an invalid grain contract",
@@ -166,6 +166,18 @@ internal sealed class GrainModel
     /// <summary><c>[Grain(Id)]</c> del contrato (0 = sin fijar).</summary>
     public int ExplicitId { get; private set; }
 
+    /// <summary><c>[Grain(Durability)]</c> del contrato: valor de <c>GrainDurability</c> (0 = LocalLog).</summary>
+    public int Durability { get; private set; }
+
+    /// <summary>Expresion de <c>GrainDurability</c> para el codigo generado (un valor fuera del enum va como conversion).</summary>
+    public string DurabilityExpression => Durability switch
+    {
+        0 => "global::SourceCrafter.LiteSpeedLink.GrainDurability.LocalLog",
+        1 => "global::SourceCrafter.LiteSpeedLink.GrainDurability.LocalLogSync",
+        2 => "global::SourceCrafter.LiteSpeedLink.GrainDurability.Memory",
+        _ => $"(global::SourceCrafter.LiteSpeedLink.GrainDurability)({Durability})",
+    };
+
     /// <summary>Operaciones replicadas o colocadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
     public List<ReplicatedOp> Operations { get; } = [];
 
@@ -222,7 +234,7 @@ internal sealed class GrainModel
         if (model.IsPlaced && contractGrain is null)
             model.Diagnostics.Add(Diagnostic.Create(PlacedClassOnly, unitLocation, name, container.Symbol!.Name));
 
-        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions" or "Id") == true)
+        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions" or "Id" or "Durability") == true)
             model.Diagnostics.Add(Diagnostic.Create(ReplicationOnClass, unitLocation, name));
 
         if (model.IdleTimeoutMs <= 0 || model.TurnTimeoutMs <= 0)
@@ -389,6 +401,7 @@ internal sealed class GrainModel
                 case "Replicas" when arg.Value.Value is int replicas: Replicas = replicas; break;
                 case "Partitions" when arg.Value.Value is int partitions: Partitions = partitions; break;
                 case "Id" when arg.Value.Value is int id: ExplicitId = id; break;
+                case "Durability" when arg.Value.Value is int durability: Durability = durability; break;
             }
         }
     }

@@ -241,9 +241,9 @@ public sealed class RaftNode
         _votedFor = persisted.VotedFor;
         CommitIndex = AppliedIndex = log.Snapshot?.LastIndex ?? 0;
 
-        // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar.
-        // Hasta LocalLog (P3) un reinicio debe perder tambien el snapshot; uno con snapshot y sin cola de log votaria.
-        Recovering = log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
+        // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar (Durability = Memory).
+        // Un log con diario (LocalLog) viene del disco y es autoritativo aunque este vacio: el nodo vota. Con Memory nunca hay snapshot aqui.
+        Recovering = log.Journal is null && log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
 
         // Stickiness de reinicio: un nodo con termino persistido pudo seguir a un lider vivo justo antes de caer.
         if (persisted.CurrentTerm > 0)
@@ -550,8 +550,10 @@ public sealed class RaftNode
                 HandleVoteRequest(message, now, preVote: false, transfer);
                 break;
             case RaftMessageType.TimeoutNow:
-                // Del lider de este termino (el mas alto ya se descarto arriba: olvida al lider) y no atrasado: campana en el acto.
-                if (Role == RaftRole.Follower && message.From == Leader && !Recovering && _leaderRound <= message.Round + _quorumRounds)
+                // Solo lo envia el lider de su termino, que aqui ya es el nuestro (uno mayor se adopto arriba, olvidando al lider): sin lider
+                // conocido es de el. Pasa en un votante recien reiniciado con su log (LocalLog) antes del primer Append de esta encarnacion.
+                // No atrasado: campana en el acto.
+                if (Role == RaftRole.Follower && (message.From == Leader || Leader == 0) && !Recovering && _leaderRound <= message.Round + _quorumRounds)
                 {
                     BecomeCandidate(now, message.From, message.Round);
                 }
@@ -1370,3 +1372,5 @@ public sealed class RaftNode
         _messages.Add(message);
     }
 }
+
+

@@ -299,8 +299,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
     }
 
-    // P3 (spec 9): reinicio rodante bajo carga sin escrituras perdidas ni duplicadas. Cada host se para con handoff (DisposeAsync), vuelve con
-    // su archivo de estado y, sin LocalLog, se pone al dia vacio antes de parar el siguiente. Ninguna llamada paga un timeout de eleccion.
+    // P3 (spec 9): reinicio rodante bajo carga sin escrituras perdidas ni duplicadas. Cada host se para con handoff (DisposeAsync) y vuelve
+    // con su archivo de estado y su log (LocalLog, por defecto) antes de parar el siguiente. Ninguna llamada paga un timeout de eleccion.
     [LoopbackAliasFact]
     public async Task RollingRestartUnderLoadLosesAndDuplicatesNothing()
     {
@@ -358,8 +358,10 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             Phase($"all led");
             await cluster.StartAsync(i);
             GrainUnit<long, LongCodec, CounterState, CounterCodec> back = cluster.Units[i]!;
-            Eventually(() => Enumerable.Range(0, partitions).All(p => back.Replica(p) is { Recovering: false }), 60_000);
-            Phase($"host {i} caught up");
+            // De vuelta = cada replica sigue a un lider en esta encarnacion (sus enlaces estan arriba). Con LocalLog ya vota al arrancar, pero
+            // parar otro antes haria que un handoff hacia ella esperase a la reconexion del par (ConnectTimeoutMs).
+            Eventually(() => Enumerable.Range(0, partitions).All(p => back.Replica(p) is { Recovering: false, Leader: not 0 }), 60_000);
+            Phase($"host {i} back");
         }
 
         stop.Cancel();
@@ -379,6 +381,66 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         double maxMs = maxTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         output.WriteLine($"calls {calls}, failures {failures}, longest call during the restarts {maxMs:F1} ms");
         maxMs.Should().BeLessThan(ClusterTime.Ms(ClusterTestKit.Raft.ElectionTimeoutMinMs), "a planned stop pays a round trip, not an election timeout");
+    }
+
+    // P3b: con LocalLog (por defecto) el cluster entero parado y vuelto conserva el estado, y sus particiones eligen lider sin esperar a una llamada.
+    [LoopbackAliasFact]
+    public async Task WholeClusterRestartKeepsState()
+    {
+        const int keys = 32;
+        await using var cluster = new NetworkCluster();
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using (GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca))
+        await using (GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions()))
+        {
+            for (long key = 0; key < keys; key++)
+            {
+                for (int n = 0; n <= key % 3; n++) await router.CallAsync(key, true, Args(1, 1), default);
+            }
+        }
+
+        int[] used = [.. Enumerable.Range(0, keys).Select(k => cluster.Units[0]!.PartitionOf(k)).Distinct()];
+        for (int i = 0; i < 3; i++) await cluster.StopAsync(i);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+
+        for (int i = 0; i < 3; i++)
+        {
+            foreach (int p in used) cluster.Units[i]!.Replica(p).Should().BeOfType<PartitionReplica<long, LongCodec, CounterState, CounterCodec>>().Which.Recovering.Should().BeFalse();
+        }
+
+        Eventually(() => used.All(p => cluster.Units.Any(u => u!.Replica(p) is { IsLeader: true })), 30_000);
+
+        await using GrainsClient again = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> reader = again.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        for (long key = 0; key < keys; key++)
+        {
+            ReadOnlyMemory<byte> value = await reader.CallAsync(key, true, Args(1, 0), default);
+            BinaryPrimitives.ReadInt64LittleEndian(value.Span).Should().Be(key % 3 + 1, $"key {key}");
+        }
+    }
+
+    // P3b: un host que vuelve con su log vota en cuanto arranca (no es un aprendiz vacio): parado otro, el que vuelve completa la mayoria.
+    [LoopbackAliasFact]
+    public async Task RestartedReplicaRejoinsAsAVoter()
+    {
+        const int keys = 32;
+        await using var cluster = new NetworkCluster();
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        for (long key = 0; key < keys; key++) await router.CallAsync(key, true, Args(1, 1), default);
+
+        int[] used = [.. Enumerable.Range(0, keys).Select(k => cluster.Units[0]!.PartitionOf(k)).Distinct()];
+        await cluster.StopAsync(1);
+        await cluster.StartAsync(1);
+        foreach (int p in used) cluster.Units[1]!.Replica(p).Should().BeOfType<PartitionReplica<long, LongCodec, CounterState, CounterCodec>>().Which.Recovering.Should().BeFalse();
+
+        await cluster.StopAsync(2);
+        for (long key = 0; key < keys; key++)
+        {
+            ReadOnlyMemory<byte> value = await router.CallAsync(key, true, Args(1, 1), default);
+            BinaryPrimitives.ReadInt64LittleEndian(value.Span).Should().Be(2, $"key {key}");
+        }
     }
 
     // Un host perdido y vuelto deja de ser sospechoso en cuanto el cliente reconecta (sonda), sin esperar a que le llegue una llamada.

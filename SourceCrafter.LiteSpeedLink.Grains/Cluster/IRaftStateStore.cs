@@ -22,6 +22,9 @@ public interface IRaftStateStore : IAsyncDisposable
 
     // Log Raft en disco (Durability = LocalLog). Por defecto no se guarda (Memory). Lo staged se escribe en el siguiente CommitAsync,
     // en orden, despues del estado duro; sync = fsync en ese commit (si no, el almacen lo hace en su intervalo).
+    // KeepsLogs false: el almacen no guarda logs y una unidad LocalLog se comporta como Memory (su log no es autoritativo al reiniciar).
+    bool KeepsLogs => false;
+
     void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)
     {
     }
@@ -30,9 +33,10 @@ public interface IRaftStateStore : IAsyncDisposable
     {
     }
 
-    // Lo que habia en disco al abrir, entregado una sola vez; null si nada.
+    // Copia nueva del log tal como quedara en disco (lo escrito mas lo staged), para una replica que arranca o se reconstruye; null si nada.
     RaftLog? LoadLog(int unit, int partition) => null;
 
+    // Particiones con log en disco al abrir.
     IReadOnlyCollection<(int Unit, int Partition)> PersistedPartitions => [];
 }
 
@@ -54,4 +58,12 @@ internal static class RaftStateValidation
         if (next.CurrentTerm == prev.CurrentTerm && prev.VotedFor != 0 && next.VotedFor != prev.VotedFor)
             throw new InvalidOperationException("El voto de un termino ya emitido no puede cambiar.");
     }
+}
+
+// Diario de un log LocalLog: cada cambio se stagea en el almacen y queda escrito en el commit del pump, antes de los mensajes que lo siguen.
+internal sealed class StoreJournal(IRaftStateStore store, int unit, int partition, bool sync) : IRaftLogJournal
+{
+    public void Appended(long fromIndex, ReadOnlySpan<RaftEntry> entries) => store.StageEntries(unit, partition, fromIndex, entries, sync);
+
+    public void Restored(RaftSnapshot snapshot) => store.StageSnapshot(unit, partition, snapshot, sync);
 }

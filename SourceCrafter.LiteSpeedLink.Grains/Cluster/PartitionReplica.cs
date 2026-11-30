@@ -88,10 +88,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
     // random: fuente de los timeouts de eleccion del nodo (con semilla, reproducible); null = new Random().
     // timers: plazos del host; la replica se despierta sola en su siguiente plazo (latido, eleccion, aparcado). null = Tick externo.
+    // durability: con LocalLog(Sync) el log parte de lo que el almacen tiene en disco y cada cambio se stagea en el (Memory: log vacio).
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
         IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null,
-        ReplicaTimers? timers = null, RaftMessagePool? messages = null)
+        ReplicaTimers? timers = null, RaftMessagePool? messages = null, GrainDurability durability = GrainDurability.Memory)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
@@ -105,7 +106,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         {
             incarnation = store.NextIncarnation();
         }
-        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, new RaftLog(), _clock(), incarnation) { MessagePool = messages };
+        var log = new RaftLog();
+        if (durability != GrainDurability.Memory && store.KeepsLogs)
+        {
+            log = store.LoadLog(unit, partition) ?? log;
+            log.Journal = new StoreJournal(store, unit, partition, durability == GrainDurability.LocalLogSync);
+        }
+
+        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, log, _clock(), incarnation) { MessagePool = messages };
         _messagePool = messages;
         _voters = [.. voters];
         _recovering = _node.Recovering;

@@ -41,7 +41,6 @@ internal sealed class RaftLogFiles : IDisposable
 
     // Solo desde el commit (el almacen lo serializa) y la apertura. Lo que hay en disco por particion, sin copiar datos.
     readonly Dictionary<(int Unit, int Partition), Part> _parts = new();
-    readonly Dictionary<(int Unit, int Partition), RaftLog> _loaded = new();
     readonly List<long> _segments = new();
     readonly List<Part> _anchored = new();
     readonly List<string> _obsolete = new();
@@ -115,8 +114,34 @@ internal sealed class RaftLogFiles : IDisposable
 
     public Exception? Fault => _fault;
 
-    // Una vez por particion; el llamador tiene el cerrojo del almacen.
-    public RaftLog? Take(int unit, int partition) => _loaded.Remove((unit, partition), out var log) ? log : null;
+    /// <summary>
+    /// Copia del log de la particion tal como quedara en disco: lo escrito mas lo staged pendiente. null si no hay nada. El llamador
+    /// tiene el gate de I/O del almacen (ningun lote a medias) y su cerrojo (staging quieto).
+    /// </summary>
+    public RaftLog? Copy(int unit, int partition)
+    {
+        var key = (unit, partition);
+        bool any = _parts.TryGetValue(key, out var part);
+        var log = new RaftLog();
+        if (any) CopyInto(part!.Log, log);
+        foreach (var record in _staged)
+        {
+            if (record.Unit != unit || record.Partition != partition) continue;
+            any = true;
+            if (record.Snapshot is { } snapshot) log.Restore(snapshot);
+            else log.ReplaceFrom(record.From, CollectionsMarshal.AsSpan(_stagedEntries).Slice(record.Offset, record.Count));
+        }
+
+        return any ? log : null;
+    }
+
+    void CopyInto(RaftLog source, RaftLog target)
+    {
+        if (source.Snapshot is { } snapshot) target.Restore(snapshot);
+        _slice.Clear();
+        source.Slice(source.FirstIndex, (int)(source.LastIndex - source.FirstIndex + 1), _slice);
+        target.ReplaceFrom(source.FirstIndex, CollectionsMarshal.AsSpan(_slice));
+    }
 
     public void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)
     {
@@ -165,7 +190,7 @@ internal sealed class RaftLogFiles : IDisposable
                     if (log.Snapshot is { } previous && previous.LastIndex != snapshot.LastIndex)
                         _obsolete.Add(SnapshotPath(record.Unit, record.Partition, previous.LastIndex));
                     if (reset) Reanchor(part);
-                    part.Log.Restore(new RaftSnapshot(snapshot.LastIndex, snapshot.LastTerm, default));
+                    part.Log.Restore(snapshot);
                     part.SnapshotLength = snapshot.Data.Length;
                     part.SnapshotCrc = crc;
                     AppendSnapshot(reset, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, crc);
@@ -517,7 +542,8 @@ internal sealed class RaftLogFiles : IDisposable
             _slice.Clear();
             mirror.Slice(mirror.FirstIndex, (int)(mirror.LastIndex - mirror.FirstIndex + 1), _slice);
             log.ReplaceFrom(mirror.FirstIndex, CollectionsMarshal.AsSpan(_slice));
-            _loaded.Add(key, log);
+            // Desde aqui el espejo lleva el contenido real del snapshot (Copy lo entrega).
+            part.Log = log;
         }
 
         foreach (string file in Directory.EnumerateFiles(_dir, "snap-*.bin"))
@@ -525,7 +551,7 @@ internal sealed class RaftLogFiles : IDisposable
             if (!keep.Contains(file)) File.Delete(file);
         }
 
-        Persisted = [.. _loaded.Keys];
+        Persisted = [.. _parts.Keys];
     }
 
     static bool TryReadFrame(ref ReadOnlySpan<byte> source, out ReadOnlySpan<byte> payload)

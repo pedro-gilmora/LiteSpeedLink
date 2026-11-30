@@ -29,6 +29,28 @@ public sealed class GrainAttribute : Attribute
     /// la clase implementa <see cref="IPersistentGrain{TState}"/>. Va en la clase o en el contrato (solo lo usa el host).
     /// </summary>
     public string? Storage { get; set; }
+
+    /// <summary>
+    /// Solo en el contrato, con <c>Replicas</c> &gt; 1: donde guarda cada replica su log Raft. Ver <see cref="GrainDurability"/>.
+    /// </summary>
+    public GrainDurability Durability { get; set; }
+}
+
+/// <summary>Durabilidad del log Raft de una unidad replicada en cada host (fijada en compilacion).</summary>
+public enum GrainDurability
+{
+    /// <summary>
+    /// Log y snapshots en el WAL del host (<c>StatePath</c>), escritos antes de que salga ningun mensaje y con fsync cada
+    /// <c>LocalLogFlushMs</c>. Un reinicio (incluido el del cluster entero) conserva el estado y la replica vuelve como votante. Ventana
+    /// de perdida: un corte de luz en un host junto con perder otra replica de la misma particion antes del siguiente fsync.
+    /// </summary>
+    LocalLog,
+
+    /// <summary>Como <see cref="LocalLog"/> con fsync antes de que salga ningun mensaje (sin ventana; ~1 ms mas por lote).</summary>
+    LocalLogSync,
+
+    /// <summary>Solo en memoria: un reinicio vuelve como aprendiz vacio y el cluster entero reiniciado pierde el estado.</summary>
+    Memory,
 }
 
 /// <summary>

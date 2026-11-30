@@ -105,14 +105,14 @@ public sealed class RaftTestCluster
         }
     }
 
-    // Reinicio con perdida de memoria: conserva el estado duro persistido; log, snapshot y estado aplicado se pierden.
-    // Cada reinicio lleva una encarnacion distinta.
-    public RaftNode Restart(int id)
+    // Reinicio: conserva el estado duro persistido; sin log, log, snapshot y estado aplicado se pierden (Memory); con log, es el que
+    // estaba en disco (LocalLog). Cada reinicio lleva una encarnacion distinta.
+    public RaftNode Restart(int id, RaftLog? log = null)
     {
         Committed[id - 1] = new List<RaftEntry>();
         Installed[id - 1] = new List<RaftSnapshot>();
         return Nodes[id - 1] = new RaftNode(
-            id, Voters, Options, new Random(Seed * 31 + id), Persisted[id - 1], new RaftLog(), LocalNow(id), incarnation: ++_restarts);
+            id, Voters, Options, new Random(Seed * 31 + id), Persisted[id - 1], log ?? new RaftLog(), LocalNow(id), incarnation: ++_restarts);
     }
 
     long _restarts;

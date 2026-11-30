@@ -78,7 +78,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         var transport = new LslRaftTransport(topology, self, credentials);
         // Sin StatePath (un host solo con unidades colocadas) no hay estado de Raft que guardar; AddUnit lo exige a una replicada.
         bool hasStatePath = !string.IsNullOrWhiteSpace(options.StatePath);
-        IRaftStateStore store = hasStatePath ? new FileRaftStateStore(options.StatePath!) : new MemoryRaftStateStore();
+        IRaftStateStore store = hasStatePath ? new FileRaftStateStore(options.StatePath!, options.LocalLogFlushMs) : new MemoryRaftStateStore();
         try
         {
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);

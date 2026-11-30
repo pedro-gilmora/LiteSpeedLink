@@ -60,9 +60,20 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
 
     public IReadOnlyCollection<(int Unit, int Partition)> PersistedPartitions => _log.Persisted;
 
+    public bool KeepsLogs => true;
+
+    // Copia de lo que habra en disco (escrito y staged), sin un commit a medias: espera al gate de I/O (solo al crear o reconstruir una replica).
     public RaftLog? LoadLog(int unit, int partition)
     {
-        lock (_lock) return _log.Take(unit, partition);
+        _ioGate.Wait();
+        try
+        {
+            lock (_lock) return _log.Copy(unit, partition);
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
     }
 
     public void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)

@@ -55,6 +55,12 @@ public sealed class GrainsOptions
     public int HandoffTimeoutMs { get; set; } = 5000;
 
     /// <summary>
+    /// Unidades con <c>Durability = LocalLog</c>: el log Raft se escribe antes de que salga ningun mensaje y se hace fsync cada estos ms
+    /// (la ventana de perdida ante un corte de luz). <c>LocalLogSync</c> hace fsync en cada lote. 0: solo al rodar segmento y al cerrar. Solo el host.
+    /// </summary>
+    public int LocalLogFlushMs { get; set; } = 100;
+
+    /// <summary>
     /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
     /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Plaintext"/>.
     /// </summary>

@@ -20,6 +20,9 @@ internal interface IGrainUnitRuntime
     // Replicas vivas que se creen lider ahora mismo (handoff planificado).
     void CollectLeaders(List<IReplicaHandoff> into);
 
+    // Particion con log en disco al arrancar (LocalLog): crea su replica sin esperar a una llamada, asi el cluster reiniciado elige lideres.
+    void Recover(int partition);
+
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
 }
@@ -31,9 +34,10 @@ internal interface IReplicaHandoff
 }
 
 /// <summary>
-/// Particiones de una unidad de grains en este host. Las replicas se crean al primer uso (llamada o mensaje Raft de un votante),
-/// solo en las particiones de las que este host es replica y solo tras <see cref="GrainsHost.Start"/>. Una replica caida se
-/// sustituye por otra nueva (encarnacion nueva, log vacio: vuelve como aprendiz), con un tope de reconstrucciones por particion.
+/// Particiones de una unidad de grains en este host. Las replicas se crean al primer uso (llamada o mensaje Raft de un votante), o al
+/// arrancar si su log esta en disco, solo en las particiones de las que este host es replica y solo tras <see cref="GrainsHost.Start"/>.
+/// Una replica caida se sustituye por otra nueva (encarnacion nueva; con LocalLog parte del log en disco, con Memory de un log vacio y
+/// vuelve como aprendiz), con un tope de reconstrucciones por particion.
 /// </summary>
 public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRuntime
     where TKey : notnull, IEquatable<TKey>
@@ -191,6 +195,14 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
+    void IGrainUnitRuntime.Recover(int partition)
+    {
+        if (_options.Durability != GrainDurability.Memory && (uint)partition < (uint)_voters.Length && _voters[partition] is not null)
+        {
+            GetOrCreate(partition);
+        }
+    }
+
     Task IGrainUnitRuntime.CloseAsync()
     {
         lock (_gate)
@@ -276,7 +288,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
             Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
-            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers, _host.Messages);
+            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers, _host.Messages, _options.Durability);
         _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
         return replica;

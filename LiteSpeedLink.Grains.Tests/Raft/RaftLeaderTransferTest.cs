@@ -57,6 +57,41 @@ public class RaftLeaderTransferTest
         leader.Propose(Data, cluster.Now).Should().BeTrue();
     }
 
+    sealed class DiskJournal : IRaftLogJournal
+    {
+        public void Appended(long fromIndex, ReadOnlySpan<RaftEntry> entries) { }
+
+        public void Restored(RaftSnapshot snapshot) { }
+    }
+
+    // P3b: el destino se reinicia con su log (LocalLog) y recibe el TimeoutNow antes de ningun Append de su nueva encarnacion (aun no conoce
+    // al lider). Es del lider de su termino: hace campana y gana, en vez de ignorarlo y dejar que la transferencia aborte.
+    [Fact]
+    public void RestartedTargetWithItsLogTakesTheTimeoutNow()
+    {
+        var (cluster, leader, target, _) = Elected();
+        leader.Propose(Data, cluster.Now).Should().BeTrue();
+        cluster.Drain(leader.Id);
+        cluster.Run(2 * cluster.Options.HeartbeatIntervalMs);
+
+        var slice = new List<RaftEntry>();
+        target.Log.Slice(1, (int)target.Log.LastIndex, slice);
+        var disk = new RaftLog();
+        disk.Append(0, 0, [.. slice]);
+        disk.Journal = new DiskJournal();
+        var restarted = cluster.Restart(target.Id, disk);
+        restarted.Recovering.Should().BeFalse();
+        restarted.Leader.Should().Be(0);
+
+        long term = leader.Term;
+        leader.TransferLeadership(target.Id, cluster.Now).Should().BeTrue();
+        cluster.Drain(leader.Id);
+
+        restarted.Role.Should().Be(RaftRole.Leader);
+        restarted.Term.Should().Be(term + 1);
+        leader.Leader.Should().Be(restarted.Id);
+    }
+
     [Fact]
     public void TransferMovesLeadershipToTheTarget()
     {

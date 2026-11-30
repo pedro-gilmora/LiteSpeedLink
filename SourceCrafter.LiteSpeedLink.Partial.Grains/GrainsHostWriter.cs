@@ -211,6 +211,7 @@ public sealed class GrainsHostWriter : LslHostWriter
 
             code.Append("                __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
                 .Append(u.Field).Append("_State>(").Append(u.UnitId).Append(", new() { Partitions = ").Append(u.Partitions).Append(", Replicas = ").Append(u.Replicas)
+                .Append(", Durability = ").Append(u.DurabilityExpression)
                 .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n                [\n");
 
             // (id de operacion de LSL, handler, [Durable]): el nodo despacha por id; uno desconocido responde Failed.

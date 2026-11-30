@@ -7,4 +7,6 @@ public sealed class GrainUnitOptions
     // Votantes por particion: impar y >= 3 (y <= hosts de la topologia). Replicas = 1 no existe en este runtime: un solo host es el
     // camino de P1 (GrainTable), sin Raft.
     public int Replicas { get; init; } = 3;
+
+    public GrainDurability Durability { get; init; }
 }
