@@ -48,6 +48,13 @@ public sealed class GrainsOptions
     public int KeepAliveRetryCount { get; set; } = 3;
 
     /// <summary>
+    /// Handoff planificado al cerrar el host (spec 6.8): antes de parar, cada particion que lidera pasa su liderazgo a un seguidor al dia, y
+    /// los clientes ven una pausa de una ronda en vez de una eleccion. Plazo total de ese paso; lo que no pase a tiempo se para como antes
+    /// (eleccion mas replay). 0 lo desactiva. Solo el host.
+    /// </summary>
+    public int HandoffTimeoutMs { get; set; } = 5000;
+
+    /// <summary>
     /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
     /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Plaintext"/>.
     /// </summary>

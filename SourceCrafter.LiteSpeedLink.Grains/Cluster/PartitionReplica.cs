@@ -26,7 +26,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// queda inutil (el host la reconstruye como learner).</item>
 /// </list>
 /// </summary>
-public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStagedStateSource<TKey>, IAsyncDisposable, IDeadlineTarget
+public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStagedStateSource<TKey>, IAsyncDisposable, IDeadlineTarget, IReplicaHandoff
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
     where TStateCodec : struct, IStateCodec<TState>
@@ -58,6 +58,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     long _epoch;
     bool _faulted;
     bool _disposed;
+
+    // Handoff planificado en curso (solo desde el executor).
+    HandoffWork? _handoff;
 
     readonly ConcurrentQueue<RaftMessage> _inbox = new();
     readonly InboxWork _inboxWork;
@@ -242,6 +245,100 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         }
 
         _node.LeaderUnreachable(leaderId, _clock(), rank);
+    }
+
+    /// <summary>
+    /// Handoff planificado (spec 6.8): si esta replica lidera, deja de admitir (las llamadas nuevas responden Electing con el destino), deja
+    /// que lo admitido se comprometa y publique bajo el lease y transfiere el liderazgo al seguidor con mayor match que no esta en Recovering
+    /// (empates rotados por particion, para repartir los destinos). Completa true si el liderazgo paso a otro nodo; false si no lideraba, no
+    /// habia destino, la transferencia aborto, <paramref name="token"/> se cancelo antes de pedirla (la particion vuelve a admitir) o la
+    /// replica se cerro. Nunca lanza por esos desenlaces. Desde cualquier hilo.
+    /// </summary>
+    public Task<bool> HandOffAsync(CancellationToken token)
+    {
+        var work = new HandoffWork(this, token);
+        _executor.Post(work);
+        return work.Task;
+    }
+
+    void OnHandoff(HandoffWork work)
+    {
+        int target = _faulted || _disposed || _handoff is not null || _node.Role != RaftRole.Leader ? 0 : HandoffTarget();
+        if (target == 0)
+        {
+            work.TrySetResult(false);
+            return;
+        }
+
+        _handoff = work;
+        _machine.BeginHandoff(target, _clock());
+        work.Listen();
+        CheckHandoff();
+    }
+
+    void OnCancelHandoff(HandoffWork work)
+    {
+        if (_handoff != work)
+        {
+            return;
+        }
+
+        _handoff = null;
+        if (!_faulted && !_disposed)
+        {
+            _machine.CancelHandoff();
+        }
+
+        work.Complete(false);
+    }
+
+    // Tras cada drenaje con handoff: completa al verse otro lider, o siguiendo de lider sin handoff (aborto o destino rechazado). Sin lider
+    // conocido (perdio el quorum, o voto al destino y aun no le oyo) sigue esperando, como mucho hasta la cancelacion.
+    void CheckHandoff()
+    {
+        if (_handoff is not { } work)
+        {
+            return;
+        }
+
+        bool moved;
+        if (_node.Role == RaftRole.Leader)
+        {
+            if (_machine.HandingOff)
+            {
+                return;
+            }
+
+            moved = false;
+        }
+        else if (_node.Leader == 0)
+        {
+            return;
+        }
+        else
+        {
+            moved = true;
+        }
+
+        _handoff = null;
+        work.Complete(moved);
+    }
+
+    int HandoffTarget()
+    {
+        int target = 0;
+        long best = -1;
+        for (int k = 0; k < _voters.Length; k++)
+        {
+            int id = _voters[(Partition + k) % _voters.Length];
+            if (id != SelfId && !_node.PeerRecovering(id) && _node.MatchIndexOf(id) > best)
+            {
+                best = _node.MatchIndexOf(id);
+                target = id;
+            }
+        }
+
+        return target;
     }
 
     // Un solo Tick en cola a la vez: si el executor va atrasado, los ticks se funden.
@@ -444,6 +541,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         SyncEpoch();
         _leader = _node.Role == RaftRole.Leader ? _node.Id : _node.Leader;
         _recovering = _node.Recovering;
+
+        // Handoff: tras publicar (lo retenido sale bajo el lease), la transferencia si ya esta todo asentado; su TimeoutNow sale ya.
+        if (_handoff is not null)
+        {
+            _machine.ContinueHandoff(now);
+            SendMessages();
+            CheckHandoff();
+        }
     }
 
     void SendMessages()
@@ -636,6 +741,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         _faulted = true;
         _leader = 0;
+        _handoff?.Complete(false);
+        _handoff = null;
         foreach (Pending pending in _pending.Values)
         {
             pending.Complete(FaultReply);
@@ -664,6 +771,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     {
         _disposed = true;
         _leader = 0;
+        _handoff?.Complete(false);
+        _handoff = null;
         foreach (Pending pending in _pending.Values)
         {
             pending.Complete(DisposedReply);
@@ -819,6 +928,42 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
                 TrySetException(ex);
             }
         }
+    }
+
+    // Pedido de handoff (trabajo del executor) y su desenlace. Cancelar el token encola su cancelacion en el executor.
+    sealed class HandoffWork : TaskCompletionSource<bool>, IExecutorWork
+    {
+        readonly PartitionReplica<TKey, TCodec, TState, TStateCodec> _owner;
+        readonly CancellationToken _token;
+        CancellationTokenRegistration _registration;
+
+        public HandoffWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, CancellationToken token)
+            : base(TaskCreationOptions.RunContinuationsAsynchronously)
+        {
+            _owner = owner;
+            _token = token;
+        }
+
+        public void Run() => _owner.OnHandoff(this);
+
+        public void Listen() => _registration = _token.Register(static state =>
+        {
+            var work = (HandoffWork)state!;
+            work._owner._executor.Post(new CancelHandoffWork(work._owner, work));
+        }, this);
+
+        public void Complete(bool moved)
+        {
+            if (TrySetResult(moved))
+            {
+                _registration.Unregister();
+            }
+        }
+    }
+
+    sealed class CancelHandoffWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, HandoffWork work) : IExecutorWork
+    {
+        public void Run() => owner.OnCancelHandoff(work);
     }
 
     sealed class DisposeWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner)

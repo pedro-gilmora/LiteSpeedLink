@@ -30,7 +30,7 @@ public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<
 /// llamada que falla: responde Failed, nunca ejecuta otra operacion. Epoch o unidad desconocidos y cuerpos mal formados lanzan
 /// (<see cref="RejectedCalls"/>). Un handler que lanza responde Failed con <c>ex.Message</c> (UTF-8) al cliente del cluster: no poner
 /// secretos ni datos internos en los mensajes de excepcion de los grains.</item>
-/// <item>Ciclo de vida: unidades antes de <see cref="StartAsync"/>; al cerrar, primero deja de aceptar, luego cierra el host (lo
+/// <item>Ciclo de vida: unidades antes de <see cref="StartAsync"/>; al cerrar, primero el handoff planificado (<see cref="GrainsOptions.HandoffTimeoutMs"/>), luego deja de aceptar, luego cierra el host (lo
 /// pendiente responde NotLeader(0) y el almacen se libera), espera a las conexiones y por ultimo cierra las colas de salida.</item>
 /// </list>
 /// </summary>
@@ -41,6 +41,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     readonly PeerListener _listener;
     readonly long _epoch;
     readonly bool _hasStatePath;
+    readonly int _handoffTimeoutMs;
     // Solo se escribe antes de Start (lo exige GrainsHost.AddUnit; AddPlacedUnit con _started); despues solo se lee.
     readonly Dictionary<int, IUnitEndpoint> _units = new();
     int _disposed;
@@ -49,8 +50,9 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     long _unidentifiedFrames;
     long _rejectedCalls;
 
-    GrainsNode(GrainsHost host, LslRaftTransport transport, ClusterCredentials credentials, bool hasStatePath)
+    GrainsNode(GrainsHost host, LslRaftTransport transport, ClusterCredentials credentials, bool hasStatePath, int handoffTimeoutMs)
     {
+        _handoffTimeoutMs = handoffTimeoutMs;
         _host = host;
         _transport = transport;
         _epoch = host.Topology.Epoch;
@@ -82,7 +84,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
             // Conexion perdida con un par (su host murio): las replicas que lo seguian adelantan su eleccion al fin de su stickiness.
             transport.PeerLost += host.PeerUnreachable;
-            return new GrainsNode(host, transport, credentials, hasStatePath);
+            return new GrainsNode(host, transport, credentials, hasStatePath, options.HandoffTimeoutMs);
         }
         catch
         {
@@ -177,6 +179,12 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        // Handoff con el listener y el transporte aun arriba: los clientes reciben Electing(destino) y los pares el TimeoutNow.
+        if (_started && _handoffTimeoutMs > 0 && _host.Fault is null)
+        {
+            await _host.HandOffAsync(TimeSpan.FromMilliseconds(_handoffTimeoutMs)).ConfigureAwait(false);
+        }
 
         _listener.Stop();
         await _host.DisposeAsync().ConfigureAwait(false);

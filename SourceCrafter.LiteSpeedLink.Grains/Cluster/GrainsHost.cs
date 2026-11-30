@@ -32,6 +32,7 @@ public sealed class GrainsHost : IAsyncDisposable
     long _droppedMessages;
     long _replicaRebuilds;
     long _incarnation;
+    TaskCompletionSource<int>? _handoff;
 
     public GrainsHost(
         GrainTopology topology, int selfIndex, GrainsHostOptions options, RaftOptions raft, IRaftStateStore store, IRaftTransport transport,
@@ -45,6 +46,7 @@ public sealed class GrainsHost : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(selfIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(selfIndex, topology.Count);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.TickIntervalMs, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.HandoffBatch, 1);
         Topology = topology;
         SelfIndex = selfIndex;
         _options = options;
@@ -158,6 +160,77 @@ public sealed class GrainsHost : IAsyncDisposable
         Interlocked.Exchange(ref _incarnation, Store.NextIncarnation());
         _transport.Bind(SelfIndex, OnReceive);
         _timer = new Timer(static state => ((GrainsHost)state!).OnTimer(), this, _options.TickIntervalMs, _options.TickIntervalMs);
+    }
+
+    /// <summary>
+    /// Handoff planificado (spec 6.8) antes de parar: cada particion que este host lidera pasa su liderazgo a un seguidor al dia, en tandas
+    /// de <see cref="GrainsHostOptions.HandoffBatch"/>. Deja de esperar al vencer <paramref name="timeout"/> (o con <paramref name="token"/>)
+    /// y devuelve cuantas particiones paso; las que no, se quedan como estaban (su parada sera eleccion mas replay). Idempotente: toda
+    /// llamada devuelve la misma tarea. Se puede cerrar el host a la vez (lo que quede responde como en el cierre); nunca lanza.
+    /// </summary>
+    public Task<int> HandOffAsync(TimeSpan timeout, CancellationToken token = default)
+    {
+        if (Volatile.Read(ref _handoff) is { } running)
+        {
+            return running.Task;
+        }
+
+        var handoff = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _handoff, handoff, null) is { } raced)
+        {
+            return raced.Task;
+        }
+
+        _ = RunHandoffAsync(handoff, timeout, token);
+        return handoff.Task;
+    }
+
+    async Task RunHandoffAsync(TaskCompletionSource<int> handoff, TimeSpan timeout, CancellationToken token)
+    {
+        int moved = 0;
+        try
+        {
+            if (Volatile.Read(ref _closed) == 0 && timeout > TimeSpan.Zero)
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+                limit.CancelAfter(timeout);
+                var leaders = new List<IReplicaHandoff>();
+                foreach (IGrainUnitRuntime unit in _unitList)
+                {
+                    unit.CollectLeaders(leaders);
+                }
+
+                for (int start = 0; start < leaders.Count && !limit.IsCancellationRequested && Volatile.Read(ref _closed) == 0; start += _options.HandoffBatch)
+                {
+                    var batch = new Task<bool>[Math.Min(_options.HandoffBatch, leaders.Count - start)];
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        batch[i] = leaders[start + i].HandOffAsync(limit.Token);
+                    }
+
+                    // Cada replica completa al cancelarse el plazo; WaitAsync solo cubre una que no llegara a hacerlo.
+                    try
+                    {
+                        await Task.WhenAll(batch).WaitAsync(limit.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+
+                    foreach (Task<bool> replica in batch)
+                    {
+                        if (replica.IsCompletedSuccessfully && replica.Result)
+                        {
+                            moved++;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            handoff.TrySetResult(moved);
+        }
     }
 
     /// <summary>Para el timer, cierra las replicas (lo pendiente responde NotLeader(0)), espera al pump y libera el almacen.</summary>

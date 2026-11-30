@@ -21,6 +21,7 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// drenar el nodo como tras un Step. <see cref="Advance"/> tambien re-propone lo que quedo preparado; sus mensajes salen con el
 /// siguiente drenaje.</item>
 /// <item>Si <see cref="ActivationEpoch"/> cambia, descartar las activaciones vivas: el estado se reconstruye desde <see cref="State"/>.</item>
+/// <item>Con <see cref="HandingOff"/>, tras cada <see cref="TakePublications"/>: <see cref="ContinueHandoff"/> y drenar los mensajes del nodo.</item>
 /// </list>
 /// <para>Record guarda sin copiar las memorias de estado y resultado hasta que se proponen y se publican: el llamador no debe
 /// reutilizarlas antes. Con <see cref="IStagedStateSource{TKey}"/>, el Record sin bytes marca la clave y Flush la serializa una
@@ -75,6 +76,10 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Ultimo indice aplicado por esta maquina (snapshot instalado o entry aplicado); la lectura por lease exige alcanzar el commit.
     long _applied;
 
+    // Handoff planificado (spec 6.8): destino (0 = ninguno) y si ya se pidio la transferencia al nodo.
+    int _handoffTarget;
+    bool _transferring;
+
     public PartitionMachine(RaftNode node, PartitionOptions options, IStagedStateSource<TKey>? stateSource = null)
     {
         ArgumentNullException.ThrowIfNull(node);
@@ -114,6 +119,12 @@ public sealed class PartitionMachine<TKey, TCodec>
             return Node.Leader != 0
                 ? Reject(CallStatus.NotLeader, 0, Node.Leader, 0)
                 : Reject(CallStatus.Electing, 0, 0, ElectingRetryMs);
+        }
+
+        // Handoff: nada nuevo entra; el cliente espera y repite en el destino, que sera el lider en una ronda.
+        if (_handoffTarget != 0 && HandingOff)
+        {
+            return Reject(CallStatus.Electing, 0, _handoffTarget, ElectingRetryMs);
         }
 
         // Lider aun sin lectura por lease (le falta una ronda confirmada): el cliente reintenta aqui mismo tras ElectingRetryMs.
@@ -371,6 +382,94 @@ public sealed class PartitionMachine<TKey, TCodec>
     }
 
     /// <summary>
+    /// Handoff planificado en curso (spec 6.8). Se acaba al perder el liderazgo (Fence), si la transferencia del nodo aborta (sigue de lider
+    /// con <see cref="RaftNode.TransferTarget"/> a 0), si el nodo no la acepta o con <see cref="CancelHandoff"/> antes de pedirla.
+    /// </summary>
+    public bool HandingOff
+    {
+        get
+        {
+            SyncLeadership();
+            if (_transferring && Node.TransferTarget == 0)
+            {
+                EndHandoff();
+            }
+
+            return _handoffTarget != 0;
+        }
+    }
+
+    /// <summary>
+    /// Handoff a <paramref name="target"/> (solo el lider, uno a la vez). Desde aqui <see cref="Admit"/> responde a toda llamada nueva
+    /// Electing(ElectingRetryMs, hint = target) sin admitirla, y los aparcados lo mismo (su hueco ya no se llenara aqui). Lo ya admitido
+    /// sigue: se graba, se compromete y publica bajo el lease. Sin nada pendiente (ver <see cref="ContinueHandoff"/>) pide la transferencia
+    /// al nodo, que suelta el lease.
+    /// </summary>
+    public void BeginHandoff(int target, long now)
+    {
+        SyncLeadership();
+        if (!_leading || _handoffTarget != 0 || target == 0 || target == Node.Id)
+        {
+            return;
+        }
+
+        _handoffTarget = target;
+        foreach (long id in _parked)
+        {
+            _tickets.Remove(id, out Ticket t);
+            var pairId = (t.ClientId, t.Key);
+            ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, pairId);
+            pair.Parked--;
+            if (pair.Executing == 0 && pair.Parked == 0 && pair.Uncommitted == 0)
+            {
+                _pairs.Remove(pairId);
+            }
+
+            _out.Add(new Publication(id, CallStatus.Electing, default, 0, target, ElectingRetryMs));
+        }
+
+        _parked.Clear();
+        ContinueHandoff(now);
+    }
+
+    /// <summary>
+    /// Con handoff en curso, tras cada <see cref="TakePublications"/> (y drenar luego los mensajes del nodo): si ya no queda nada de la
+    /// particion sin asentar (llamadas en curso, grabadas sin publicar, preparadas o propuestas sin aplicar), pide la transferencia al nodo.
+    /// Va despues de publicar: lo retenido sale con el lease que la transferencia suelta.
+    /// </summary>
+    public void ContinueHandoff(long now)
+    {
+        if (!HandingOff || _transferring || _tickets.Count > 0 || _stagedOrder.Count > 0 || _held.Count > 0 || _applied < Node.Log.LastIndex)
+        {
+            return;
+        }
+
+        if (Node.TransferLeadership(_handoffTarget, now))
+        {
+            _transferring = true;
+        }
+        else
+        {
+            EndHandoff();
+        }
+    }
+
+    /// <summary>Abandona el handoff si aun no se pidio la transferencia (la particion vuelve a admitir); si ya se pidio, sigue su curso.</summary>
+    public void CancelHandoff()
+    {
+        if (HandingOff && !_transferring)
+        {
+            EndHandoff();
+        }
+    }
+
+    void EndHandoff()
+    {
+        _handoffTarget = 0;
+        _transferring = false;
+    }
+
+    /// <summary>
     /// Claves cuyo estado comprometido aun no es el ultimo grabado: preparadas sin proponer o con entries propuestos sin aplicar (todo
     /// entry lleva registros de llamada, y cada uno cuenta en su par hasta aplicarse). El resto puede recrear su activacion de
     /// <see cref="State"/> sin perder nada.
@@ -610,6 +709,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         _pushedBack = false;
         _released.Clear();
         _readyTerm = 0;
+        EndHandoff();
     }
 
     static Admission Reject(CallStatus status, long watermark, int leaderHint, int retryAfterMs) =>

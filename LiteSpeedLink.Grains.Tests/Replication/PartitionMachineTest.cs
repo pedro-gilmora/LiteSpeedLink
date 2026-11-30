@@ -36,6 +36,57 @@ public class PartitionMachineTest
         c[l].State.Watermark(1, 1).Should().Be(1);
     }
 
+    // Handoff (spec 6.8): lo admitido sigue y publica bajo el lease; lo nuevo responde Electing con el destino; la transferencia sale al
+    // quedar todo asentado.
+    [Fact]
+    public void HandoffStopsAdmittingAndTransfersOnceSettled()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        int target = c.Raft.Nodes.First(n => n.Id != l).Id;
+        var sent = new List<RaftMessageType>();
+        c.Raft.Drop = m =>
+        {
+            if (m.From == l)
+            {
+                sent.Add(m.Type);
+            }
+
+            return false;
+        };
+
+        var running = c.Admit(l, client: 1, key: 1, seq: 1, durable: true);
+        running.Kind.Should().Be(AdmissionKind.Execute);
+        c[l].BeginHandoff(target, c.Now(l));
+        c[l].HandingOff.Should().BeTrue();
+
+        var refused = c.Admit(l, client: 2, key: 2, seq: 1);
+        refused.Kind.Should().Be(AdmissionKind.Rejected);
+        refused.Status.Should().Be(CallStatus.Electing);
+        refused.LeaderHint.Should().Be(target);
+        refused.RetryAfterMs.Should().Be(c[l].ElectingRetryMs);
+
+        c.Drain(l);
+        c.Run(c.Raft.Options.HeartbeatIntervalMs);
+        sent.Should().NotContain(RaftMessageType.TimeoutNow, "a call is still running");
+        c[l].Node.TransferTarget.Should().Be(0);
+        c[l].Node.HasLease(c.Now(l)).Should().BeTrue();
+
+        c.Record(l, running.Ticket, state: [1], result: [7]).Should().BeTrue();
+        c.Flush(l);
+        var reply = c.PublicationsOf(l, running.Ticket).Should().ContainSingle().Subject;
+        reply.Status.Should().Be(CallStatus.Ok);
+        reply.Result.ToArray().Should().Equal(7);
+
+        c.Drain(l);
+        sent.Should().Contain(RaftMessageType.TimeoutNow);
+        c.Run(c.Raft.Options.HeartbeatIntervalMs);
+        c.Raft[target].Role.Should().Be(RaftRole.Leader);
+        c[l].Node.Role.Should().Be(RaftRole.Follower);
+        c[l].HandingOff.Should().BeFalse();
+        c[target].State.Watermark(1, 1).Should().Be(1, "the committed call is on the target");
+    }
+
     [Fact]
     public void CoalescesStateOncePerKeyPerFlush()
     {

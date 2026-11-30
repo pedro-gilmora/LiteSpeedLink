@@ -17,8 +17,17 @@ internal interface IGrainUnitRuntime
     // La conexion con el host del nodo se cayo: las replicas que lo siguen adelantan su eleccion.
     void PeerUnreachable(int nodeId);
 
+    // Replicas vivas que se creen lider ahora mismo (handoff planificado).
+    void CollectLeaders(List<IReplicaHandoff> into);
+
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
+}
+
+// Replica que el host mueve en un handoff planificado, sin conocer sus tipos genericos.
+internal interface IReplicaHandoff
+{
+    Task<bool> HandOffAsync(CancellationToken token);
 }
 
 /// <summary>
@@ -168,6 +177,17 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         for (int i = 0; i < _replicas.Length; i++)
         {
             Volatile.Read(ref _replicas[i])?.LeaderUnreachable(nodeId);
+        }
+    }
+
+    void IGrainUnitRuntime.CollectLeaders(List<IReplicaHandoff> into)
+    {
+        for (int i = 0; i < _replicas.Length; i++)
+        {
+            if (Volatile.Read(ref _replicas[i]) is { IsLeader: true } replica)
+            {
+                into.Add(replica);
+            }
         }
     }
 

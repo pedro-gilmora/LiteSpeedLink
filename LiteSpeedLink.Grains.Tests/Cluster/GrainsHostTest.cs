@@ -216,6 +216,81 @@ public class GrainsHostTest
         cluster.Hosts.Should().OnlyContain(host => host.Fault == null);
     }
 
+    // Host 0 lidera las particiones que se crean desde el: sus replicas nacen antes y ganan la primera eleccion.
+    static async Task LeadFromHostZeroAsync(HostTestCluster cluster, int partitions)
+    {
+        for (int partition = 0; partition < partitions; partition++)
+        {
+            await cluster.Units[0].InvokeAsync(new CallRequest<long>(1, HostTestCluster.KeyFor(partition), 1, 0, false), Increment, default, default);
+        }
+
+        Eventually(() => cluster.Units[0].LedPartitions == partitions && cluster.Hosts.All(h => h.LiveReplicas == partitions));
+    }
+
+    [Fact]
+    public async Task HandOffMovesEveryLedPartition()
+    {
+        await using var cluster = new HostTestCluster(handoffBatch: 16);
+        await LeadFromHostZeroAsync(cluster, HostTestCluster.Partitions);
+
+        int moved = await cluster.Hosts[0].HandOffAsync(ClusterTime.Of(TimeSpan.FromSeconds(5)));
+
+        moved.Should().Be(HostTestCluster.Partitions);
+        cluster.Units[0].LedPartitions.Should().Be(0);
+        Eventually(() => cluster.Units[1].LedPartitions + cluster.Units[2].LedPartitions == HostTestCluster.Partitions);
+        cluster.Units[1].LedPartitions.Should().BePositive("targets are spread over the followers");
+        cluster.Units[2].LedPartitions.Should().BePositive("targets are spread over the followers");
+        cluster.Hosts.Should().OnlyContain(h => h.Fault == null);
+    }
+
+    [Fact]
+    public async Task CallsDuringHandoffLandOnTheTarget()
+    {
+        await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 4);
+        long[] keys = Enumerable.Range(0, 32).Select(i => (long)i * 7919).ToArray();
+        LoadRun load = cluster.StartLoad(keys, window: 4, durationMs: 2500, durablePercent: 100);
+
+        await load.At(1000);
+        int host = cluster.MostLeadingHost();
+        host.Should().BeGreaterThanOrEqualTo(0, "some host leads partitions under load");
+        int led = cluster.UnitOf(host)!.LedPartitions;
+        int moved = await cluster.Host(host)!.HandOffAsync(ClusterTime.Of(TimeSpan.FromSeconds(5)));
+
+        moved.Should().Be(led);
+        cluster.UnitOf(host)!.LedPartitions.Should().Be(0);
+        await cluster.VerifyAsync(load);
+        cluster.Executions.Values.Should().OnlyContain(n => n == 1, "a planned handoff re-executes nothing");
+    }
+
+    [Fact]
+    public async Task HandoffWithoutACaughtUpFollowerStopsWithinTheTimeout()
+    {
+        await using var cluster = new HostTestCluster();
+        await LeadFromHostZeroAsync(cluster, 8);
+        cluster.Network.Isolate(0);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        int moved = await cluster.Hosts[0].HandOffAsync(TimeSpan.FromMilliseconds(500));
+
+        moved.Should().Be(0);
+        watch.ElapsedMilliseconds.Should().BeLessThan(ClusterTime.Ms(1500));
+    }
+
+    [Fact]
+    public async Task DisposeDuringHandoffCompletes()
+    {
+        await using var cluster = new HostTestCluster();
+        await LeadFromHostZeroAsync(cluster, 16);
+
+        Task<int> handoff = cluster.Hosts[0].HandOffAsync(ClusterTime.Of(TimeSpan.FromSeconds(5)));
+        Task dispose = cluster.Hosts[0].DisposeAsync().AsTask();
+        await Task.WhenAll(handoff, dispose).WaitAsync(ClusterTime.Of(TimeSpan.FromSeconds(10)));
+
+        await cluster.Hosts[0].DisposeAsync();
+        (await cluster.Hosts[0].HandOffAsync(TimeSpan.FromSeconds(5))).Should().Be(await handoff, "the handoff is idempotent");
+        cluster.Hosts[0].LiveReplicas.Should().Be(0);
+    }
+
     [Fact]
     public async Task DisposeCompletesPendingCalls()
     {
@@ -593,7 +668,7 @@ public sealed class HostTestCluster : IAsyncDisposable
     public const int Unit = 1;
     public const int Partitions = 64;
 
-    public HostTestCluster(int hosts = 3, Func<int, IRaftStateStore>? store = null, Func<int, IRaftTransport, IRaftTransport>? transport = null)
+    public HostTestCluster(int hosts = 3, Func<int, IRaftStateStore>? store = null, Func<int, IRaftTransport, IRaftTransport>? transport = null, int handoffBatch = 64)
     {
         Topology = new GrainTopology(1, Enumerable.Range(0, hosts).Select(i => new GrainHostInfo($"host-{i}", null)).ToArray());
         Stores = new IRaftStateStore[hosts];
@@ -603,7 +678,7 @@ public sealed class HostTestCluster : IAsyncDisposable
         {
             Stores[i] = store?.Invoke(i) ?? new MemoryRaftStateStore();
             IRaftTransport wire = Network.Transport(i);
-            Hosts[i] = new GrainsHost(Topology, i, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs }, ClusterTestKit.Raft,
+            Hosts[i] = new GrainsHost(Topology, i, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs, HandoffBatch = handoffBatch }, ClusterTestKit.Raft,
                 Stores[i], transport?.Invoke(i, wire) ?? wire);
             Units[i] = Hosts[i].AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = Partitions, Replicas = 3 }, new PartitionOptions());
         }

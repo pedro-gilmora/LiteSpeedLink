@@ -29,6 +29,7 @@ public sealed class PartitionTestCluster
             long now = Now(node.Id);
             machine.Advance(now);
             machine.TakePublications(Publications[node.Id - 1], now);
+            machine.ContinueHandoff(now);
         };
     }
 

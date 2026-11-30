@@ -350,6 +350,13 @@ public sealed class RaftNode
     /// <summary>Lider: destino de la transferencia de liderazgo en curso (0 = ninguna).</summary>
     public int TransferTarget => _transferTarget;
 
+    /// <summary>Lider: la ultima respuesta del votante <paramref name="id"/> llego de una encarnacion en Recovering (no puede recibir el liderazgo).</summary>
+    public bool PeerRecovering(int id)
+    {
+        int i = IndexOf(id);
+        return i >= 0 && i != _self && _peerRecovering[i];
+    }
+
     /// <summary>
     /// Transferencia de liderazgo (spec 6.8). Solo el lider y sin otra en curso; <paramref name="target"/> es otro votante que no esta en
     /// Recovering (0 = el de mayor match). Devuelve false sin hacer nada si no se puede.
