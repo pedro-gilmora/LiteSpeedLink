@@ -1,0 +1,573 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Runtime.InteropServices;
+
+using Microsoft.Win32.SafeHandles;
+
+using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
+
+namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
+
+/// <summary>
+/// WAL del host para los logs Raft (Durability = LocalLog). Segmentos <c>wal-{n:D8}.log</c> de frames
+/// <c>[len u32][crc payload u32][crc cabecera u32][payload]</c>; cada commit es un frame, asi que se aplica entero o no se aplica.
+/// Registros por particion: Entries (sustituye desde un indice) y Snapshot (su contenido va en <c>snap-{unit}-{partition}-{indice}.bin</c>,
+/// durable antes del registro, y el registro siempre con fsync). Un registro con Reset no depende de nada anterior de su particion:
+/// al reabrir se ignora lo que lo precede, y un segmento se puede borrar cuando ninguna particion tiene su ultimo Reset en el o antes.
+/// Para liberar el segmento mas viejo se reescribe cada particion anclada en el (copy-forward: Reset con el snapshot actual, que
+/// referencia el fichero existente, mas el sufijo vivo).
+/// </summary>
+internal sealed class RaftLogFiles : IDisposable
+{
+    const byte EntriesKind = 3;
+    const byte SnapshotKind = 4;
+    const byte ResetFlag = 1;
+    const int FrameHeader = 12;
+    const int MaxRetainedPayload = 8 * 1024 * 1024;
+
+    readonly string _dir;
+    readonly long _segmentBytes;
+    readonly int _maxSegments;
+
+    // Staging: el llamador tiene el cerrojo del almacen. Se intercambia con el lote al empezar el commit.
+    List<Staged> _staged = new();
+    List<Staged> _batch = new();
+    List<RaftEntry> _stagedEntries = new();
+    List<RaftEntry> _batchEntries = new();
+    bool _stagedSync;
+    bool _batchSync;
+
+    // Solo desde el commit (el almacen lo serializa) y la apertura. Lo que hay en disco por particion, sin copiar datos.
+    readonly Dictionary<(int Unit, int Partition), Part> _parts = new();
+    readonly Dictionary<(int Unit, int Partition), RaftLog> _loaded = new();
+    readonly List<long> _segments = new();
+    readonly List<Part> _anchored = new();
+    readonly List<string> _obsolete = new();
+    readonly List<RaftEntry> _slice = new();
+    ArrayBufferWriter<byte> _payload = new();
+
+    // Guardado por _fileLock: el segmento cabeza y lo escrito frente a lo sincronizado (el timer hace fsync fuera del cerrojo).
+    readonly object _fileLock = new();
+    SafeFileHandle _head;
+    long _headLength;
+    long _writeSeq;
+    long _syncedSeq;
+    bool _disposed;
+
+    readonly Timer? _timer;
+    long _fsyncs;
+    volatile Exception? _fault;
+
+    sealed class Part
+    {
+        public RaftLog Log = new();
+        public long Anchor;
+        public long SnapshotLength;
+        public uint SnapshotCrc;
+        // Solo al abrir: hubo registros antes del primer Reset (muertos si luego aparece uno).
+        public bool Anchored;
+        public bool Skipped;
+    }
+
+    readonly record struct Staged(int Unit, int Partition, long From, int Offset, int Count, RaftSnapshot? Snapshot);
+
+    public RaftLogFiles(string directory, int flushMs, long segmentBytes, int maxSegments = 4)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(flushMs);
+        ArgumentOutOfRangeException.ThrowIfLessThan(segmentBytes, 1024);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSegments, 2);
+        _dir = directory;
+        _segmentBytes = segmentBytes;
+        _maxSegments = maxSegments;
+        Directory.CreateDirectory(_dir);
+        foreach (string temp in Directory.EnumerateFiles(_dir, "*.tmp")) File.Delete(temp);
+
+        foreach (string file in Directory.EnumerateFiles(_dir, "wal-*.log"))
+        {
+            if (long.TryParse(Path.GetFileNameWithoutExtension(file)[4..], NumberStyles.None, CultureInfo.InvariantCulture, out long n)) _segments.Add(n);
+        }
+
+        _segments.Sort();
+        for (int k = 0; k < _segments.Count; k++) Replay(_segments[k], last: k == _segments.Count - 1);
+        Load();
+
+        if (_segments.Count == 0)
+        {
+            _segments.Add(0);
+            _head = CreateSegment(0);
+        }
+        else
+        {
+            _head = File.OpenHandle(SegmentPath(_segments[^1]), FileMode.Open, FileAccess.Write, FileShare.Read);
+            _headLength = RandomAccess.GetLength(_head);
+        }
+
+        if (flushMs > 0) _timer = new Timer(static s => ((RaftLogFiles)s!).FlushTick(), this, flushMs, flushMs);
+    }
+
+    public long Fsyncs => Interlocked.Read(ref _fsyncs);
+
+    public IReadOnlyCollection<(int Unit, int Partition)> Persisted { get; private set; } = [];
+
+    public bool HasStaged => _staged.Count > 0;
+
+    public Exception? Fault => _fault;
+
+    // Una vez por particion; el llamador tiene el cerrojo del almacen.
+    public RaftLog? Take(int unit, int partition) => _loaded.Remove((unit, partition), out var log) ? log : null;
+
+    public void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)
+    {
+        _staged.Add(new Staged(unit, partition, fromIndex, _stagedEntries.Count, entries.Length, null));
+        _stagedEntries.AddRange(entries);
+        _stagedSync |= sync;
+    }
+
+    // Siempre con fsync: el fichero del snapshot anterior se borra en este commit.
+    public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot)
+    {
+        _staged.Add(new Staged(unit, partition, 0, 0, 0, snapshot));
+        _stagedSync = true;
+    }
+
+    // Pasa lo staged al lote del siguiente Commit; el llamador tiene el cerrojo del almacen.
+    public void TakeStaged()
+    {
+        (_staged, _batch) = (_batch, _staged);
+        (_stagedEntries, _batchEntries) = (_batchEntries, _stagedEntries);
+        _batchSync = _stagedSync;
+        _stagedSync = false;
+    }
+
+    // Escribe el lote (uno a la vez: el almacen lo llama con su gate de I/O). Un fallo deja el WAL inutilizable (fail-stop).
+    public void Commit()
+    {
+        if (_fault is { } fault) throw new InvalidOperationException("WAL de Raft inutilizable tras un fallo.", fault);
+        if (_batch.Count == 0) return;
+        try
+        {
+            StartPayload();
+            _anchored.Clear();
+            foreach (var record in _batch)
+            {
+                var key = (record.Unit, record.Partition);
+                if (!_parts.TryGetValue(key, out var part)) _parts.Add(key, part = new Part());
+
+                if (record.Snapshot is { } snapshot)
+                {
+                    var log = part.Log;
+                    // No mas nuevo que la base: Restore lo ignoraria (el diario no los reporta).
+                    if (snapshot.LastIndex < log.FirstIndex) continue;
+                    uint crc = WriteSnapshotFile(record.Unit, record.Partition, snapshot);
+                    bool reset = !(snapshot.LastIndex < log.LastIndex && log.Matches(snapshot.LastIndex, snapshot.LastTerm));
+                    if (log.Snapshot is { } previous && previous.LastIndex != snapshot.LastIndex)
+                        _obsolete.Add(SnapshotPath(record.Unit, record.Partition, previous.LastIndex));
+                    if (reset) Reanchor(part);
+                    part.Log.Restore(new RaftSnapshot(snapshot.LastIndex, snapshot.LastTerm, default));
+                    part.SnapshotLength = snapshot.Data.Length;
+                    part.SnapshotCrc = crc;
+                    AppendSnapshot(reset, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, crc);
+                }
+                else
+                {
+                    var entries = CollectionsMarshal.AsSpan(_batchEntries).Slice(record.Offset, record.Count);
+                    bool reset = record.From == 1 && part.Log.Snapshot is null;
+                    if (reset) Reanchor(part);
+                    part.Log.ReplaceFrom(record.From, entries);
+                    AppendEntries(reset, key, record.From, entries);
+                }
+            }
+
+            long segment = WriteFrame();
+            foreach (var part in _anchored) part.Anchor = segment;
+            if (_batchSync) Sync();
+
+            foreach (string path in _obsolete) File.Delete(path);
+            _obsolete.Clear();
+
+            while (_segments.Count > _maxSegments && _segments[0] != _segments[^1]) FreeOldest();
+        }
+        catch (Exception ex)
+        {
+            _fault = ex;
+            throw;
+        }
+        finally
+        {
+            _batch.Clear();
+            _batchEntries.Clear();
+            if (_payload.Capacity > MaxRetainedPayload) _payload = new ArrayBufferWriter<byte>();
+        }
+    }
+
+    public void Dispose()
+    {
+        _timer?.Dispose();
+        lock (_fileLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try
+            {
+                if (_fault is null && _writeSeq != _syncedSeq) RandomAccess.FlushToDisk(_head);
+            }
+            finally
+            {
+                _head.Dispose();
+            }
+        }
+    }
+
+    void Reanchor(Part part)
+    {
+        part.Log = new RaftLog();
+        _anchored.Add(part);
+    }
+
+    // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra.
+    void FreeOldest()
+    {
+        long oldest = _segments[0];
+        StartPayload();
+        _anchored.Clear();
+        foreach (var (key, part) in _parts)
+        {
+            if (part.Anchor > oldest) continue;
+            var log = part.Log;
+            _slice.Clear();
+            log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
+            if (log.Snapshot is { } snapshot)
+            {
+                AppendSnapshot(reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                AppendEntries(reset: false, key, log.FirstIndex, CollectionsMarshal.AsSpan(_slice));
+            }
+            else
+            {
+                AppendEntries(reset: true, key, 1, CollectionsMarshal.AsSpan(_slice));
+            }
+
+            _anchored.Add(part);
+        }
+
+        if (_anchored.Count > 0)
+        {
+            long segment = WriteFrame();
+            foreach (var part in _anchored) part.Anchor = segment;
+            Sync();
+        }
+
+        File.Delete(SegmentPath(oldest));
+        _segments.RemoveAt(0);
+    }
+
+    void StartPayload()
+    {
+        _payload.Clear();
+        _payload.GetSpan(FrameHeader);
+        _payload.Advance(FrameHeader);
+    }
+
+    // Devuelve el segmento donde quedo el frame. Rueda antes si no cabe (un frame mayor que un segmento va solo en el suyo).
+    long WriteFrame()
+    {
+        var frame = MemoryMarshal.AsMemory(_payload.WrittenMemory).Span;
+        var payload = frame[FrameHeader..];
+        BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)payload.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(frame[4..], FileRaftStateStore.Crc32C(payload));
+        BinaryPrimitives.WriteUInt32LittleEndian(frame[8..], FileRaftStateStore.Crc32C(frame[..8]));
+        lock (_fileLock)
+        {
+            if (_headLength > 0 && _headLength + frame.Length > _segmentBytes) Roll();
+            RandomAccess.Write(_head, frame, _headLength);
+            _headLength += frame.Length;
+            _writeSeq++;
+            return _segments[^1];
+        }
+    }
+
+    // Con _fileLock: el segmento lleno queda sincronizado antes de abrir el siguiente, asi un tail roto solo puede estar en el ultimo.
+    void Roll()
+    {
+        if (_writeSeq != _syncedSeq)
+        {
+            RandomAccess.FlushToDisk(_head);
+            Interlocked.Increment(ref _fsyncs);
+            _syncedSeq = _writeSeq;
+        }
+
+        _head.Dispose();
+        long next = _segments[^1] + 1;
+        _head = CreateSegment(next);
+        _segments.Add(next);
+        _headLength = 0;
+    }
+
+    void Sync()
+    {
+        SafeFileHandle head;
+        long mark;
+        lock (_fileLock)
+        {
+            if (_writeSeq == _syncedSeq) return;
+            head = _head;
+            mark = _writeSeq;
+        }
+
+        // Solo Commit rueda el segmento y Commit es quien llama: el handle sigue abierto.
+        RandomAccess.FlushToDisk(head);
+        Interlocked.Increment(ref _fsyncs);
+        lock (_fileLock) _syncedSeq = Math.Max(_syncedSeq, mark);
+    }
+
+    void FlushTick()
+    {
+        SafeFileHandle head;
+        long mark;
+        lock (_fileLock)
+        {
+            if (_disposed || _fault is not null || _writeSeq == _syncedSeq) return;
+            head = _head;
+            mark = _writeSeq;
+        }
+
+        try
+        {
+            RandomAccess.FlushToDisk(head);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Rodado o cerrado entre medias: ambos sincronizan antes de cerrar.
+            return;
+        }
+        catch (Exception ex)
+        {
+            _fault = ex;
+            return;
+        }
+
+        Interlocked.Increment(ref _fsyncs);
+        lock (_fileLock) _syncedSeq = Math.Max(_syncedSeq, mark);
+    }
+
+    SafeFileHandle CreateSegment(long n)
+    {
+        var handle = File.OpenHandle(SegmentPath(n), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+        if (!OperatingSystem.IsWindows()) FileRaftStateStore.SyncDirectory(_dir);
+        return handle;
+    }
+
+    uint WriteSnapshotFile(int unit, int partition, RaftSnapshot snapshot)
+    {
+        string path = SnapshotPath(unit, partition, snapshot.LastIndex);
+        string temp = path + ".tmp";
+        using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 0))
+        {
+            file.Write(snapshot.Data.Span);
+            file.Flush(true);
+        }
+
+        FileRaftStateStore.DurableMove(temp, path);
+        return FileRaftStateStore.Crc32C(snapshot.Data.Span);
+    }
+
+    void AppendEntries(bool reset, (int Unit, int Partition) key, long from, ReadOnlySpan<RaftEntry> entries)
+    {
+        AppendHead(EntriesKind, reset, key);
+        Varint.Write(_payload, (ulong)from);
+        Varint.Write(_payload, (ulong)entries.Length);
+        foreach (var entry in entries)
+        {
+            Varint.Write(_payload, (ulong)entry.Term);
+            Varint.WriteByte(_payload, (byte)entry.Kind);
+            Varint.Write(_payload, (ulong)entry.Data.Length);
+            _payload.Write(entry.Data.Span);
+        }
+    }
+
+    void AppendSnapshot(bool reset, (int Unit, int Partition) key, long index, long term, long length, uint crc)
+    {
+        AppendHead(SnapshotKind, reset, key);
+        Varint.Write(_payload, (ulong)index);
+        Varint.Write(_payload, (ulong)term);
+        Varint.Write(_payload, (ulong)length);
+        Varint.Write(_payload, crc);
+    }
+
+    void AppendHead(byte kind, bool reset, (int Unit, int Partition) key)
+    {
+        Varint.WriteByte(_payload, kind);
+        Varint.WriteByte(_payload, reset ? ResetFlag : (byte)0);
+        Varint.Write(_payload, (ulong)key.Unit);
+        Varint.Write(_payload, (ulong)key.Partition);
+    }
+
+    // Frames hasta el primero malo. Malo con otro valido detras, o fuera del ultimo segmento: corrupcion (un corte no la produce,
+    // y cada segmento se sincroniza antes de abrir el siguiente). Si no, tail roto: se trunca.
+    void Replay(long segment, bool last)
+    {
+        string path = SegmentPath(segment);
+        byte[] bytes = File.ReadAllBytes(path);
+        ReadOnlySpan<byte> source = bytes;
+        while (!source.IsEmpty)
+        {
+            if (!TryReadFrame(ref source, out var payload))
+            {
+                if (!last || HasFrameAfter(source)) throw new InvalidDataException($"Corrupcion en mitad del WAL de Raft ({Path.GetFileName(path)}).");
+                using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write);
+                RandomAccess.SetLength(handle, bytes.Length - source.Length);
+                RandomAccess.FlushToDisk(handle);
+                return;
+            }
+
+            ApplyFrame(payload, segment);
+        }
+    }
+
+    void ApplyFrame(ReadOnlySpan<byte> payload, long segment)
+    {
+        while (!payload.IsEmpty)
+        {
+            byte kind = Varint.ReadByte(ref payload);
+            bool reset = (Varint.ReadByte(ref payload) & ResetFlag) != 0;
+            var key = (ReadInt(ref payload), ReadInt(ref payload));
+            if (!_parts.TryGetValue(key, out var part)) _parts.Add(key, part = new Part());
+            if (reset)
+            {
+                part.Log = new RaftLog();
+                part.Anchor = segment;
+                part.Anchored = true;
+            }
+
+            switch (kind)
+            {
+                case EntriesKind:
+                    long from = ReadLong(ref payload);
+                    int count = ReadInt(ref payload);
+                    _slice.Clear();
+                    for (int k = 0; k < count; k++)
+                    {
+                        long term = ReadLong(ref payload);
+                        byte entryKind = Varint.ReadByte(ref payload);
+                        if (entryKind > (byte)RaftEntryKind.Noop) throw new InvalidDataException("Tipo de entry desconocido en el WAL.");
+                        int length = ReadInt(ref payload);
+                        if (length > payload.Length) throw new InvalidDataException("Entry del WAL truncado.");
+                        _slice.Add(new RaftEntry(term, 0, (RaftEntryKind)entryKind, payload[..length].ToArray()));
+                        payload = payload[length..];
+                    }
+
+                    if (!part.Anchored)
+                    {
+                        part.Skipped = true;
+                        break;
+                    }
+
+                    part.Log.ReplaceFrom(from, CollectionsMarshal.AsSpan(_slice));
+                    break;
+                case SnapshotKind:
+                    long index = ReadLong(ref payload);
+                    long snapshotTerm = ReadLong(ref payload);
+                    long snapshotLength = ReadLong(ref payload);
+                    ulong crc = Varint.Read(ref payload);
+                    if (crc > uint.MaxValue) throw new InvalidDataException("Valor fuera de rango.");
+                    if (!part.Anchored)
+                    {
+                        part.Skipped = true;
+                        break;
+                    }
+
+                    part.Log.Restore(new RaftSnapshot(index, snapshotTerm, default));
+                    if (part.Log.Snapshot!.LastIndex == index)
+                    {
+                        part.SnapshotLength = snapshotLength;
+                        part.SnapshotCrc = (uint)crc;
+                    }
+
+                    break;
+                default:
+                    throw new InvalidDataException("Tipo de registro desconocido en el WAL.");
+            }
+        }
+    }
+
+    // Logs para las replicas, con el contenido de cada snapshot vigente; borra los ficheros de snapshot que nadie referencia.
+    void Load()
+    {
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, part) in _parts)
+        {
+            // Registros vivos cuyo Reset estaba en un segmento ya borrado: falta historia, no se adivina.
+            if (!part.Anchored) throw new InvalidDataException($"El WAL de Raft no tiene el inicio de la particion {key.Unit}/{key.Partition}.");
+            part.Skipped = false;
+
+            var mirror = part.Log;
+            var log = new RaftLog();
+            if (mirror.Snapshot is { } placeholder)
+            {
+                string path = SnapshotPath(key.Unit, key.Partition, placeholder.LastIndex);
+                if (!File.Exists(path)) throw new InvalidDataException($"Falta el snapshot {Path.GetFileName(path)} del WAL de Raft.");
+                byte[] data = File.ReadAllBytes(path);
+                if (data.Length != part.SnapshotLength || FileRaftStateStore.Crc32C(data) != part.SnapshotCrc)
+                    throw new InvalidDataException($"El snapshot {Path.GetFileName(path)} no coincide con su registro.");
+                log.Restore(new RaftSnapshot(placeholder.LastIndex, placeholder.LastTerm, data));
+                keep.Add(path);
+            }
+
+            _slice.Clear();
+            mirror.Slice(mirror.FirstIndex, (int)(mirror.LastIndex - mirror.FirstIndex + 1), _slice);
+            log.ReplaceFrom(mirror.FirstIndex, CollectionsMarshal.AsSpan(_slice));
+            _loaded.Add(key, log);
+        }
+
+        foreach (string file in Directory.EnumerateFiles(_dir, "snap-*.bin"))
+        {
+            if (!keep.Contains(file)) File.Delete(file);
+        }
+
+        Persisted = [.. _loaded.Keys];
+    }
+
+    static bool TryReadFrame(ref ReadOnlySpan<byte> source, out ReadOnlySpan<byte> payload)
+    {
+        payload = default;
+        if (source.Length < FrameHeader) return false;
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(source);
+        if (length == 0 || BinaryPrimitives.ReadUInt32LittleEndian(source[8..]) != FileRaftStateStore.Crc32C(source[..8])) return false;
+        if (length > (uint)(source.Length - FrameHeader)) return false;
+        payload = source.Slice(FrameHeader, (int)length);
+        if (FileRaftStateStore.Crc32C(payload) != BinaryPrimitives.ReadUInt32LittleEndian(source[4..])) return false;
+        source = source[(FrameHeader + (int)length)..];
+        return true;
+    }
+
+    // Lineal: la cabecera lleva su propio CRC, asi que casi ningun offset llega a calcular el CRC del payload.
+    static bool HasFrameAfter(ReadOnlySpan<byte> failed)
+    {
+        for (int i = 1; i < failed.Length; i++)
+        {
+            ReadOnlySpan<byte> candidate = failed[i..];
+            if (TryReadFrame(ref candidate, out _)) return true;
+        }
+
+        return false;
+    }
+
+    string SegmentPath(long n) => Path.Combine(_dir, $"wal-{n:D8}.log");
+
+    string SnapshotPath(int unit, int partition, long index) => Path.Combine(_dir, $"snap-{unit}-{partition}-{index}.bin");
+
+    static int ReadInt(ref ReadOnlySpan<byte> source)
+    {
+        ulong value = Varint.Read(ref source);
+        if (value > int.MaxValue) throw new InvalidDataException("Valor fuera de rango.");
+        return (int)value;
+    }
+
+    static long ReadLong(ref ReadOnlySpan<byte> source)
+    {
+        ulong value = Varint.Read(ref source);
+        if (value > long.MaxValue) throw new InvalidDataException("Valor fuera de rango.");
+        return (long)value;
+    }
+}

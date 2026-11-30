@@ -19,6 +19,21 @@ public interface IRaftStateStore : IAsyncDisposable
     // Hace durable todo lo staged antes de la llamada; las llamadas concurrentes comparten flush.
     // Si falla, el almacen queda inutilizable (fail-stop): el llamador para el pump o hace fault del host; no reintenta en bucle.
     ValueTask CommitAsync(CancellationToken token);
+
+    // Log Raft en disco (Durability = LocalLog). Por defecto no se guarda (Memory). Lo staged se escribe en el siguiente CommitAsync,
+    // en orden, despues del estado duro; sync = fsync en ese commit (si no, el almacen lo hace en su intervalo).
+    void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)
+    {
+    }
+
+    void StageSnapshot(int unit, int partition, RaftSnapshot snapshot, bool sync)
+    {
+    }
+
+    // Lo que habia en disco al abrir, entregado una sola vez; null si nada.
+    RaftLog? LoadLog(int unit, int partition) => null;
+
+    IReadOnlyCollection<(int Unit, int Partition)> PersistedPartitions => [];
 }
 
 internal static class RaftStateValidation

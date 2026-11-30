@@ -30,20 +30,65 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
     readonly ArrayBufferWriter<byte> _header = new();
     readonly Dictionary<(int Unit, int Partition), HardState> _batch = new();
     readonly FileStream _file;
+    readonly RaftLogFiles _log;
     long _incarnation;
     Exception? _fault;
     int _commitCount;
 
-    public FileRaftStateStore(string path)
+    /// <param name="path">Fichero del estado duro; el WAL de los logs (LocalLog) va en el directorio <c>path + ".log"</c>.</param>
+    /// <param name="logFlushMs">Intervalo de fsync del WAL para lo staged sin <c>sync</c> (0 = solo al rodar y al cerrar).</param>
+    public FileRaftStateStore(string path, int logFlushMs = 100) : this(path, logFlushMs, 64L * 1024 * 1024)
+    {
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public FileRaftStateStore(string path, int logFlushMs, long logSegmentBytes)
     {
         _path = LongPathSafe(Path.GetFullPath(path));
         if (File.Exists(_path)) Replay(File.ReadAllBytes(_path));
         Compact();
+        _log = new RaftLogFiles(_path + ".log", logFlushMs, logSegmentBytes);
         _file = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.None, bufferSize: 0);
     }
 
     // Flushes que han escrito datos (los commits sin nada staged no cuentan).
     public int CommitCount => Volatile.Read(ref _commitCount);
+
+    /// <summary>fsyncs del WAL (diagnostico).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long LogFsyncs => _log.Fsyncs;
+
+    public IReadOnlyCollection<(int Unit, int Partition)> PersistedPartitions => _log.Persisted;
+
+    public RaftLog? LoadLog(int unit, int partition)
+    {
+        lock (_lock) return _log.Take(unit, partition);
+    }
+
+    public void StageEntries(int unit, int partition, long fromIndex, ReadOnlySpan<RaftEntry> entries, bool sync)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition);
+        ArgumentOutOfRangeException.ThrowIfLessThan(fromIndex, 1);
+        lock (_lock)
+        {
+            _log.StageEntries(unit, partition, fromIndex, entries, sync);
+            _stageSeq++;
+        }
+    }
+
+    // Siempre con fsync en el commit (sync se ignora): el fichero del snapshot anterior se borra en ese commit.
+    public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot, bool sync)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        lock (_lock)
+        {
+            _log.StageSnapshot(unit, partition, snapshot);
+            _stageSeq++;
+        }
+    }
 
     // Lo staged, si existe; si no, lo durable. Un voto staged sin commit ya es visible para una replica reconstruida.
     public HardState Load(int unit, int partition)
@@ -69,7 +114,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
 
     public bool HasStaged
     {
-        get { lock (_lock) return _staged.Count > 0; }
+        get { lock (_lock) return _staged.Count > 0 || _log.HasStaged; }
     }
 
     public async ValueTask CommitAsync(CancellationToken token)
@@ -93,6 +138,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
                 covered = _stageSeq;
                 _batch.Clear();
                 foreach (var entry in _staged) _batch.Add(entry.Key, entry.Value);
+                _log.TakeStaged();
             }
 
             if (_batch.Count > 0)
@@ -101,6 +147,17 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
                 foreach (var entry in _batch) AppendHardState(_payload, entry.Key, entry.Value);
                 Persist();
                 Interlocked.Increment(ref _commitCount);
+            }
+
+            // Despues del estado duro y antes de que salga ningun mensaje (el pump espera a este commit).
+            try
+            {
+                _log.Commit();
+            }
+            catch (Exception ex)
+            {
+                _fault ??= ex;
+                throw;
             }
 
             lock (_lock)
@@ -149,6 +206,10 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
             }
             catch (Exception) when (_fault is not null)
             {
+            }
+            finally
+            {
+                _log.Dispose();
             }
         }
         finally
@@ -313,7 +374,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
     }
 
     // CRC-32C estandar: semilla y xor final de 0xFFFFFFFF; el instruccion CRC32 procesa bytes en orden little-endian.
-    static uint Crc32C(ReadOnlySpan<byte> data)
+    internal static uint Crc32C(ReadOnlySpan<byte> data)
     {
         uint crc = 0xFFFFFFFF;
         int i = 0;
@@ -336,7 +397,7 @@ public sealed partial class FileRaftStateStore
     }
 
     // Renombrado que sobrevive a un corte: en Windows MOVEFILE_WRITE_THROUGH; en Unix, fsync del directorio tras el rename.
-    static void DurableMove(string source, string destination)
+    internal static void DurableMove(string source, string destination)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -349,7 +410,7 @@ public sealed partial class FileRaftStateStore
         SyncDirectory(Path.GetDirectoryName(destination)!);
     }
 
-    static void SyncDirectory(string directory)
+    internal static void SyncDirectory(string directory)
     {
         const int OReadOnly = 0;
         int fd = OpenDirectory(directory, OReadOnly);
