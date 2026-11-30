@@ -373,7 +373,7 @@ public class GeneratorTest
         Assert.Contains("__call.State = __state.State;", node);
 
         // Arranca antes de escuchar, se para si el servidor no arranca y en su onFinalize, antes de liberar el contenedor.
-        AssertStartAnchors(r.Host);
+        AssertLifecycle(r.Host);
         Assert.Contains("public async global::System.Threading.Tasks.Task StartGrainsAsync(global::System.Threading.CancellationToken token = default)", node);
         Assert.Contains("public async global::System.Threading.Tasks.Task StopGrainsAsync()", node);
         Assert.Contains("NotSupportedException", Handler(r.Host, "Add"));
@@ -389,7 +389,7 @@ public class GeneratorTest
         var disposable = RunReplicated(Replicated(registration: "[Transient<ICounter, Counter>, Singleton<Resource>]", bases: ", IDisposable",
             extra: "public sealed class Resource : IAsyncDisposable { public ValueTask DisposeAsync() => default; }"));
         NoErrors(disposable);
-        Assert.Contains("() => { provider.StopGrainsAsync().GetAwaiter().GetResult(); provider.DisposeAsync().GetAwaiter().GetResult(); }", disposable.Host);
+        Assert.Contains("    provider.StopGrainsAsync().GetAwaiter().GetResult();\n                    }\n                    finally\n                    {\n                        provider.DisposeAsync().GetAwaiter().GetResult();\n", disposable.Host);
         Assert.Contains("__call.State = __state.State;\n            ((global::System.IDisposable)__grain).Dispose();", Generated(disposable, "Host.grains"));
 
         // Cada operacion va por su GrainCallSite y conserva el camino directo de LSL (sin async).
@@ -446,6 +446,8 @@ public class GeneratorTest
         Assert.Contains("EnterAsync", Handler(grains.Host, "Add"));
         Assert.DoesNotContain(grains.Sources.Keys, k => k.Contains(".grains", StringComparison.Ordinal));
         Assert.DoesNotContain("StartGrainsAsync", grains.Host);
+        // Start: la tabla drena sus llamadas en onFinalize, antes de liberar el contenedor si este es liberable (orden de liberacion de P1).
+        Assert.Matches(@"\(\) =>\n\s*\{\n(\s*try\n\s*\{\n)?\s*provider\.__grains_Counter\.DisposeAsync\(\)\.GetAwaiter\(\)\.GetResult\(\);", grains.Host);
         Assert.Equal(plainClient.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key), grains.Sources.Where(s => s.Key.Contains("Link")).OrderBy(s => s.Key));
     }
 
@@ -482,7 +484,7 @@ public class GeneratorTest
         // Host: la operacion LSL entra en la tabla como en un host; el nodo sirve ademas la unidad por id, en la misma tabla.
         Assert.Contains("__grains_Counter = new(900000, 30000)", r.Host);
         Assert.Contains(".EnterAsync(id, this,", Handler(r.Host, "Add"));
-        AssertStartAnchors(r.Host);
+        AssertLifecycle(r.Host);
 
         var node = Generated(r, "Host.grains");
         Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
@@ -733,23 +735,24 @@ public class GeneratorTest
         }
     }
 
-    static void AssertStartAnchors(string host)
+    static void AssertLifecycle(string host)
     {
-        // Arranca antes de escuchar, se para si el servidor no arranca y en su onFinalize, antes de liberar el contenedor.
-        Assert.Contains("    provider.StartGrainsAsync(cancelToken).GetAwaiter().GetResult();\n", host);
-        Assert.Matches(@"\(\) => (\{ )?provider\.StopGrainsAsync\(\)\.GetAwaiter\(\)\.GetResult\(\)", host);
-        Assert.Contains("catch\n        {\n            provider.StopGrainsAsync().GetAwaiter().GetResult();\n            throw;", host);
+        // Por la costura de ciclo de vida de LSL: arranca antes de escuchar, se para en onFinalize antes de liberar el contenedor
+        // (primero el nodo, despues las tablas) y si el servidor no arranca.
+        Assert.Matches(@"try\n\s*\{\n\s*(await )?provider\.StartGrainsAsync\(cancelToken\)", host);
+        Assert.Matches(@"\(\) =>\n\s*\{\n(\s*try\n\s*\{\n)?\s*provider\.StopGrainsAsync\(\)\.GetAwaiter\(\)\.GetResult\(\);", host);
+        Assert.Matches(@"catch\n\s*\{\n\s*(await )?provider\.StopGrainsAsync\(\)[^\n]*\n(\s*(await )?provider\.__grains_\w+\.DisposeAsync\(\)[^\n]*\n)*\s*throw;", host);
     }
 
     [Theory]
     [InlineData("[ServiceHost(ServiceConnectionType.Quic, AllowUntrustedPeers = true)]")]
     [InlineData("[ServiceHost(ServiceConnectionType.Local)]")]
-    public void StartAnchorsHoldOnQuicAndLocalHosts(string host)
+    public void LifecycleOnQuicAndLocalHosts(string host)
     {
         var r = RunReplicated(Replicated(host: host));
 
         NoErrors(r);
-        AssertStartAnchors(r.Host);
+        AssertLifecycle(r.Host);
     }
 
     // ---- Persistentes (Orleans parity): Replicas = 1 con [Grain(Storage)] e IPersistentGrain<TState>. ----

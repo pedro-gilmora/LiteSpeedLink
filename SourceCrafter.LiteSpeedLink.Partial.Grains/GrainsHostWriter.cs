@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using SourceCrafter.LiteSpeedLink.Generation;
 
@@ -14,8 +13,9 @@ namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 /// <item>Un host (<c>Replicas = 1</c>): un <c>GrainTable</c> por unidad en el contenedor; cada operacion entra en el turno de su clave
 /// antes de la llamada (fuera del middleware y del reintento) y se resuelve con la instancia de esa clave.</item>
 /// <item>Replicadas: un <c>GrainsNode</c> por contenedor (archivo <c>.grains</c>) con un handler por operacion, despachado por el id de
-/// operacion de LSL. <c>StartGrainsAsync</c>/<c>StopGrainsAsync</c> (publicos, idempotentes) lo arrancan y paran; el <c>__Start</c> del
-/// host los llama (arranque antes de escuchar, parada en su <c>onFinalize</c>, antes de liberar el contenedor). Sus operaciones LSL no se
+/// operacion de LSL. <c>StartGrainsAsync</c>/<c>StopGrainsAsync</c> (publicos, idempotentes) lo arrancan y paran; el <c>Start</c> del
+/// host los llama por la costura de ciclo de vida (<c>AddStarter</c>/<c>AddStopper</c>: arranque antes de escuchar, parada antes de
+/// liberar el contenedor). Sus operaciones LSL no se
 /// sirven: el cliente generado las enruta al cluster.</item>
 /// <item>Colocadas (<c>Replicas = 1</c> con <c>[GrainCluster]</c> en el contenedor): su <c>GrainTable</c> como en un host, y ademas el mismo
 /// nodo las sirve por id de operacion, cada llamada en esa tabla; sus operaciones LSL se siguen sirviendo igual.</item>
@@ -37,14 +37,6 @@ public sealed class GrainsHostWriter : LslHostWriter
     private readonly Dictionary<IMethodSymbol, long> opIds = new(SymbolEqualityComparer.Default);
 
     public override int Priority => 0;
-
-    public override void WriteStart(in ContainerDescriptor c, CodeWriter w)
-    {
-        if (Models(c).Any(m => m is { IsValid: true, IsClustered: true }))
-            w.Append(WithNode(w.Lower));
-        else
-            base.WriteStart(c, w);
-    }
 
     public override void WriteMembers(in ContainerDescriptor c, CodeWriter w)
     {
@@ -123,7 +115,7 @@ public sealed class GrainsHostWriter : LslHostWriter
             if (model.IsValid) valid.Add(model);
         }
 
-        // Las que chocan quedan invalidas: tampoco se parchea __Start ni se tocan sus operaciones.
+        // Las que chocan quedan invalidas: tampoco arrancan el nodo ni se tocan sus operaciones.
         foreach (var d in GrainModel.CheckUnitIds(valid.Where(m => m.IsClustered), container.Symbol)) output.ReportDiagnostic(d);
 
         valid.RemoveAll(m => !m.IsValid);
@@ -132,6 +124,9 @@ public sealed class GrainsHostWriter : LslHostWriter
 
         foreach (var model in valid.Where(m => !m.IsReplicated))
         {
+            // Start: la tabla drena sus llamadas antes de liberar el contenedor (sus singletons siguen vivos); el liberador de DI
+            // cubre los demas caminos (DisposeAsync es idempotente).
+            output.AddStopper("provider." + model.Field + ".DisposeAsync()", true);
             output.AddDisposer(model.Field, true);
             if (model is { IsPersistent: true, KeyType: not null }) persistent.Add(model);
         }
@@ -141,44 +136,13 @@ public sealed class GrainsHostWriter : LslHostWriter
 
         var clustered = valid.Where(m => m.IsClustered).ToList();
 
-        if (clustered.Count > 0)
-            output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, clustered));
-    }
+        if (clustered.Count == 0) return;
 
-    /// <summary>
-    /// Arranca el nodo al principio de <c>__Start</c> (antes de escuchar: el host ya sirve al aceptar), lo para si el servidor no
-    /// arranca, y lo para en el <c>onFinalize</c> del servidor antes de liberar el contenedor (sus dependencias siguen vivas).
-    /// </summary>
-    // ponytail: anclas en el texto de LSL (la declaracion de __Start y su onFinalize). Si cambian, lanza: SCLSL028, nunca un host
-    // replicado que arranca sin su nodo.
-    private static string WithNode(string start)
-    {
-        var nl = start.Contains("\r\n") ? "\r\n" : "\n";
-        var declaration = start.LastIndexOf(" __Start", StringComparison.Ordinal);
-        var open = declaration < 0 ? -1 : start.IndexOf(nl + "{" + nl, declaration, StringComparison.Ordinal);
-        var close = start.LastIndexOf('}');
-
-        if (open < 0 || close < open) throw new InvalidOperationException("LSL's __Start was not found in the host's Start aspect");
-
-        open += nl.Length * 2 + 1;
-        var body = start.Substring(open, close - open);
-        var finalize = Regex.Match(body, @"\(\) => (provider\.DisposeAsync\(\)\.GetAwaiter\(\)\.GetResult\(\)|provider\.Dispose\(\)|\{\s*\})");
-
-        if (!finalize.Success) throw new InvalidOperationException("LSL's onFinalize was not found in __Start");
-
-        body = body.Substring(0, finalize.Index)
-            + (finalize.Groups[1].Value.StartsWith("{", StringComparison.Ordinal)
-                ? "() => provider.StopGrainsAsync().GetAwaiter().GetResult()"
-                : "() => { provider.StopGrainsAsync().GetAwaiter().GetResult(); " + finalize.Groups[1].Value + "; }")
-            + body.Substring(finalize.Index + finalize.Length);
-
-        var indented = string.Join(nl, body.TrimEnd().Split([nl], StringSplitOptions.None).Select(l => l.Length == 0 ? l : "    " + l));
-
-        return start.Substring(0, open)
-            + "    provider.StartGrainsAsync(cancelToken).GetAwaiter().GetResult();" + nl + nl
-            + "    try" + nl + "    {" + nl + indented + nl + "    }" + nl
-            + "    catch" + nl + "    {" + nl + "        provider.StopGrainsAsync().GetAwaiter().GetResult();" + nl + "        throw;" + nl + "    }" + nl
-            + start.Substring(close);
+        output.AddSource((container.Namespace is { Length: > 0 } ns ? ns + "." : "") + container.ClassName + ".grains", Node(container, clustered));
+        // Start arranca el nodo antes de escuchar (el host ya sirve al aceptar) y lo para antes de liberar el contenedor; un arranque
+        // fallido lo para. Se anade despues de las tablas: se para antes que ellas (orden inverso).
+        output.AddStarter("provider.StartGrainsAsync(cancelToken)");
+        output.AddStopper("provider.StopGrainsAsync()", true);
     }
 
     /// <summary>El archivo <c>.grains</c>: el nodo, su arranque y parada, y por unidad sus codecs y un handler por operacion.</summary>
@@ -203,8 +167,8 @@ public sealed class GrainsHostWriter : LslHostWriter
                 /// ejemplo, <c>new(GrainsSettings, certificate, clusterCa)</c> con <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> en el
                 /// contenedor.
                 /// <para>
-                /// <c>Start</c> arranca el nodo con <see cref="StartGrainsAsync"/> antes de escuchar y lo para con <see cref="StopGrainsAsync"/>
-                /// antes de liberar el contenedor. Un host servido por <c>ServeAsync</c> (Kestrel, <c>AddLiteSpeedLink</c>) no pasa por
+                /// <c>Start</c> (y <c>AddLiteSpeedLink</c>) arranca el nodo con <see cref="StartGrainsAsync"/> antes de escuchar y lo para con
+                /// <see cref="StopGrainsAsync"/> antes de liberar el contenedor. Un host servido por <c>ServeAsync</c> (Kestrel) no pasa por
                 /// <c>Start</c>: llamar a los dos desde <c>IHostApplicationLifetime</c> (<c>ApplicationStarted</c> y <c>ApplicationStopping</c>).
                 /// </para>
                 /// </summary>
