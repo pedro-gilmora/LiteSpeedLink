@@ -144,6 +144,10 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
         return unit.InvokeAsync(request, Handler, args, token);
     }
 
+    // Lecturas linealizables con el mismo handler (sin las ops del cable): lee la cuenta comprometida de la clave.
+    ValueTask<GrainReply> IGrainConnector<long>.ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token) =>
+        UnitOf(hostIndex) is { } unit ? unit.ReadAsync(key, 0, Handler, args, token) : throw new IOException($"Host {hostIndex} is down.");
+
     // Muerte: el conector deja de verlo, la red tira sus envios y el host se libera (su memoria se pierde; el almacen queda sin lo
     // staged que no llego a commit).
     public async Task KillAsync(int index)

@@ -18,6 +18,7 @@ internal sealed class GrainModel
     private const string GrainClusterAttribute = "SourceCrafter.LiteSpeedLink.GrainClusterAttribute";
     private const string InterleaveAttribute = "SourceCrafter.LiteSpeedLink.InterleaveAttribute";
     private const string DurableAttribute = "SourceCrafter.LiteSpeedLink.DurableAttribute";
+    private const string ReadOnlyAttribute = "SourceCrafter.LiteSpeedLink.ReadOnlyAttribute";
     private const string GrainState = "SourceCrafter.LiteSpeedLink.IGrainState<TState>";
     private const string PersistentGrain = "SourceCrafter.LiteSpeedLink.IPersistentGrain<TState>";
     private const string GrainStorage = "global::SourceCrafter.LiteSpeedLink.IGrainStorage";
@@ -64,6 +65,13 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor DurableNotReplicated = new("LSLGR012", "[Durable] on a non-replicated unit",
         "Operation '{1}' of unit '{0}' is [Durable], but the unit is not a replicated grain (Replicas = 3 or 5 on the contract's [Grain]).",
         Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor ReadOnlyNotReplicated = new("LSLGR028", "[ReadOnly] on a non-replicated unit",
+        "Operation '{1}' of unit '{0}' is [ReadOnly], but the unit is not a replicated grain (Replicas = 3 or 5 on the contract's [Grain]).",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor BadReadOnly = new("LSLGR029", "Invalid [ReadOnly] operation",
+        "Operation '{1}' of replicated grain unit '{0}' is [ReadOnly] but {2}.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicatedInterleave = new("LSLGR013", "Reentrant or [Interleave] on a replicated unit",
         "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
@@ -211,6 +219,13 @@ internal sealed class GrainModel
     public static bool IsInterleaved(IMethodSymbol m) => Has(m, InterleaveAttribute);
 
     public static bool IsDurable(IMethodSymbol m) => Has(m, DurableAttribute);
+
+    public static bool IsReadOnly(IMethodSymbol m) => Has(m, ReadOnlyAttribute);
+
+    // MaxStalenessMs de [ReadOnly] (0 por defecto).
+    private static int StalenessOf(IMethodSymbol m) =>
+        m.GetAttributes().First(a => a.AttributeClass?.ToDisplayString() == ReadOnlyAttribute).NamedArguments
+            .FirstOrDefault(a => a.Key == "MaxStalenessMs").Value.Value is int ms ? ms : 0;
 
     /// <summary>El modelo de la unidad del host, o <see langword="null"/> si ni su implementacion ni su contrato llevan <c>[Grain]</c>.</summary>
     public static GrainModel? Create(ITypeSymbol contract, in ServiceDescriptor service, in ContainerDescriptor container)
@@ -375,9 +390,10 @@ internal sealed class GrainModel
         }
     }
 
-    /// <summary>LSLGR012 en una unidad que no es grain replicado (sus operaciones <c>[Durable]</c>).</summary>
+    /// <summary>LSLGR012/LSLGR028 en una unidad que no es grain replicado (sus operaciones <c>[Durable]</c> o <c>[ReadOnly]</c>).</summary>
     public static IEnumerable<Diagnostic> DurableOutsideReplication(ITypeSymbol contract) =>
-        Methods(contract).Where(IsDurable).Select(m => Diagnostic.Create(DurableNotReplicated, m.Locations.FirstOrDefault(), UnitNameOf(contract), m.Name));
+        Methods(contract).Where(m => IsDurable(m) || IsReadOnly(m)).Select(m => Diagnostic.Create(
+            IsDurable(m) ? DurableNotReplicated : ReadOnlyNotReplicated, m.Locations.FirstOrDefault(), UnitNameOf(contract), m.Name));
 
     private void ReadTurn(AttributeData grain)
     {
@@ -435,6 +451,9 @@ internal sealed class GrainModel
             if (!replicated && IsDurable(method))
                 Diagnostics.Add(Diagnostic.Create(DurableNotReplicated, location, name, method.Name));
 
+            if (!replicated && IsReadOnly(method))
+                Diagnostics.Add(Diagnostic.Create(ReadOnlyNotReplicated, location, name, method.Name));
+
             if (replicated && IsInterleaved(method))
                 Diagnostics.Add(Diagnostic.Create(ReplicatedInterleave, location ?? unitLocation, name));
 
@@ -480,6 +499,8 @@ internal sealed class GrainModel
     private void ReadOperation(IMethodSymbol method, IParameterSymbol key, Location? location)
     {
         var durable = IsDurable(method);
+        var readOnly = !IsPlaced && IsReadOnly(method);
+        int staleness = readOnly ? StalenessOf(method) : 0;
         var (result, awaitable, stream) = Shape(method);
 
         if (stream)
@@ -490,8 +511,18 @@ internal sealed class GrainModel
             return;
         }
 
-        // Colocada: un solo host ejecuta la llamada, asi que una operacion sin [Durable] puede devolver valor.
-        if (result is not null && !durable && !IsPlaced)
+        if (readOnly)
+        {
+            string? bad = durable ? "is also [Durable]" : result is null ? "returns no value" : staleness < 0 ? "has a negative MaxStalenessMs" : null;
+            if (bad is not null)
+            {
+                Diagnostics.Add(Diagnostic.Create(BadReadOnly, location, UnitName, method.Name, bad));
+                return;
+            }
+        }
+
+        // Colocada: un solo host ejecuta la llamada, asi que una operacion sin [Durable] puede devolver valor. Una lectura tambien.
+        if (result is not null && !durable && !readOnly && !IsPlaced)
             Diagnostics.Add(Diagnostic.Create(InputReturns, location, UnitName, method.Name));
 
         IParameterSymbol? token = null;
@@ -519,7 +550,7 @@ internal sealed class GrainModel
             return;
         }
 
-        Operations.Add(new(method, Operations.Count, durable, key, wire, token, result, awaitable));
+        Operations.Add(new(method, Operations.Count, durable, key, wire, token, result, awaitable, readOnly ? staleness : -1));
     }
 
     private void ReadState(ITypeSymbol? impl, Location? unitLocation)
@@ -635,4 +666,6 @@ internal sealed record ReplicatedOp(
     IReadOnlyList<IParameterSymbol> Wire,
     IParameterSymbol? Token,
     ITypeSymbol? Result,
-    bool Awaitable);
+    bool Awaitable,
+    // MaxStalenessMs de una lectura [ReadOnly] (>= 0); -1 si no es lectura.
+    int ReadStalenessMs = -1);

@@ -32,3 +32,5 @@ LSLGR024 | SourceCrafter.LiteSpeedLink.Grains | Error | Grain storage not regist
 LSLGR025 | SourceCrafter.LiteSpeedLink.Grains | Error | Placed grain without [Grain] on its contract
 LSLGR026 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported placed operation shape
 LSLGR027 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain unit id
+LSLGR028 | SourceCrafter.LiteSpeedLink.Grains | Error | [ReadOnly] on a non-replicated unit
+LSLGR029 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid [ReadOnly] operation

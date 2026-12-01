@@ -24,6 +24,59 @@ public class PartitionReplicaTest
     static readonly GrainHandler<long, CounterState> ReadValue = (call, args, token) =>
         ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
 
+    static long ValueOf(KeyRead read) => read.Found ? CounterCodec.Read(read.State.Span).Value : 0;
+
+    // [ReadOnly] (spec 6.12): una lectura linealizable solo la sirve el lider con lease y solo con lo comprometido, nunca con un [Durable]
+    // ya ejecutado cuyo commit no llego.
+    [Fact]
+    public async Task LinearizableReadSeesOnlyCommittedState()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        KeyRead read = await cluster[leader].ReadAsync(5, 0);
+        read.Reply.Status.Should().Be(CallStatus.Ok);
+        ValueOf(read).Should().Be(1);
+
+        int follower = leader % 3 + 1;
+        KeyRead refused = await cluster[follower].ReadAsync(5, 0);
+        refused.Reply.Status.Should().Be(CallStatus.NotLeader);
+        refused.Reply.LeaderHint.Should().Be(leader);
+
+        foreach (var replica in cluster.Replicas.Where(r => r.SelfId != leader)) cluster.Cut(replica.SelfId);
+        var executed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrainHandler<long, CounterState> tracked = (call, args, token) =>
+        {
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            executed.TrySetResult();
+            return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+        };
+
+        Task<GrainReply> uncommitted = cluster[leader].InvokeAsync(new CallRequest<long>(1, 5, 2, 1, true), tracked, default, default).AsTask();
+        await executed.Task.WaitAsync(Wait);
+        KeyRead during = await cluster[leader].ReadAsync(5, 0);
+        if (during.Reply.Status == CallStatus.Ok) ValueOf(during).Should().Be(1, "the second increment is not committed");
+        uncommitted.IsCompleted.Should().BeFalse();
+    }
+
+    // Una replica sirve una lectura con antiguedad acotada mientras estuvo al dia dentro de la ventana, tambien sin lider; luego la niega.
+    [Fact]
+    public async Task StaleReadStopsAfterTheWindow()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        int follower = leader % 3 + 1;
+        KeyRead fresh = default;
+        Eventually(() => (fresh = cluster[follower].ReadAsync(5, 1000).GetAwaiter().GetResult()).Reply.Status == CallStatus.Ok && ValueOf(fresh) == 1);
+
+        cluster.Cut(follower);
+        await Task.Delay(ClusterTime.Ms(800));
+        (await cluster[follower].ReadAsync(5, 300)).Reply.Status.Should().NotBe(CallStatus.Ok);
+        KeyRead wide = await cluster[follower].ReadAsync(5, 60_000);
+        wide.Reply.Status.Should().Be(CallStatus.Ok);
+        ValueOf(wide).Should().Be(1);
+    }
+
     [Fact]
     public async Task ElectsAndServesInputAndDurable()
     {

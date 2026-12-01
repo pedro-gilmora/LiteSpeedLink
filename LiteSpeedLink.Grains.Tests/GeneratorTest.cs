@@ -554,6 +554,39 @@ public class GeneratorTest
         contract: "ValueTask<long> Peek([GrainKey] long id);",
         impl: "public ValueTask<long> Peek(long id) => new(State.Value);"), "LSLGR009");
 
+    // P3c: una lectura [ReadOnly] devuelve valor sin ser [Durable]; host y cliente la emiten con su antiguedad.
+    [Fact]
+    public void ReadOnlyIsEmittedOnHostAndClient()
+    {
+        var r = RunReplicated(Replicated(
+            contract: """
+                ValueTask Add([GrainKey] long id, int n);
+                [ReadOnly] ValueTask<long> Peek([GrainKey] long id);
+                [ReadOnly(MaxStalenessMs = 2000)] long Stale([GrainKey] long id);
+                """,
+            impl: """
+                public ValueTask Add(long id, int n) { State.Value += n; return default; }
+                public ValueTask<long> Peek(long id) => new(State.Value);
+                public long Stale(long id) => State.Value;
+                """));
+        NoErrors(r);
+        string all = string.Concat(r.Sources.Values);
+        Assert.Contains("_Peek_1, false, ReadOnly: true, MaxStalenessMs: 0)", all);
+        Assert.Contains("_Stale_2, false, ReadOnly: true, MaxStalenessMs: 2000)", all);
+        Assert.Contains("GrainCallSite.OfRead(", all);
+        Assert.Contains(", 2000, ", all);
+    }
+
+    [Theory]
+    [InlineData("[ReadOnly, Durable] ValueTask<long> Peek([GrainKey] long id);", "public ValueTask<long> Peek(long id) => new(State.Value);")]
+    [InlineData("[ReadOnly] ValueTask Peek([GrainKey] long id);", "public ValueTask Peek(long id) => default;")]
+    [InlineData("[ReadOnly(MaxStalenessMs = -1)] long Peek([GrainKey] long id);", "public long Peek(long id) => State.Value;")]
+    public void BadReadOnlyReportsLSLGR029(string contract, string impl) => RejectedReplicated(Replicated(contract: contract, impl: impl), "LSLGR029");
+
+    [Fact]
+    public void ReadOnlyWithoutReplicationReportsLSLGR028() =>
+        Rejected(Source(contract: "[ReadOnly] ValueTask<long> Peek([GrainKey] long id);", impl: "public ValueTask<long> Peek(long id) => default;"), "LSLGR028");
+
     [Fact]
     public void ReplicatedStreamReportsLSLGR010() => RejectedReplicated(Replicated(
         contract: "IAsyncEnumerable<long> Watch([GrainKey] long id, CancellationToken token);",

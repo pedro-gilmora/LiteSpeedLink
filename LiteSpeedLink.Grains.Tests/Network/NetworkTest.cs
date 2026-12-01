@@ -46,7 +46,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
     static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, 3).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
     static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
 
-    // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta); op 2: Blob ([Durable], suma 1 y devuelve tantos bytes como pida).
+    // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta); op 2: Blob ([Durable], suma 1 y devuelve tantos bytes como pida);
+    // op 3: Get ([ReadOnly], linealizable); op 4: Get ([ReadOnly(MaxStalenessMs = 60000)]); op 5: lectura que muta su estado (se descarta).
     static readonly GrainOperation<long, CounterState>[] Operations =
     [
         new(0, (call, args, _) => Add(call, args, result: false), Durable: false),
@@ -56,6 +57,9 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             call.State.Shadow = ++call.State.Value;
             return new(new byte[Decode(args)]);
         }, Durable: true),
+        new(3, (call, _, _) => new(Encode(call.State.Value)), Durable: false, ReadOnly: true),
+        new(4, (call, _, _) => new(Encode(call.State.Value)), Durable: false, ReadOnly: true, MaxStalenessMs: 60_000),
+        new(5, (call, _, _) => new(Encode(++call.State.Value)), Durable: false, ReadOnly: true),
     ];
 
     static ValueTask<ReadOnlyMemory<byte>> Add(GrainCall<long, CounterState> call, ReadOnlyMemory<byte> args, bool result)
@@ -546,6 +550,83 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
     }
 
+    // P3c (spec 6.12): lecturas [ReadOnly] por el router. Linealizables en el lider, con antiguedad acotada en cualquier replica; ninguna
+    // pasa por la sesion, y lo que una lectura mute se descarta.
+    [LoopbackAliasFact]
+    public async Task RouterReadsThroughTheNetwork()
+    {
+        const int keys = 16;
+        await using var cluster = new NetworkCluster();
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        for (long key = 0; key < keys; key++)
+        {
+            for (int n = 0; n <= key % 3; n++) await router.CallAsync(key, true, Args(1, 1), default);
+        }
+
+        for (long key = 0; key < keys; key++)
+        {
+            Decode(await Read(key, 0, 3)).Should().Be(key % 3 + 1, $"linearizable read of key {key}");
+            long stale = 0;
+            for (int attempt = 0; attempt < 50 && stale != key % 3 + 1; attempt++)
+            {
+                stale = Decode(await Read(key, 60_000, 4));
+                if (stale != key % 3 + 1) await Task.Delay(20);
+            }
+
+            stale.Should().Be(key % 3 + 1, $"a follower catches up with key {key}");
+            Decode(await Read(key, 0, 5)).Should().Be(key % 3 + 2, "the read sees a fresh instance");
+            Decode(await Read(key, 0, 3)).Should().Be(key % 3 + 1, "what a read mutates is discarded");
+            router.Buffered(key).Should().Be(0, "reads never enter the session");
+        }
+
+        // Ninguna ruta ejecuta el handler de la otra: una escritura por Read falla sin ejecutarse; una lectura por Invoke falla dentro de
+        // la unidad (su seq queda cubierto y la siguiente escritura de la clave sigue normal).
+        await FluentActions.Awaiting(async () => await router.ReadAsync(0, 0, Args(1, 100), default)).Should().ThrowAsync<GrainCallException>();
+        await FluentActions.Awaiting(async () => await router.CallAsync(0, true, Args(3, 0), default)).Should().ThrowAsync<GrainCallException>();
+        Decode(await router.CallAsync(0, true, Args(1, 1), default)).Should().Be(2, "neither path ran the other's handler");
+
+        async Task<ReadOnlyMemory<byte>> Read(long key, int staleness, int op)
+        {
+            using var limit = new CancellationTokenSource(ClusterTime.Ms(10_000));
+            try
+            {
+                return await router.ReadAsync(key, staleness, Args(op, 0), limit.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new TimeoutException($"Read of key {key} (op {op}, staleness {staleness}) did not answer; partition {cluster.Units[0]!.PartitionOf(key)}, cached leader {router.CachedLeader(cluster.Units[0]!.PartitionOf(key))}.");
+            }
+        }
+    }
+
+    // P3c: sin mayoria (lider y otro host parados) no hay lider posible. La lectura con antiguedad acotada sigue servida por la replica que
+    // queda; la linealizable no se sirve.
+    [LoopbackAliasFact]
+    public async Task StaleReadsSurviveLeaderLoss()
+    {
+        const long key = 7;
+        await using var cluster = new NetworkCluster(handoff: false);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        await router.CallAsync(key, true, Args(1, 5), default);
+
+        int p = cluster.Units[0]!.PartitionOf(key);
+        int leader = Array.FindIndex(cluster.Units, u => u?.Replica(p) is { IsLeader: true });
+        int survivor = Enumerable.Range(0, 3).First(i => i != leader);
+        Eventually(() => cluster.Units[survivor]!.Replica(p)!.ReadAsync(key, 60_000).GetAwaiter().GetResult() is { Reply.Status: CallStatus.Ok, Found: true } read
+            && CounterCodec.Read(read.State.Span).Value == 5);
+        foreach (int i in Enumerable.Range(0, 3).Where(i => i != survivor)) await cluster.StopAsync(i);
+
+        using (var limit = new CancellationTokenSource(ClusterTime.Ms(10_000)))
+            Decode(await router.ReadAsync(key, 60_000, Args(4, 0), limit.Token)).Should().Be(5);
+
+        using var linearizable = new CancellationTokenSource(ClusterTime.Ms(1_500));
+        await FluentActions.Awaiting(async () => await router.ReadAsync(key, 0, Args(3, 0), linearizable.Token)).Should().ThrowAsync<OperationCanceledException>();
+    }
+
     [LoopbackAliasFact]
     public async Task RouterCallsThroughTheNetwork()
     {
@@ -661,7 +742,7 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
-        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs) : IAsyncDisposable
+        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, bool handoff = true) : IAsyncDisposable
     {
         readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2))];
         readonly TestDirectory[] _dirs = [new(), new(), new()];
@@ -676,6 +757,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             Self = self,
             StatePath = self is int i ? _dirs[i].File : null,
             ConnectTimeoutMs = connectTimeoutMs,
+            // Sin handoff, parar un host es una caida para el cluster.
+            HandoffTimeoutMs = handoff ? new GrainsOptions().HandoffTimeoutMs : 0,
             Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}" })],
         };
 

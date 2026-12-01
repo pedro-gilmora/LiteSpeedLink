@@ -80,6 +80,18 @@ public sealed class InterleaveAttribute : Attribute;
 public sealed class DurableAttribute : Attribute;
 
 /// <summary>
+/// Lectura de una unidad replicada (spec 6.12): devuelve un valor, no se graba en el log ni usa seq, y el handler corre sobre una copia
+/// del estado comprometido de la clave (lo que mute se descarta). Con <see cref="MaxStalenessMs"/> 0 (por defecto) es linealizable: la sirve
+/// el lider con lease. Con mas, cualquier replica que estuvo al dia con su lider hace como mucho ese tiempo (mas el retardo de un mensaje),
+/// tambien durante una eleccion. Una escritura confirmada como input se ve cuando se compromete (normalmente en una ronda).
+/// </summary>
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class ReadOnlyAttribute : Attribute
+{
+    public int MaxStalenessMs { get; set; }
+}
+
+/// <summary>
 /// Estado replicado de un grain (<c>Replicas</c> &gt; 1): el codigo generado asigna <see cref="State"/> antes de cada llamada y lo lee
 /// despues. <typeparamref name="TState"/> es un tipo <c>[MemoryPackable]</c> con constructor sin parametros.
 /// </summary>

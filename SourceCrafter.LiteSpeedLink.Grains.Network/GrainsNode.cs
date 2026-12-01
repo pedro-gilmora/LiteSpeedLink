@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
@@ -14,7 +15,11 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// Operacion de una unidad replicada: su id (el de LSL: FNV-1a de la firma, estable y sin colisiones por SCLSL026), su handler y si es
 /// <c>[Durable]</c> (fijado en compilacion, no viaja).
 /// </summary>
-public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<TKey, TState> Handler, bool Durable);
+/// <summary>
+/// Operacion de una unidad replicada, por su id de LSL. <paramref name="ReadOnly"/>: lectura <c>[ReadOnly(MaxStalenessMs)]</c> (spec 6.12),
+/// servida del estado comprometido sin log, seq ni dedup; su tipo y antiguedad salen de esta tabla compilada, nunca de la peticion.
+/// </summary>
+public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<TKey, TState> Handler, bool Durable, bool ReadOnly = false, int MaxStalenessMs = 0);
 
 /// <summary>
 /// Raiz de composicion de un host de grains del cluster (replicados y colocados): topologia desde <see cref="GrainsOptions"/>,
@@ -136,6 +141,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         foreach (GrainOperation<TKey, TState> operation in operations)
         {
             if (operation.Handler is null) throw new ArgumentException("Every operation needs a handler.", nameof(operations));
+            if (operation.ReadOnly && (operation.Durable || operation.MaxStalenessMs < 0))
+                throw new ArgumentException($"Read-only grain operation {operation.Id} cannot be durable and needs MaxStalenessMs >= 0.", nameof(operations));
             if (!byId.TryAdd(operation.Id, operation)) throw new ArgumentException($"Grain operation id {operation.Id} appears twice.", nameof(operations));
         }
 
@@ -214,7 +221,11 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         }
     }
 
-    ValueTask<byte[]> IPeerSink.OnInvokeAsync(long epoch, int unit, byte[] body)
+    ValueTask<byte[]> IPeerSink.OnInvokeAsync(long epoch, int unit, byte[] body) => Dispatch(epoch, unit, body, read: false);
+
+    ValueTask<byte[]> IPeerSink.OnReadAsync(long epoch, int unit, byte[] body) => Dispatch(epoch, unit, body, read: true);
+
+    ValueTask<byte[]> Dispatch(long epoch, int unit, byte[] body, bool read)
     {
         if (epoch != _epoch || body is null || !_units.TryGetValue(unit, out IUnitEndpoint? endpoint))
         {
@@ -225,7 +236,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         try
         {
             // Sin token: cerrar el host completa cada llamada pendiente (NotLeader(0)), y uno cancelable costaria una espera por llamada.
-            return endpoint.InvokeAsync(body);
+            return read ? endpoint.ReadAsync(body) : endpoint.InvokeAsync(body);
         }
         catch (Exception)
         {
@@ -241,11 +252,16 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
         // Lanza sincronamente si el cuerpo esta mal formado; una op desconocida responde Failed.
         ValueTask<byte[]> InvokeAsync(byte[] body);
+
+        // Lectura [ReadOnly]; lanza si el cuerpo esta mal formado o la unidad no tiene lecturas.
+        ValueTask<byte[]> ReadAsync(byte[] body);
     }
 
     sealed class PlacedEndpoint(Dictionary<int, PlacedHandler> operations) : IUnitEndpoint
     {
         public int LedPartitions => 0;
+
+        public ValueTask<byte[]> ReadAsync(byte[] body) => throw new InvalidDataException("A placed grain unit has no read-only operations.");
 
         public ValueTask<byte[]> InvokeAsync(byte[] body)
         {
@@ -301,14 +317,34 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 
             int id = BinaryPrimitives.ReadInt32LittleEndian(source);
             source = source[sizeof(int)..];
-            // Id desconocido (cliente de otra version del contrato): una llamada que falla dentro de la unidad, asi que responde Failed (y
-            // su repeticion, el mismo Failed) y nunca ejecuta otra operacion. Durable: sin resultado guardado responde Expired, nunca Ok.
-            GrainOperation<TKey, TState> operation = operations.TryGetValue(id, out GrainOperation<TKey, TState> known)
+            // Id desconocido (cliente de otra version del contrato), o una lectura [ReadOnly] llamada como escritura: una llamada que falla
+            // dentro de la unidad, asi que responde Failed (y su repeticion, el mismo Failed; el seq del cliente queda cubierto) y nunca
+            // ejecuta otra operacion. Durable: sin resultado guardado responde Expired, nunca Ok.
+            GrainOperation<TKey, TState> operation = operations.TryGetValue(id, out GrainOperation<TKey, TState> known) && !known.ReadOnly
                 ? known
-                : new(id, (_, _, _) => throw new InvalidOperationException($"Unknown grain operation {id}."), true);
+                : new(id, known.ReadOnly
+                    ? static (_, _, _) => throw new InvalidOperationException("A read-only grain operation is not called as a write.")
+                    : (_, _, _) => throw new InvalidOperationException($"Unknown grain operation {id}."), true);
             // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
             ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
             ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, default);
+            return PooledMap<GrainReply, byte[]>.Run(pending, static (reply, _) => Encode(reply));
+        }
+
+        // [clave][id de op][argumentos]. Solo ops [ReadOnly]: una de escritura (o desconocida) responde Failed sin ejecutarse; una lectura
+        // no tiene seq, asi que no hay nada que cubrir.
+        public ValueTask<byte[]> ReadAsync(byte[] body)
+        {
+            ReadOnlySpan<byte> source = body;
+            TKey key = TCodec.Read(ref source);
+            if (source.Length < sizeof(int)) throw new InvalidDataException("Grain read without an operation id.");
+
+            int id = BinaryPrimitives.ReadInt32LittleEndian(source);
+            source = source[sizeof(int)..];
+            if (!operations.TryGetValue(id, out GrainOperation<TKey, TState> operation) || !operation.ReadOnly)
+                return new(Encode(new GrainReply(CallStatus.Failed, 0, 0, 0, Encoding.UTF8.GetBytes($"Grain operation {id} is not a read-only operation of this unit."))));
+
+            ValueTask<GrainReply> pending = unit.ReadAsync(key, operation.MaxStalenessMs, operation.Handler, body.AsMemory(body.Length - source.Length), default);
             return PooledMap<GrainReply, byte[]>.Run(pending, static (reply, _) => Encode(reply));
         }
 

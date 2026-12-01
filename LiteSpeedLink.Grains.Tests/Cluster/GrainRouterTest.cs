@@ -574,5 +574,8 @@ public class GrainRouterTest
         {
             lock (_sent) return _sent.ToArray();
         }
+
+        public ValueTask<GrainReply> ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token) =>
+            throw new NotSupportedException("The scripted connector only scripts calls.");
     }
 }

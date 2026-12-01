@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
@@ -164,6 +166,50 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
 
         return replica.InvokeAsync(request, handler, args, token);
+    }
+
+    /// <summary>
+    /// Lectura <c>[ReadOnly(MaxStalenessMs)]</c> (spec 6.12): la replica de esta particion la sirve si puede (ver
+    /// <see cref="PartitionReplica{TKey, TCodec, TState, TStateCodec}.ReadAsync"/>) y el handler corre aqui, fuera del executor, sobre una
+    /// instancia nueva deserializada del estado comprometido: lo que mute se descarta. Sin log, seq ni dedup. Si el handler lanza, Failed
+    /// con su mensaje; si la replica no puede servir, su negativa (NotLeader/Electing).
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<GrainReply> ReadAsync(TKey key, int maxStalenessMs, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        int partition = PartitionOf(key);
+        if (_voters[partition] is null)
+        {
+            return new GrainReply(CallStatus.NotLeader, 0, 0, 0, default);
+        }
+
+        if (Volatile.Read(ref _dead[partition]))
+        {
+            return new GrainReply(CallStatus.Electing, 0, 0, _host.Raft.ElectionTimeoutMinMs, default);
+        }
+
+        if (GetOrCreate(partition) is not { } replica)
+        {
+            return new GrainReply(CallStatus.NotLeader, 0, 0, 0, default);
+        }
+
+        KeyRead read = await replica.ReadAsync(key, maxStalenessMs).ConfigureAwait(false);
+        if (read.Reply.Status != CallStatus.Ok)
+        {
+            return read.Reply;
+        }
+
+        try
+        {
+            TState state = read.Found ? TStateCodec.Read(read.State.Span) : TStateCodec.Create();
+            ReadOnlyMemory<byte> result = await handler(new GrainCall<TKey, TState>(key, state, read.Clock, 0, 0), args, token).ConfigureAwait(false);
+            return new GrainReply(CallStatus.Ok, 0, 0, 0, result);
+        }
+        catch (Exception ex)
+        {
+            return new GrainReply(CallStatus.Failed, 0, 0, 0, Encoding.UTF8.GetBytes(ex.Message));
+        }
     }
 
     // false: particion fuera de rango, ajena o muerta, remitente que no es votante, o host cerrado o sin arrancar.

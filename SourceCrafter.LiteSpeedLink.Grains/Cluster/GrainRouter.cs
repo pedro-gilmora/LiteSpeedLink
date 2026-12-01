@@ -116,6 +116,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     // Barre los plazos de los intentos (cada AttemptTimeoutMs / 4) y confirma lo inactivo (cada ConfirmIntervalMs).
     readonly Timer _confirmTimer;
     bool _disposed;
+    // Rotacion de las lecturas con antiguedad acotada entre las replicas (bajo _gate).
+    uint _readCursor;
 
     public GrainRouter(GrainTopology topology, int unit, int partitions, int replicas, IGrainConnector<TKey> connector, GrainRouterOptions options, ulong clientId)
     {
@@ -187,6 +189,104 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     public int CachedLeader(int partition)
     {
         lock (_gate) return _states[partition]?.Leader ?? -1;
+    }
+
+    /// <summary>
+    /// Lectura <c>[ReadOnly(MaxStalenessMs)]</c> (spec 6.12): sin sesion, seq ni buffer (no se repite ni se confirma: leer dos veces no
+    /// cambia nada). Con <paramref name="maxStalenessMs"/> 0 va al lider cacheado (o a las replicas en orden de rango); con mas, rota
+    /// entre las replicas para repartir la carga. NotLeader y Electing pasan a la pista o a la siguiente; una excepcion del conector es
+    /// perdida del host (<see cref="HostLost"/>); tras dos vueltas sin respuesta espera <see cref="GrainRouterOptions.RedirectBackoffMs"/>.
+    /// Reintenta hasta una respuesta o hasta que se cancele <paramref name="token"/>. Ok devuelve el resultado; Failed lanza
+    /// <see cref="GrainCallException"/>. <paramref name="args"/> se presta hasta que la tarea completa.
+    /// </summary>
+    public async ValueTask<ReadOnlyMemory<byte>> ReadAsync(TKey key, int maxStalenessMs, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxStalenessMs);
+        PartitionState partition;
+        uint cursor;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            partition = PartitionOf(Placement.Partition<TKey, TCodec>(key, _partitions));
+            cursor = maxStalenessMs > 0 ? _readCursor++ : 0;
+        }
+
+        // El host ignora cliente, seq y ack de una lectura: el conector no los envia (IGrainsPeer.Read).
+        int replicas = partition.Replicas.Length, misses = 0, hinted = -1;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            int host;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                host = ReadTargetLocked(partition, maxStalenessMs, hinted, cursor + (uint)misses);
+            }
+
+            hinted = -1;
+            GrainReply reply;
+            try
+            {
+                ValueTask<GrainReply> pending = _connector.ReadAsync(host, key, args, _stopping);
+                reply = token.CanBeCanceled && !pending.IsCompleted ? await pending.AsTask().WaitAsync(token).ConfigureAwait(false) : await pending.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested || _stopping.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                HostLost(host);
+                await BackoffAsync(++misses).ConfigureAwait(false);
+                continue;
+            }
+
+            switch (reply.Status)
+            {
+                case CallStatus.Ok:
+                    lock (_gate)
+                    {
+                        _suspectUntil[host] = 0;
+                        if (maxStalenessMs == 0 && partition.Leader < 0) partition.Leader = host;
+                    }
+
+                    return reply.Result;
+                case CallStatus.Failed:
+                    throw new GrainCallException(Encoding.UTF8.GetString(reply.Result.Span));
+                case CallStatus.Electing:
+                    hinted = HostOf(reply.LeaderHint);
+                    misses++;
+                    await Task.Delay(Math.Max(1, reply.RetryAfterMs), token).ConfigureAwait(false);
+                    continue;
+                default:
+                    // NotLeader (o un estado que una lectura no deberia recibir): a la pista, si la hay, o a la siguiente replica.
+                    hinted = HostOf(reply.LeaderHint);
+                    if (hinted == host) hinted = -1;
+                    await BackoffAsync(++misses).ConfigureAwait(false);
+                    continue;
+            }
+        }
+
+        // Tras cada dos vueltas de replicas sin respuesta: RedirectBackoffMs (un cluster sin lider no se sondea en bucle).
+        Task BackoffAsync(int miss) => miss % (2 * replicas) == 0 ? Task.Delay(_options.RedirectBackoffMs, token) : Task.CompletedTask;
+    }
+
+    // Bajo _gate: la pista si no es sospechosa; con antiguedad 0 el lider cacheado; si no, la primera replica no sospechosa desde el
+    // cursor (el de la particion mas los fallos si es linealizable; el de la lectura si no), o esa misma si todas lo son.
+    int ReadTargetLocked(PartitionState partition, int maxStalenessMs, int hinted, uint cursor)
+    {
+        if (hinted >= 0 && !Suspect(hinted)) return hinted;
+        if (maxStalenessMs == 0 && partition.Leader >= 0 && !Suspect(partition.Leader)) return partition.Leader;
+
+        int[] replicas = partition.Replicas;
+        uint start = maxStalenessMs == 0 ? (uint)partition.Cursor + cursor : cursor;
+        for (int i = 0; i < replicas.Length; i++)
+        {
+            int host = replicas[(int)((start + (uint)i) % (uint)replicas.Length)];
+            if (!Suspect(host)) return host;
+        }
+
+        return replicas[(int)(start % (uint)replicas.Length)];
     }
 
     // Entries de la clave aun en el buffer de la sesion (sin confirmar).

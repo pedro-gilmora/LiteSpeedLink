@@ -1,6 +1,12 @@
 namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 
 /// <summary>
+/// Resultado de <see cref="PartitionReplica{TKey, TCodec, TState, TStateCodec}.ReadAsync"/>: con <c>Reply.Status</c> Ok, los bytes
+/// comprometidos de la clave (<paramref name="Found"/> false: la clave no tiene estado) y el tiempo de log aplicado; si no, la negativa.
+/// </summary>
+public readonly record struct KeyRead(GrainReply Reply, ReadOnlyMemory<byte> State, bool Found, long Clock);
+
+/// <summary>
 /// Una ejecucion de handler sobre la activacion viva de la clave. <see cref="State"/> es esa activacion: las mutaciones quedan
 /// (tambien si el handler lanza); asignarla la sustituye. <see cref="Clock"/> es el sello de admision (tiempo del log).
 /// </summary>

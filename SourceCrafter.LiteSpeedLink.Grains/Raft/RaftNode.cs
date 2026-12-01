@@ -328,6 +328,32 @@ public sealed class RaftNode
     public bool CanServeLeaseRead(long now) =>
         HasLease(now) && Log.TryTerm(CommitIndex, out long term) && term == Term && AppliedIndex >= CommitIndex;
 
+    // Ultima vez (reloj propio) en que lo aplicado aqui era lo comprometido por el lider: un Append aceptado del lider tras el que el
+    // commit local alcanzo el del lider, o una lectura por lease. long.MinValue = nunca.
+    long _syncedAt = long.MinValue;
+    long _syncTerm, _syncRound;
+
+    /// <summary>
+    /// Lectura con antiguedad acotada (spec 6.12, <c>[ReadOnly(MaxStalenessMs)]</c>): todo lo comprometido aplicado, fuera de Recovering,
+    /// y lo aplicado era lo comprometido del lider hace como mucho <paramref name="maxStalenessMs"/> de reloj propio (mas el retardo de ida
+    /// del mensaje que lo dijo). Un lider con lectura por lease sirve siempre. No depende del lider actual: sigue disponible en una eleccion.
+    /// </summary>
+    public bool CanServeStaleRead(long now, int maxStalenessMs)
+    {
+        if (Recovering || AppliedIndex < CommitIndex)
+        {
+            return false;
+        }
+
+        if (CanServeLeaseRead(now))
+        {
+            _syncedAt = now;
+            return true;
+        }
+
+        return _syncedAt != long.MinValue && now - _syncedAt <= maxStalenessMs;
+    }
+
     // Lider: mayor indice que el votante confirma tener (el propio LastIndex para si mismo).
     public long MatchIndexOf(int id)
     {
@@ -605,6 +631,15 @@ public sealed class RaftNode
                 ContactLeader(message.From, now);
                 _leaderRound = Math.Max(_leaderRound, message.Round);
                 HandleAppend(message);
+                // Solo una ronda del lider de este termino posterior a la ultima que refresco: un Append duplicado o retrasado lleva un commit
+                // viejo. (_leaderRound no sirve: vuelve a 0 al pasar a seguidor dentro del mismo termino.)
+                if (!Recovering && (Term != _syncTerm || message.Round > _syncRound) && CommitIndex >= message.Commit)
+                {
+                    _syncedAt = now;
+                    _syncTerm = Term;
+                    _syncRound = message.Round;
+                }
+
                 break;
             case RaftMessageType.Snapshot:
                 ContactLeader(message.From, now);

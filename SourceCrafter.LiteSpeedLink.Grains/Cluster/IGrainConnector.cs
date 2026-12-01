@@ -11,4 +11,10 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 public interface IGrainConnector<TKey>
 {
     ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<TKey> request, ReadOnlyMemory<byte> args, CancellationToken token);
+
+    /// <summary>
+    /// Lectura <c>[ReadOnly]</c>: solo clave y args (<c>[id de op][argumentos]</c>), sin cliente, seq ni ack, que el host no usaria. Mismo
+    /// contrato de fallo y token que <see cref="CallAsync"/>.
+    /// </summary>
+    ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token);
 }

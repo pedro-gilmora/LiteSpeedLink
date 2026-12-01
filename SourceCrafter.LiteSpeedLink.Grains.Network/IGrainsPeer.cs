@@ -18,6 +18,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// respuesta de <see cref="Cluster.GrainWire"/>; de una colocada (<c>[GrainCluster]</c>, <c>Replicas = 1</c>), cuerpo
 /// <c>[id de op, 4 bytes LE][argumentos]</c> y respuesta <c>[0][resultado]</c> o <c>[1][mensaje UTF-8]</c> (ver <see cref="PlacedReply"/>).
 /// Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
+/// <item><see cref="Read"/>: lectura <c>[ReadOnly]</c> de una unidad replicada, cuerpo <c>[clave][id de op, 4 bytes LE][argumentos]</c> (sin
+/// prefijo de sesion) y respuesta de <see cref="Cluster.GrainWire"/>. Una op que no es de lectura responde Failed y no se ejecuta.</item>
 /// </list>
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -28,6 +30,9 @@ public interface IGrainsPeer : IServiceUnit
 
     [MaxMessageSize(Framing.MaxMessageSize)]
     ValueTask<byte[]> Invoke(long epoch, int unit, byte[] body);
+
+    [MaxMessageSize(Framing.MaxMessageSize)]
+    ValueTask<byte[]> Read(long epoch, int unit, byte[] body);
 }
 
 /// <summary>
@@ -132,6 +137,8 @@ internal sealed class PeerEndpoint(GrainsPeerHost host) : IGrainsPeer
 
     public ValueTask<byte[]> Invoke(long epoch, int unit, byte[] body) => Session().Sink.OnInvokeAsync(epoch, unit, body);
 
+    public ValueTask<byte[]> Read(long epoch, int unit, byte[] body) => Session().Sink.OnReadAsync(epoch, unit, body);
+
     PeerSession Session() => host.Root.Session ?? throw new InvalidOperationException("GrainsPeerHost is served by GrainsNode only.");
 }
 
@@ -153,4 +160,6 @@ internal interface IPeerSink
     void OnDeliver(int peer, long epoch, byte[][] frames);
 
     ValueTask<byte[]> OnInvokeAsync(long epoch, int unit, byte[] body);
+
+    ValueTask<byte[]> OnReadAsync(long epoch, int unit, byte[] body);
 }

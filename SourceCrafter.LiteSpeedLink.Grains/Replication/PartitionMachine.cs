@@ -108,6 +108,39 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// </summary>
     public int ElectingRetryMs => Math.Max(1, Node.Options.HeartbeatIntervalMs / 4);
 
+    /// <summary>
+    /// Lectura <c>[ReadOnly]</c> (spec 6.12) sobre lo comprometido de la clave, sin log, seq ni dedup. Con <paramref name="maxStalenessMs"/>
+    /// 0, linealizable: solo el lider con lectura por lease, todo lo comprometido aplicado y sin handoff en curso. Si no, cualquier replica
+    /// al dia hace como mucho ese tiempo (<see cref="RaftNode.CanServeStaleRead"/>). Ok: <paramref name="state"/> son los bytes comprometidos
+    /// de la clave (vacio si no tiene estado; nunca se modifican), <paramref name="clock"/> el tiempo de log aplicado. Si no, la negativa
+    /// (Status, LeaderHint, RetryAfterMs) como en Admit.
+    /// </summary>
+    public Admission Read(TKey key, int maxStalenessMs, long now, out ReadOnlyMemory<byte> state, out bool found, out long clock)
+    {
+        SyncLeadership();
+        state = default;
+        found = false;
+        clock = State.LastTimestamp;
+        bool ready = _applied >= Node.CommitIndex && (maxStalenessMs == 0
+            ? _leading && !HandingOff && Node.CanServeLeaseRead(now)
+            : Node.CanServeStaleRead(now, maxStalenessMs));
+        if (!ready)
+        {
+            if (_leading && HandingOff && _handoffTarget != 0)
+            {
+                return Reject(CallStatus.Electing, 0, _handoffTarget, ElectingRetryMs);
+            }
+
+            int leader = _leading ? Node.Id : Node.Leader;
+            return leader != 0 && leader != Node.Id
+                ? Reject(CallStatus.NotLeader, 0, leader, 0)
+                : Reject(CallStatus.Electing, 0, leader, ElectingRetryMs);
+        }
+
+        found = State.TryGetState(key, out state);
+        return Reject(CallStatus.Ok, 0, 0, 0);
+    }
+
     public Admission Admit(in CallRequest<TKey> request, long now)
     {
         SyncLeadership();

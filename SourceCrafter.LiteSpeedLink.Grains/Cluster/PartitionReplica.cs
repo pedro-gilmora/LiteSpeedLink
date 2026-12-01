@@ -212,6 +212,30 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     Action<GrainReply, long, long>? _replyHook;
 
+    /// <summary>
+    /// Lectura <c>[ReadOnly]</c> (spec 6.12): en el executor solo comprueba si esta replica puede servirla y toma los bytes comprometidos
+    /// de la clave (inmutables: vienen del log); el handler corre fuera, sobre una instancia nueva (ver <see cref="GrainUnit{TKey, TCodec, TState, TStateCodec}.ReadAsync"/>).
+    /// </summary>
+    public Task<KeyRead> ReadAsync(TKey key, int maxStalenessMs)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxStalenessMs);
+        var work = new KeyReadWork(this, key, maxStalenessMs);
+        _executor.Post(work);
+        return work.Task;
+    }
+
+    void OnRead(KeyReadWork work)
+    {
+        if (_faulted || _disposed)
+        {
+            work.TrySetResult(new KeyRead(_faulted ? FaultReply : DisposedReply, default, false, 0));
+            return;
+        }
+
+        Admission refusal = _machine.Read(work.Key, work.MaxStalenessMs, _clock(), out ReadOnlyMemory<byte> state, out bool found, out long clock);
+        work.TrySetResult(new KeyRead(new GrainReply(refusal.Status, 0, refusal.LeaderHint, refusal.RetryAfterMs, default), state, found, clock));
+    }
+
     /// <summary>Diagnostico: lee el estado comprometido de la replica en su executor (el unico hilo que toca la maquina).</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     public Task<T> ReadStateAsync<T>(Func<PartitionState<TKey, TCodec>, T> read)
@@ -1021,6 +1045,26 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class UnreachableWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, int leaderId) : IExecutorWork
     {
         public void Run() => owner.OnLeaderUnreachable(leaderId);
+    }
+
+    sealed class KeyReadWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, TKey key, int maxStalenessMs)
+        : TaskCompletionSource<KeyRead>(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork
+    {
+        public readonly TKey Key = key;
+        public readonly int MaxStalenessMs = maxStalenessMs;
+
+        public void Run()
+        {
+            try
+            {
+                owner.OnRead(this);
+            }
+            catch (Exception ex)
+            {
+                TrySetException(ex);
+                throw;
+            }
+        }
     }
 
     sealed class ReadWork<T>(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, Func<PartitionState<TKey, TCodec>, T> read)

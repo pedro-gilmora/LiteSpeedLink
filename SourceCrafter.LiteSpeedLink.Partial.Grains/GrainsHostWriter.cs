@@ -214,9 +214,13 @@ public sealed class GrainsHostWriter : LslHostWriter
                 .Append(", Durability = ").Append(u.DurabilityExpression)
                 .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n                [\n");
 
-            // (id de operacion de LSL, handler, [Durable]): el nodo despacha por id; uno desconocido responde Failed.
+            // (id de operacion de LSL, handler, [Durable][, [ReadOnly] y su MaxStalenessMs]): el nodo despacha por id; uno desconocido responde Failed.
             foreach (var op in u.Operations)
-                code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false").Append("),\n");
+            {
+                code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false");
+                if (op.ReadStalenessMs >= 0) code.Append(", ReadOnly: true, MaxStalenessMs: ").Append(op.ReadStalenessMs);
+                code.Append("),\n");
+            }
 
             code.Append("                ]);\n");
         }

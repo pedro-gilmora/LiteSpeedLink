@@ -40,6 +40,9 @@ public sealed class GrainsClientWriter : LslClientWriter
             && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed)
             w.Append(model.IsPlaced
                 ? Network + "PlacedCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + w.Lower + ")"
+                : routed.ReadStalenessMs >= 0
+                ? Network + "GrainCallSite.OfRead(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
+                    + routed.ReadStalenessMs + ", " + w.Lower + ")"
                 : Network + "GrainCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
                     + (routed.Durable ? "true" : "false") + ", " + w.Lower + ")");
         else

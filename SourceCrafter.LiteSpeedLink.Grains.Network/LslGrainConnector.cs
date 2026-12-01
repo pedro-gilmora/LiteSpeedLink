@@ -253,7 +253,24 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         head.ResetWrittenCount();
         GrainWire.WriteRequestPrefix(head, request.ClientId, request.Seq, request.ClientAck);
         TCodec.Write(head, request.Key);
+        return Concat(head, args);
+    }
 
+    public ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token) =>
+        PooledMap<byte[], GrainReply>.Run(
+            client.Link(hostIndex).GrainsPeer.ReadAsync(client.Epoch, unit, ReadBody(key, args.Span), token), static (response, _) => GrainWire.ReadResponse(response));
+
+    // [clave][id de op][argumentos]: sin prefijo de sesion.
+    static byte[] ReadBody(TKey key, ReadOnlySpan<byte> args)
+    {
+        ArrayBufferWriter<byte> head = t_head ??= new ArrayBufferWriter<byte>(64);
+        head.ResetWrittenCount();
+        TCodec.Write(head, key);
+        return Concat(head, args);
+    }
+
+    static byte[] Concat(ArrayBufferWriter<byte> head, ReadOnlySpan<byte> args)
+    {
         var body = new byte[head.WrittenCount + args.Length];
         head.WrittenSpan.CopyTo(body);
         args.CopyTo(body.AsSpan(head.WrittenCount));
@@ -274,12 +291,23 @@ public readonly struct GrainCallSite<TKey, TCodec>
     readonly GrainRouter<TKey, TCodec> _router;
     readonly TKey _key;
     readonly bool _durable;
+    // >= 0: lectura [ReadOnly] con esa antiguedad maxima; -1: llamada (input o [Durable]).
+    readonly int _read;
 
     public GrainCallSite(GrainRouter<TKey, TCodec> router, TKey key, bool durable)
     {
         _router = router;
         _key = key;
         _durable = durable;
+        _read = -1;
+    }
+
+    public GrainCallSite(GrainRouter<TKey, TCodec> router, TKey key, int maxStalenessMs)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxStalenessMs);
+        _router = router;
+        _key = key;
+        _read = maxStalenessMs;
     }
 
     /// <summary>
@@ -297,7 +325,7 @@ public readonly struct GrainCallSite<TKey, TCodec>
         byte[] owned = args.WrittenSpan.ToArray();
         // Un argumento grande no deja su buffer retenido en el hilo.
         if (args.Capacity > 64 * 1024) t_args = null;
-        return ReadAsync(_router.CallAsync(_key, _durable, owned, token), read);
+        return ReadAsync(_read >= 0 ? _router.ReadAsync(_key, _read, owned, token) : _router.CallAsync(_key, _durable, owned, token), read);
     }
 
     [ThreadStatic] static ArrayBufferWriter<byte>? t_args;
@@ -324,4 +352,10 @@ public static class GrainCallSite
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>
         => new(router, key, durable);
+
+    /// <summary>Lectura <c>[ReadOnly(MaxStalenessMs)]</c>: como <see cref="Of"/>, por la ruta de lectura del router.</summary>
+    public static GrainCallSite<TKey, TCodec> OfRead<TKey, TCodec, TConnection>(GrainRouter<TKey, TCodec> router, TKey key, int maxStalenessMs, TConnection connection)
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey>
+        => new(router, key, maxStalenessMs);
 }
