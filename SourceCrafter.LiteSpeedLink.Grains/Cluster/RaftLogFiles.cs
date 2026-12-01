@@ -52,6 +52,8 @@ internal sealed class RaftLogFiles : IDisposable
     readonly List<long> _segments = new();
     readonly List<Part> _anchored = new();
     readonly List<string> _obsolete = new();
+    readonly List<((int Unit, int Partition) Key, Part Part)> _touched = new();
+    volatile bool _syncPending;
     readonly List<RaftEntry> _slice = new();
     ArrayBufferWriter<byte> _payload = new();
 
@@ -185,11 +187,22 @@ internal sealed class RaftLogFiles : IDisposable
         _stagedSync = false;
     }
 
-    // Escribe el lote (uno a la vez: el almacen lo llama con su gate de I/O). Un fallo deja el WAL inutilizable (fail-stop).
-    public void Commit()
+    // Tras cada fsync: (unidad, particion, indice, termino) durables de cada particion escrita en el lote sincronizado.
+    public Action<int, int, long, long>? Synced { get; set; }
+
+    // Un lote escrito cuyo fsync quedo para FinishSync (deferSync).
+    public bool SyncPending => _syncPending;
+
+    /// <summary>
+    /// Escribe el lote (uno a la vez: el almacen lo llama con su gate de I/O). Si pide fsync y <paramref name="deferSync"/>, lo deja
+    /// pendiente y devuelve true: <see cref="FinishSync"/> lo hace (el pump envia entre medias los Append de lider). Un fallo deja el WAL
+    /// inutilizable (fail-stop).
+    /// </summary>
+    public bool Commit(bool deferSync = false)
     {
         if (_fault is { } fault) throw new InvalidOperationException("WAL de Raft inutilizable tras un fallo.", fault);
-        if (_batch.Count == 0) return;
+        FinishSync();
+        if (_batch.Count == 0) return false;
         try
         {
             StartPayload();
@@ -199,6 +212,7 @@ internal sealed class RaftLogFiles : IDisposable
             {
                 var key = (record.Unit, record.Partition);
                 if (!_parts.TryGetValue(key, out var part)) _parts.Add(key, part = new Part());
+                _touched.Add((key, part));
 
                 if (record.Marker != 0)
                 {
@@ -251,25 +265,19 @@ internal sealed class RaftLogFiles : IDisposable
             {
                 long segment = WriteFrame();
                 foreach (var part in _anchored) part.Anchor = segment;
-                if (sync) Sync();
             }
 
-            DeleteObsolete();
-
-            // ponytail: el tope de segmentos se adapta a lo vivo. Si liberar el mas viejo no baja la cuenta (lo vivo no cabe en el tope:
-            // el copy-forward rueda a uno nuevo), se dobla en vez de reescribir en bucle; vuelve a bajar cuando sobra. Mejora: contar bytes vivos.
-            while (_segments.Count > _segmentLimit && _segments[0] != _segments[^1])
+            if (sync)
             {
-                int before = _segments.Count;
-                FreeOldest();
-                if (_segments.Count >= before)
-                {
-                    _segmentLimit = 2 * _segments.Count;
-                    break;
-                }
+                _syncPending = true;
+                if (deferSync) return true;
+                FinishSync();
+                return false;
             }
 
-            if (_segmentLimit > _maxSegments && _segments.Count * 4 <= _segmentLimit) _segmentLimit = Math.Max(_maxSegments, _segmentLimit / 2);
+            _touched.Clear();
+            CompactSegments();
+            return false;
         }
         catch (Exception ex)
         {
@@ -282,6 +290,48 @@ internal sealed class RaftLogFiles : IDisposable
             _batchEntries.Clear();
             if (_payload.Capacity > MaxRetainedPayload) _payload = new ArrayBufferWriter<byte>();
         }
+    }
+
+    // Fsync pendiente: luego avisa a las particiones escritas, borra lo que los registros ya durables sustituyen y compacta segmentos.
+    public void FinishSync()
+    {
+        if (!_syncPending) return;
+        try
+        {
+            Sync();
+            _syncPending = false;
+            if (Synced is { } synced)
+            {
+                foreach (var ((unit, partition), part) in _touched) synced(unit, partition, part.Log.LastIndex, part.Log.LastTerm);
+            }
+
+            _touched.Clear();
+            DeleteObsolete();
+            CompactSegments();
+        }
+        catch (Exception ex)
+        {
+            _fault = ex;
+            throw;
+        }
+    }
+
+    void CompactSegments()
+    {
+        // ponytail: el tope de segmentos se adapta a lo vivo. Si liberar el mas viejo no baja la cuenta (lo vivo no cabe en el tope:
+        // el copy-forward rueda a uno nuevo), se dobla en vez de reescribir en bucle; vuelve a bajar cuando sobra. Mejora: contar bytes vivos.
+        while (_segments.Count > _segmentLimit && _segments[0] != _segments[^1])
+        {
+            int before = _segments.Count;
+            FreeOldest();
+            if (_segments.Count >= before)
+            {
+                _segmentLimit = 2 * _segments.Count;
+                break;
+            }
+        }
+
+        if (_segmentLimit > _maxSegments && _segments.Count * 4 <= _segmentLimit) _segmentLimit = Math.Max(_maxSegments, _segmentLimit / 2);
     }
 
     public void Dispose()

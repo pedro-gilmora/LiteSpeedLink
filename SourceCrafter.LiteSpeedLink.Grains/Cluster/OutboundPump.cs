@@ -169,35 +169,19 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
                 return;
             }
 
-            if (_store.HasStaged)
+            // El estado duro y el log se escriben antes de cualquier envio. Si el log pide fsync (LocalLogSync), los Append/Snapshot de lider
+            // salen ya y el fsync corre a la vez que el de los seguidores (Raft 10.2.1): el lider solo se cuenta para la mayoria con lo que
+            // el almacen le confirma durable (RaftNode.LogDurable). Respuestas, votos y el resto esperan al fsync.
+            bool syncPending = _store.HasStaged && await _store.WriteAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!syncPending)
             {
-                await _store.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                await SendAsync(Phase.All).ConfigureAwait(false);
             }
-
-            foreach (int peer in _peers)
+            else
             {
-                List<RaftEnvelope> bucket = _byPeer[peer];
-                StartFrame();
-                int count = 0;
-                for (int i = 0; i < bucket.Count; i++)
-                {
-                    int mark = _items.WrittenCount;
-                    RaftWire.WriteEnvelope(_items, bucket[i]);
-                    if (count > 0 && _items.WrittenCount - CountReserve > MaxFrameBytes)
-                    {
-                        // Este sobre no cabe: sale la trama con los anteriores y el pasa al principio de la siguiente.
-                        await SendFrameAsync(peer, count, mark).ConfigureAwait(false);
-                        byte[] tail = _items.WrittenSpan[mark..].ToArray();
-                        StartFrame();
-                        _items.Write(tail);
-                        count = 0;
-                    }
-
-                    count++;
-                }
-
-                await SendFrameAsync(peer, count, _items.WrittenCount).ConfigureAwait(false);
-                if (_items.Capacity > MaxRetainedFrameBytes) _items = new ArrayBufferWriter<byte>();
+                await SendAsync(Phase.Early).ConfigureAwait(false);
+                await _store.SyncLogAsync(CancellationToken.None).ConfigureAwait(false);
+                await SendAsync(Phase.Late).ConfigureAwait(false);
             }
         }
         finally
@@ -217,6 +201,50 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
             }
 
             _peers.Clear();
+        }
+    }
+
+    enum Phase : byte { All, Early, Late }
+
+    // Lo que no afirma nada de la durabilidad del log propio: el contenido de un Append o Snapshot de lider es su log, y su commit ya
+    // cuenta al lider solo hasta lo durable.
+    static bool IsEarly(RaftMessage message) => message.Type is RaftMessageType.Append or RaftMessageType.Snapshot;
+
+    async ValueTask SendAsync(Phase phase)
+    {
+        foreach (int peer in _peers)
+        {
+            List<RaftEnvelope> bucket = _byPeer[peer];
+            StartFrame();
+            int count = 0;
+            for (int i = 0; i < bucket.Count; i++)
+            {
+                if (phase != Phase.All && IsEarly(bucket[i].Message) != (phase == Phase.Early))
+                {
+                    continue;
+                }
+
+                int mark = _items.WrittenCount;
+                RaftWire.WriteEnvelope(_items, bucket[i]);
+                if (count > 0 && _items.WrittenCount - CountReserve > MaxFrameBytes)
+                {
+                    // Este sobre no cabe: sale la trama con los anteriores y el pasa al principio de la siguiente.
+                    await SendFrameAsync(peer, count, mark).ConfigureAwait(false);
+                    byte[] tail = _items.WrittenSpan[mark..].ToArray();
+                    StartFrame();
+                    _items.Write(tail);
+                    count = 0;
+                }
+
+                count++;
+            }
+
+            if (count > 0)
+            {
+                await SendFrameAsync(peer, count, _items.WrittenCount).ConfigureAwait(false);
+            }
+
+            if (_items.Capacity > MaxRetainedFrameBytes) _items = new ArrayBufferWriter<byte>();
         }
     }
 

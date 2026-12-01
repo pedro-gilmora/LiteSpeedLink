@@ -579,6 +579,89 @@ public class GrainsHostTest
         await pump.CloseAsync();
     }
 
+    // LocalLogSync: con el fsync del log pendiente salen primero los Append de lider (antes del fsync) y despues las respuestas.
+    [Fact]
+    public async Task PumpSendsLeaderAppendsBeforeTheLogFsyncAndTheRestAfter()
+    {
+        var store = new DeferredSyncStore();
+        var transport = new OrderTransport(store);
+        var pump = new OutboundPump(store, transport, selfIndex: 0, hostCount: 2, onFault: _ => { });
+
+        // El primer envio queda retenido para que los dos siguientes salgan en el mismo ciclo.
+        pump.Send(2, 1, 9, new RaftMessage { Type = RaftMessageType.PreVote, From = 1, To = 2, Term = 1 });
+        await transport.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        store.Stage(1, 0, new HardState(1, 1));
+        pump.Send(2, 1, 0, new RaftMessage { Type = RaftMessageType.AppendResponse, From = 1, To = 2, Term = 1 });
+        pump.Send(2, 1, 1, new RaftMessage { Type = RaftMessageType.Append, From = 1, To = 2, Term = 1 });
+        transport.Release();
+
+        Eventually(() => transport.Sent().Length == 3);
+        transport.Sent().Should().Equal(
+            (RaftMessageType.PreVote, false), (RaftMessageType.Append, false), (RaftMessageType.AppendResponse, true));
+        await pump.CloseAsync();
+    }
+
+    // WriteAsync deja siempre un fsync del log pendiente; SyncLogAsync lo marca hecho.
+    sealed class DeferredSyncStore : IRaftStateStore
+    {
+        readonly MemoryRaftStateStore _inner = new();
+
+        public volatile bool Synced;
+
+        public long NextIncarnation() => _inner.NextIncarnation();
+
+        public HardState Load(int unit, int partition) => _inner.Load(unit, partition);
+
+        public void Stage(int unit, int partition, HardState state) => _inner.Stage(unit, partition, state);
+
+        public bool HasStaged => _inner.HasStaged;
+
+        public ValueTask CommitAsync(CancellationToken token) => _inner.CommitAsync(token);
+
+        public async ValueTask<bool> WriteAsync(CancellationToken token)
+        {
+            await _inner.CommitAsync(token);
+            return true;
+        }
+
+        public ValueTask SyncLogAsync(CancellationToken token)
+        {
+            Synced = true;
+            return default;
+        }
+
+        public ValueTask DisposeAsync() => _inner.DisposeAsync();
+    }
+
+    // Anota (tipo, fsync del log hecho) de cada mensaje enviado; retiene el primer envio hasta Release.
+    sealed class OrderTransport(DeferredSyncStore store) : IRaftTransport
+    {
+        readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly List<(RaftMessageType, bool)> _sent = new();
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public (RaftMessageType Type, bool Synced)[] Sent()
+        {
+            lock (_sent) return [.. _sent];
+        }
+
+        public void Release() => _gate.TrySetResult();
+
+        public void Bind(int selfIndex, Action<int, ReadOnlyMemory<byte>> receive)
+        {
+        }
+
+        public async ValueTask SendAsync(int toHostIndex, ReadOnlyMemory<byte> frame, CancellationToken token)
+        {
+            var envelopes = new List<RaftEnvelope>();
+            RaftWire.ReadBatch(frame, envelopes);
+            lock (_sent) foreach (RaftEnvelope envelope in envelopes) _sent.Add((envelope.Message.Type, store.Synced));
+            Entered.TrySetResult();
+            await _gate.Task;
+        }
+    }
+
     // Retiene el primer envio hasta Release; guarda una copia de cada trama.
     sealed class GatedTransport : IRaftTransport
     {

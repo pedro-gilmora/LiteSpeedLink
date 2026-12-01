@@ -20,6 +20,27 @@ public interface IRaftStateStore : IAsyncDisposable
     // Si falla, el almacen queda inutilizable (fail-stop): el llamador para el pump o hace fault del host; no reintenta en bucle.
     ValueTask CommitAsync(CancellationToken token);
 
+    // CommitAsync partido para el pump: escribe lo staged (estado duro con fsync, log a la cache del SO) y devuelve true si queda el fsync
+    // del log, que hace SyncLogAsync. Por defecto todo en CommitAsync.
+    ValueTask<bool> WriteAsync(CancellationToken token)
+    {
+        ValueTask commit = CommitAsync(token);
+        return commit.IsCompletedSuccessfully ? new(false) : Await(commit);
+
+        static async ValueTask<bool> Await(ValueTask commit)
+        {
+            await commit.ConfigureAwait(false);
+            return false;
+        }
+    }
+
+    ValueTask SyncLogAsync(CancellationToken token) => default;
+
+    // Tras cada fsync del log: (unidad, particion, indice, termino) ya durables en disco para cada particion escrita en el.
+    void OnLogSynced(Action<int, int, long, long> callback)
+    {
+    }
+
     // Log Raft en disco (Durability = LocalLog). Por defecto no se guarda (Memory). Lo staged se escribe en el siguiente CommitAsync,
     // en orden, despues del estado duro; sync = fsync en ese commit (si no, el almacen lo hace en su intervalo).
     // KeepsLogs false: el almacen no guarda logs y una unidad LocalLog se comporta como Memory (su log no es autoritativo al reiniciar).

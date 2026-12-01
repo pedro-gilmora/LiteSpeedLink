@@ -11,7 +11,8 @@ public sealed class RaftTestCluster
     readonly List<RaftMessage> _drain = new();
 
     public RaftTestCluster(
-        int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null, Func<int, long>? clockOffset = null)
+        int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null, Func<int, long>? clockOffset = null,
+        bool deferredSelfDurability = false)
     {
         Options = options ?? new();
         ClockOffsets = new long[size];
@@ -32,7 +33,10 @@ public sealed class RaftTestCluster
             Persisted[i] = hardState?.Invoke(id) ?? default;
             Committed[i] = new List<RaftEntry>();
             Installed[i] = new List<RaftSnapshot>();
-            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), LocalNow(id), incarnation: ++_restarts);
+            Nodes[i] = new RaftNode(id, Voters, Options, new Random(Seed * 31 + id), Persisted[i], log?.Invoke(id) ?? new RaftLog(), LocalNow(id), incarnation: ++_restarts)
+            {
+                DeferredSelfDurability = deferredSelfDurability,
+            };
         }
     }
 

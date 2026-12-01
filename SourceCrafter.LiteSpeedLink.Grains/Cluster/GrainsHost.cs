@@ -55,6 +55,14 @@ public sealed class GrainsHost : IAsyncDisposable
         _transport = transport;
         Clock = clock;
         Pump = new OutboundPump(store, transport, selfIndex, topology.Count, FailStop, Messages);
+        // Solo desde el pump (tras el fsync de un lote); las unidades se anaden antes de Start y no cambian despues.
+        store.OnLogSynced((unit, partition, index, term) =>
+        {
+            if (_units.TryGetValue(unit, out var runtime))
+            {
+                runtime.LogSynced(partition, index, term);
+            }
+        });
     }
 
     public GrainTopology Topology { get; }

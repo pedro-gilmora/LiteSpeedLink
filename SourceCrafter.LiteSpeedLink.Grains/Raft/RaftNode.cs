@@ -128,6 +128,33 @@ public sealed class RaftNode
     /// </summary>
     public RaftMessagePool? MessagePool { get; init; }
 
+    /// <summary>
+    /// El host envia los Append de lider antes del fsync de su log (LocalLogSync; Raft 10.2.1): el lider se cuenta para la mayoria solo
+    /// hasta lo que <see cref="LogDurable"/> le confirma. Sin esto (por defecto) el log propio es durable antes de cualquier envio y el
+    /// lider se cuenta hasta su ultimo indice.
+    /// </summary>
+    public bool DeferredSelfDurability { get; init; }
+
+    long _selfDurable;
+
+    long SelfMatch => DeferredSelfDurability ? Math.Min(Log.LastIndex, _selfDurable) : Log.LastIndex;
+
+    /// <summary>
+    /// El host confirma que el entry (<paramref name="index"/>, <paramref name="term"/>) y lo anterior estan en disco. Por log matching
+    /// el par identifica el entry: un aviso de un entry ya sustituido (otro termino en ese indice) se ignora. Puede comprometer.
+    /// </summary>
+    public void LogDurable(long index, long term)
+    {
+        if (index > _selfDurable && Log.TryTerm(index, out long held) && held == term)
+        {
+            _selfDurable = index;
+            if (Role == RaftRole.Leader)
+            {
+                MaybeCommit();
+            }
+        }
+    }
+
     RaftMessage NewMessage() => MessagePool?.Rent() ?? new RaftMessage();
 
     /// <param name="random">
@@ -1067,7 +1094,7 @@ public sealed class RaftNode
     {
         for (int i = 0; i < _voters.Length; i++)
         {
-            _sorted[i] = i == _self ? Log.LastIndex : _match[i];
+            _sorted[i] = i == _self ? SelfMatch : _match[i];
         }
 
         Array.Sort(_sorted);
@@ -1139,6 +1166,9 @@ public sealed class RaftNode
         Array.Fill(_snapshotSentAt, long.MinValue);
         Array.Clear(_snapshotSending);
         Array.Clear(_snapshotAcked);
+        // Todo lo que tenia al hacerse candidato es durable: sus Vote salieron tras el fsync de lo staged antes (barrera del host), y un
+        // candidato no anade entries. Solo lo que anade como lider espera a LogDurable.
+        _selfDurable = Log.LastIndex;
         Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Noop, default));
         MaybeCommit();
         BroadcastHeartbeat(now);

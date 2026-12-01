@@ -678,6 +678,15 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   larger than the limit), the limit doubles instead of copying forward in a loop, and halves back once the count is a quarter of it.
 - **Leadership transfer to a restarted voter:** a follower that knows no leader takes a `TimeoutNow` of its own term (only that
   term's leader sends one). A voter restarted with its log gets the `TimeoutNow` before any `Append` of its new incarnation.
+- **Leader fsync in parallel (`LocalLogSync`, Raft 10.2.1):** the pump writes the staged log, sends the leader's `Append` and
+  `Snapshot` messages, then fsyncs, and only then sends responses and votes. The leader counts itself toward the majority only up to
+  what the store confirms durable (`RaftNode.LogDurable(index, term)`, after each fsync; a notice for an entry since replaced is
+  ignored). On becoming leader everything it held as a candidate is durable already (its votes left after that fsync). The
+  simulations check that every commit is on disk at a majority, with seeds whose fsync completes after a delay and whose crashes
+  lose what was not synced; without the leader's rule they fail in all four simulations.
+  Measured (median of 3): `LocalLogSync` `Durable_x100` 11.1 -> 8.25 ms (-26%), `Durable` 2.70 -> 2.46 ms (-9%). The single call
+  stays near two fsyncs because the bench runs the 3 hosts on one SSD, where a Windows fsync flushes the whole device cache and
+  concurrent ones serialize; with a disk per host they overlap. `LocalLog` and `Memory`: within noise, same bytes.
 - **Measured** (probe 15, 3 interleaved rounds, LocalLog vs Memory): `Durable` +13% (+15 us: one write on the leader and one on
   the follower before their messages), `Durable_x100` +18% (max 1.4 ms), `Input_x100` equal, bytes per call equal. `LocalLogSync`:
   `Durable` 2.5 ms, `Durable_x100` 11 ms. Handoff (17.6 ms) and crash failover (1.07 s) unchanged. Memory vs the base before P3b:

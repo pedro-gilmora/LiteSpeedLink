@@ -140,13 +140,46 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
         get { lock (_lock) return _staged.Count > 0 || _log.HasStaged; }
     }
 
-    public async ValueTask CommitAsync(CancellationToken token)
+    public ValueTask CommitAsync(CancellationToken token)
+    {
+        ValueTask<bool> write = WriteCoreAsync(token, deferLogSync: false);
+        return write.IsCompletedSuccessfully ? default : new ValueTask(write.AsTask());
+    }
+
+    public ValueTask<bool> WriteAsync(CancellationToken token) => WriteCoreAsync(token, deferLogSync: true);
+
+    // Fsync del log que dejo pendiente WriteAsync; despues avisa (OnLogSynced) y borra lo que el registro durable sustituye.
+    public async ValueTask SyncLogAsync(CancellationToken token)
+    {
+        await _ioGate.WaitAsync(token);
+        try
+        {
+            ThrowIfFaulted();
+            try
+            {
+                _log.FinishSync();
+            }
+            catch (Exception ex)
+            {
+                _fault ??= ex;
+                throw;
+            }
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
+    }
+
+    public void OnLogSynced(Action<int, int, long, long> callback) => _log.Synced = callback;
+
+    async ValueTask<bool> WriteCoreAsync(CancellationToken token, bool deferLogSync)
     {
         long target;
         lock (_lock)
         {
             target = _stageSeq;
-            if (_flushedSeq >= target) return;
+            if (_flushedSeq >= target && (deferLogSync || !_log.SyncPending)) return false;
         }
 
         await _ioGate.WaitAsync(token);
@@ -157,7 +190,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
             lock (_lock)
             {
                 // Un flush que ya corria pudo cubrir este Stage mientras esperabamos el gate.
-                if (_flushedSeq >= target) return;
+                if (_flushedSeq >= target && (deferLogSync || !_log.SyncPending)) return false;
                 covered = _stageSeq;
                 _batch.Clear();
                 foreach (var entry in _staged) _batch.Add(entry.Key, entry.Value);
@@ -173,9 +206,10 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
             }
 
             // Despues del estado duro y antes de que salga ningun mensaje (el pump espera a este commit).
+            bool syncPending;
             try
             {
-                _log.Commit();
+                syncPending = _log.Commit(deferLogSync);
             }
             catch (Exception ex)
             {
@@ -193,6 +227,8 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
                 }
                 _flushedSeq = covered;
             }
+
+            return syncPending;
         }
         finally
         {

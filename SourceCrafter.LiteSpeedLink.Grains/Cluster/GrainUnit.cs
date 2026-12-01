@@ -23,6 +23,9 @@ internal interface IGrainUnitRuntime
     // Particion con log en disco al arrancar (LocalLog): crea su replica sin esperar a una llamada, asi el cluster reiniciado elige lideres.
     void Recover(int partition);
 
+    // Fsync del log del host: (indice, termino) de la particion ya en disco (LocalLogSync).
+    void LogSynced(int partition, long index, long term);
+
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
 }
@@ -200,6 +203,14 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         if (_options.Durability != GrainDurability.Memory && (uint)partition < (uint)_voters.Length && _voters[partition] is not null)
         {
             GetOrCreate(partition);
+        }
+    }
+
+    void IGrainUnitRuntime.LogSynced(int partition, long index, long term)
+    {
+        if (_options.Durability == GrainDurability.LocalLogSync && (uint)partition < (uint)_replicas.Length)
+        {
+            Volatile.Read(ref _replicas[partition])?.LogSynced(index, term);
         }
     }
 

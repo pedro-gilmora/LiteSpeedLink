@@ -55,7 +55,7 @@ public sealed class RaftSimulation
     public const int TickMs = 10;
     public const int CompactEvery = 100;
 
-    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll, App, Unreachable }
+    enum Kind : byte { Tick, Deliver, Propose, Fault, HealPartition, Resume, Restart, CrashAgain, HealAll, App, Unreachable, Fsync }
 
     readonly record struct SimEvent(Kind Kind, int Node, long Epoch, RaftMessage? Message, object? Payload = null);
 
@@ -81,6 +81,12 @@ public sealed class RaftSimulation
     // Semillas % 3 == 2: log en disco (LocalLog). Los cambios del log se guardan en la barrera, con el estado duro; el reinicio parte de ese log.
     readonly bool _durable;
     readonly DurableLog[]? _logs;
+
+    // Semillas % 6 == 5 (LocalLogSync con el fsync del lider en paralelo, Raft 10.2.1): Append y Snapshot salen en el drenaje; el fsync
+    // acaba tras un retardo y entonces salen el resto (respuestas, votos) y el lider recibe LogDurable. Una caida pierde lo no sincronizado.
+    readonly bool _deferred;
+    readonly Queue<RaftMessage>[]? _late;
+    readonly bool[]? _fsyncScheduled;
     readonly double[] _rate;
     readonly long[] _offset;
     readonly bool[] _paused;
@@ -129,6 +135,9 @@ public sealed class RaftSimulation
         _persisted = new HardState[_n];
         _durable = settings.Seed % 3 == 2;
         _logs = _durable ? new DurableLog[_n] : null;
+        _deferred = settings.Seed % 6 == 5;
+        _late = _deferred ? new Queue<RaftMessage>[_n] : null;
+        _fsyncScheduled = _deferred ? new bool[_n] : null;
         _rate = new double[_n];
         _offset = new long[_n];
         _paused = new bool[_n];
@@ -153,13 +162,14 @@ public sealed class RaftSimulation
                 : 1 + (_rng.NextDouble() * 2 - 1) * _options.MaxDrift;
             _offset[i] = _rng.Next(0, settings.MaxClockOffsetMs);
             _held[i] = new Queue<RaftMessage>();
+            if (_late is not null) _late[i] = new Queue<RaftMessage>();
             _applied[i] = new List<long>();
         }
 
         for (int i = 0; i < _n; i++)
         {
             long incarnation = ++_incarnations;
-            _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, OpenLog(i), Local(i), incarnation);
+            _nodes[i] = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), default, OpenLog(i), Local(i), incarnation) { DeferredSelfDurability = _deferred };
             _app?.Created(i, _nodes[i]!);
         }
     }
@@ -311,6 +321,20 @@ public sealed class RaftSimulation
                 break;
             case Kind.HealAll:
                 HealAll();
+                break;
+            case Kind.Fsync:
+                if (_nodes[ev.Node] is { } syncing && ev.Epoch == _crashEpoch[ev.Node])
+                {
+                    if (_paused[ev.Node])
+                    {
+                        Schedule(_now + 5, Kind.Fsync, ev.Node, ev.Epoch);
+                    }
+                    else
+                    {
+                        Fsync(ev.Node, syncing);
+                    }
+                }
+
                 break;
             case Kind.Unreachable:
                 // Aviso de conexion perdida con el lider (Epoch = su id), como el del transporte en red; puede llegar tarde o ser falso.
@@ -595,6 +619,8 @@ public sealed class RaftSimulation
         NotifyUnreachable(i, 0.7);
         _nodes[i] = null;
         _logs?[i].Discard();
+        _late?[i].Clear();
+        if (_fsyncScheduled is not null) _fsyncScheduled[i] = false;
         _held[i].Clear();
         Schedule(_now + _rng.Next(100, 3001), Kind.Restart, i, ++_crashEpoch[i]);
     }
@@ -604,7 +630,7 @@ public sealed class RaftSimulation
     {
         long incarnation = ++_incarnations;
         var log = OpenLog(i);
-        var node = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), _persisted[i], log, Local(i), incarnation);
+        var node = new RaftNode(i + 1, _voters, _options, NodeRandom(i + 1, incarnation), _persisted[i], log, Local(i), incarnation) { DeferredSelfDurability = _deferred };
         _nodes[i] = node;
         _applied[i] = new List<long>();
         _lastCompacted[i] = _checkedIndex[i] = _checkedTerm[i] = _lastCommit[i] = 0;
@@ -664,6 +690,11 @@ public sealed class RaftSimulation
 
         public void Discard() => _pending.Clear();
 
+        public bool Pending => _pending.Count > 0;
+
+        // El disco tiene el entry (indice, termino), o un snapshot que lo cubre.
+        public bool Holds(long index, long term) => index < _disk.FirstIndex || _disk.Matches(index, term);
+
         // Copia como la reconstruiria la reapertura del WAL: snapshot y luego los entries que le siguen.
         public RaftLog Open()
         {
@@ -680,6 +711,20 @@ public sealed class RaftSimulation
             log.Journal = this;
             return log;
         }
+    }
+
+    // Fin del fsync de un nodo: su log queda en disco, el lider lo sabe y salen los mensajes que esperaban.
+    void Fsync(int i, RaftNode node)
+    {
+        _fsyncScheduled![i] = false;
+        _logs![i].Flush();
+        node.LogDurable(node.Log.LastIndex, node.Log.LastTerm);
+        while (_late![i].TryDequeue(out var message))
+        {
+            Send(message);
+        }
+
+        AfterInput(i);
     }
 
     void Resume(int i)
@@ -746,12 +791,28 @@ public sealed class RaftSimulation
             _persisted[i] = node.HardState;
         }
 
-        _logs?[i].Flush();
-
         node.TakeMessages(_out);
-        foreach (var message in _out)
+        if (_deferred)
         {
-            Send(message);
+            foreach (var message in _out)
+            {
+                if (message.Type is RaftMessageType.Append or RaftMessageType.Snapshot) Send(message);
+                else _late![i].Enqueue(message);
+            }
+
+            if (!_fsyncScheduled![i] && (_logs![i].Pending || _late![i].Count > 0))
+            {
+                _fsyncScheduled[i] = true;
+                Schedule(_now + _rng.Next(0, 4), Kind.Fsync, i, _crashEpoch[i]);
+            }
+        }
+        else
+        {
+            _logs?[i].Flush();
+            foreach (var message in _out)
+            {
+                Send(message);
+            }
         }
 
         _out.Clear();
@@ -983,6 +1044,23 @@ public sealed class RaftSimulation
             foreach (var entry in _scratch)
             {
                 Candidate(node, entry.Index, entry.Term, Identity(entry));
+            }
+
+            // Semillas con log en disco: lo comprometido ya esta en el disco de una mayoria (con el fsync del lider en paralelo, el lider
+            // solo cuenta lo que LogDurable le confirmo). Si no, una caida de esa mayoria lo perderia.
+            if (_logs is not null && node.Log.TryTerm(commit, out long tipTerm))
+            {
+                int held = 0;
+                foreach (var disk in _logs)
+                {
+                    if (disk is not null && disk.Holds(commit, tipTerm)) held++;
+                }
+
+                if (held < _quorum)
+                {
+                    Fail($"durability: leader {node.Id} committed ({commit}, term {tipTerm}) held on disk by {held} of {_n}");
+                    return;
+                }
             }
         }
 

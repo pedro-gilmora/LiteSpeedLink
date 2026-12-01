@@ -68,6 +68,13 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     readonly CancellationTokenSource _lifetime = new();
     int _inboxPosted;
     int _tickPosted;
+
+    // LocalLogSync: el lider se cuenta para la mayoria solo con lo que el almacen confirma en disco (ultimo aviso del pump, en orden).
+    readonly bool _deferredDurability;
+    readonly SyncedWork _syncedWork;
+    readonly object _syncedLock = new();
+    long _syncedIndex, _syncedTerm;
+    int _syncedPosted;
     int _disposing;
 
     // Plazos del host (null: quien construye la replica hace Tick por su cuenta, como los tests). _wakeAt es el plazo armado en ellos
@@ -140,7 +147,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             }
         }
 
-        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, log, _clock(), incarnation) { MessagePool = messages };
+        // Con fsync por lote, los Append del lider salen antes de su fsync (OutboundPump) y el lider espera a LogSynced para contarse.
+        _deferredDurability = durability == GrainDurability.LocalLogSync && store.KeepsLogs;
+        _syncedWork = new SyncedWork(this);
+        _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, log, _clock(), incarnation)
+        {
+            MessagePool = messages,
+            DeferredSelfDurability = _deferredDurability,
+        };
         if (learnerJournal is not null)
         {
             log.Journal = learnerJournal;
@@ -483,6 +497,49 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         Tick();
         return true;
+    }
+
+    /// <summary>Aviso del almacen tras un fsync de su log: (indice, termino) de esta particion ya en disco. Desde cualquier hilo.</summary>
+    public void LogSynced(long index, long term)
+    {
+        if (!_deferredDurability)
+        {
+            return;
+        }
+
+        lock (_syncedLock)
+        {
+            _syncedIndex = index;
+            _syncedTerm = term;
+        }
+
+        if (Interlocked.Exchange(ref _syncedPosted, 1) == 0)
+        {
+            _executor.Post(_syncedWork);
+        }
+    }
+
+    void OnSynced()
+    {
+        Interlocked.Exchange(ref _syncedPosted, 0);
+        long index, term;
+        lock (_syncedLock)
+        {
+            index = _syncedIndex;
+            term = _syncedTerm;
+        }
+
+        if (_faulted || _disposed)
+        {
+            return;
+        }
+
+        long commit = _node.CommitIndex;
+        _node.LogDurable(index, term);
+        if (_node.CommitIndex != commit)
+        {
+            Drain(_clock());
+        }
     }
 
     void OnTick()
@@ -954,6 +1011,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class TickWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
     {
         public void Run() => owner.OnTick();
+    }
+
+    sealed class SyncedWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
+    {
+        public void Run() => owner.OnSynced();
     }
 
     sealed class UnreachableWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, int leaderId) : IExecutorWork
