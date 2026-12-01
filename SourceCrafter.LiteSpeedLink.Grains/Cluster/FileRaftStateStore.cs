@@ -62,6 +62,17 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
 
     public bool KeepsLogs => true;
 
+    public void StageLogState(int unit, int partition, bool reset, bool trusted)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition);
+        lock (_lock)
+        {
+            _log.StageLogState(unit, partition, reset, trusted);
+            _stageSeq++;
+        }
+    }
+
     // Copia de lo que habra en disco (escrito y staged), sin un commit a medias: espera al gate de I/O (solo al crear o reconstruir una replica).
     public RaftLog? LoadLog(int unit, int partition)
     {

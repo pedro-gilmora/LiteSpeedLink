@@ -33,7 +33,15 @@ public interface IRaftStateStore : IAsyncDisposable
     {
     }
 
-    // Copia nueva del log tal como quedara en disco (lo escrito mas lo staged), para una replica que arranca o se reconstruye; null si nada.
+    // Confianza del log en disco de la particion (se escribe en orden con lo demas). LoadLog solo devuelve un log de fiar: uno que tiene
+    // todo lo que la replica confirmo. reset: vacia el log y fija trusted (true: replica fresca, termino 0; false: aprendiz o unidad
+    // Memory, cuyo log ya no es completo). Sin reset: el log pasa a ser de fiar (el aprendiz se puso al dia).
+    void StageLogState(int unit, int partition, bool reset, bool trusted)
+    {
+    }
+
+    // Copia nueva del log de fiar tal como quedara en disco (lo escrito mas lo staged), para una replica que arranca o se reconstruye;
+    // null si no hay o no es de fiar.
     RaftLog? LoadLog(int unit, int partition) => null;
 
     // Particiones con log en disco al abrir.
@@ -66,4 +74,7 @@ internal sealed class StoreJournal(IRaftStateStore store, int unit, int partitio
     public void Appended(long fromIndex, ReadOnlySpan<RaftEntry> entries) => store.StageEntries(unit, partition, fromIndex, entries, sync);
 
     public void Restored(RaftSnapshot snapshot) => store.StageSnapshot(unit, partition, snapshot, sync);
+
+    // El aprendiz salio de Recovering: su log en disco ya tiene todo lo que confirmara.
+    public void Trust() => store.StageLogState(unit, partition, reset: false, trusted: true);
 }

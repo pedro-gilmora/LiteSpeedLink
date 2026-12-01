@@ -667,8 +667,15 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   partition's first `Reset` are skipped (a partition with skipped records and no `Reset` fails the open), a snapshot file that is
   missing or does not match its record fails the open, and unreferenced snapshot files are deleted.
 - **Replicas:** a replica starts, and is rebuilt after a fault, from a copy of what its host's log holds (written plus staged), so
-  a rebuild equals a restart. A journaled log is authoritative even when empty: the node is not `Recovering`. At `Start` the host
-  creates the replicas of every partition found on disk, so a whole-cluster restart elects leaders without waiting for a call.
+  a rebuild equals a restart. Only a **trusted** log is handed over: every record carries its partition's trust bit, set when the
+  partition starts fresh (term 0: it never acknowledged anything) or when a learner leaves `Recovering` (staged before its first
+  counting reply). Without a trusted log and with a persisted term (upgrade from `Memory`, a lost WAL directory, a learner that
+  crashed before catching up, a unit switched to `Memory` and back) the replica empties its log on disk and rejoins as a learner. A
+  `Memory` unit on a store that keeps logs marks its old log untrusted. A trusted log is authoritative even when empty: the node
+  is not `Recovering`. At `Start` the host creates the replicas of every partition found on disk, so a whole-cluster restart elects
+  leaders without waiting for a call.
+- **Segment bound:** the segment limit (4) adapts to live data: if freeing the oldest segment does not lower the count (live data
+  larger than the limit), the limit doubles instead of copying forward in a loop, and halves back once the count is a quarter of it.
 - **Leadership transfer to a restarted voter:** a follower that knows no leader takes a `TimeoutNow` of its own term (only that
   term's leader sends one). A voter restarted with its log gets the `TimeoutNow` before any `Append` of its new incarnation.
 - **Measured** (probe 15, 3 interleaved rounds, LocalLog vs Memory): `Durable` +13% (+15 us: one write on the leader and one on

@@ -1,7 +1,9 @@
 using FluentAssertions;
 
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
+using SourceCrafter.LiteSpeedLink.Replication;
 
 namespace LiteSpeedLink.Grains.Tests;
 
@@ -25,12 +27,19 @@ public class RaftLogFilesTest
 
     static async Task CommitAsync(FileRaftStateStore store) => await store.CommitAsync(CancellationToken.None);
 
+    // Particiones frescas (termino 0): su log en disco es de fiar desde el principio, como lo deja PartitionReplica.
+    static void Fresh(FileRaftStateStore store, params (int Unit, int Partition)[] parts)
+    {
+        foreach (var (unit, partition) in parts) store.StageLogState(unit, partition, reset: true, trusted: true);
+    }
+
     [Fact]
     public async Task CommittedRecordsReplayAfterReopen()
     {
         using var dir = new TestDirectory();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0), (1, 5));
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2), E(1, 3)], sync: false);
             store.StageEntries(1, 5, 1, [E(2, 9)], sync: false);
             store.Stage(1, 0, new HardState(1, 1));
@@ -60,6 +69,7 @@ public class RaftLogFilesTest
         using var dir = new TestDirectory();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0));
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2), E(1, 3), E(1, 4), E(1, 5)], sync: false);
             await CommitAsync(store);
             store.StageEntries(1, 0, 3, [E(2, 7)], sync: false);
@@ -76,6 +86,7 @@ public class RaftLogFilesTest
         using var dir = new TestDirectory();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0));
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2), E(1, 3), E(1, 4), E(1, 5)], sync: false);
             // Compactacion: el WAL ya tiene esos entries; no se escribe (lo guarda el copy-forward).
             store.StageSnapshot(1, 0, new RaftSnapshot(3, 1, "abc"u8.ToArray()), sync: false);
@@ -117,6 +128,7 @@ public class RaftLogFilesTest
         using var dir = new TestDirectory();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0));
             store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2)], sync: false);
             store.StageSnapshot(1, 0, new RaftSnapshot(5, 2, "s"u8.ToArray()), sync: false);
             await CommitAsync(store);
@@ -134,6 +146,7 @@ public class RaftLogFilesTest
         var ends = new List<long>();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0));
             for (int c = 0; c < 6; c++)
             {
                 // Cada commit: dos entries de tamanos distintos (el segundo cruza bytes de varint de longitud).
@@ -174,6 +187,7 @@ public class RaftLogFilesTest
         using var dir = new TestDirectory();
         await using (var store = new FileRaftStateStore(dir.File))
         {
+            Fresh(store, (1, 0));
             store.StageEntries(1, 0, 1, [E(1, 1, 40)], sync: true);
             await CommitAsync(store);
             store.StageEntries(1, 0, 2, [E(1, 2, 40)], sync: true);
@@ -192,6 +206,7 @@ public class RaftLogFilesTest
     {
         using var dir = new TestDirectory();
         await using var store = new FileRaftStateStore(dir.File, logFlushMs: 0);
+        Fresh(store, (1, 0), (1, 1));
         store.StageEntries(1, 0, 1, [E(1, 1)], sync: false);
         await CommitAsync(store);
         store.LogFsyncs.Should().Be(0, "LocalLog leaves the fsync to the interval");
@@ -207,6 +222,7 @@ public class RaftLogFilesTest
     {
         using var dir = new TestDirectory();
         await using var store = new FileRaftStateStore(dir.File, logFlushMs: 50);
+        Fresh(store, (1, 0));
         store.StageEntries(1, 0, 1, [E(1, 1)], sync: false);
         await CommitAsync(store);
         var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -225,6 +241,7 @@ public class RaftLogFilesTest
         long index = 0;
         await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 4096))
         {
+            Fresh(store, (1, 0), (1, 1));
             store.StageEntries(1, 1, 1, [E(1, 1), E(1, 2), E(1, 3)], sync: false);
             await CommitAsync(store);
             for (int c = 0; c < 400; c++)
@@ -245,5 +262,107 @@ public class RaftLogFilesTest
         busy.Snapshot!.LastIndex.Should().BeLessThanOrEqualTo(398);
         busy.LastIndex.Should().Be(400);
         Entries(busy)[^2..].Should().Equal((399, 1, (byte)(399 % 200)), (400, 1, (byte)(400 % 200)));
+    }
+
+    // Revision: un log que no tiene todo lo que la replica confirmo (aprendiz a medias, unidad que fue Memory) no se entrega.
+    [Fact]
+    public async Task UntrustedLogIsNotHandedToAReplica()
+    {
+        using var dir = new TestDirectory();
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1024))
+        {
+            store.StageLogState(1, 0, reset: true, trusted: false);
+            store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2)], sync: false);
+            await CommitAsync(store);
+            store.LoadLog(1, 0).Should().BeNull();
+        }
+
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1024))
+        {
+            store.PersistedPartitions.Should().Contain((1, 0));
+            store.LoadLog(1, 0).Should().BeNull("an untrusted log survives a restart as untrusted");
+
+            // El aprendiz se pone al dia: lo staged ya cuenta para LoadLog.
+            store.StageEntries(1, 0, 3, [E(1, 3)], sync: false);
+            store.StageLogState(1, 0, reset: false, trusted: true);
+            Entries(store.LoadLog(1, 0)!).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
+            await CommitAsync(store);
+
+            // Copy-forward con segmentos pequenos: la confianza viaja con los registros reescritos.
+            for (int c = 0; c < 20; c++)
+            {
+                Fresh(store, (2, c));
+                store.StageEntries(2, c, 1, [E(1, c, 300)], sync: false);
+                await CommitAsync(store);
+            }
+
+            Directory.GetFiles(LogDir(dir), "wal-*").Should().NotContain(p => p.EndsWith("wal-00000000.log"));
+
+            // Una unidad que pasa a Memory deja su log sin confianza (y vacio).
+            store.StageLogState(2, 0, reset: true, trusted: false);
+            await CommitAsync(store);
+        }
+
+        await using var reopened = new FileRaftStateStore(dir.File);
+        Entries(reopened.LoadLog(1, 0)!).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
+        reopened.LoadLog(2, 0).Should().BeNull();
+        Entries(reopened.LoadLog(2, 19)!).Should().Equal((1, 1, 19));
+    }
+
+    // Revision: lo vivo no cabe en el tope de segmentos. El copy-forward rodaba a uno nuevo por cada uno que liberaba y el commit no volvia.
+    [Fact]
+    public async Task CompactionEndsWhenLiveDataOutgrowsTheSegments()
+    {
+        using var dir = new TestDirectory();
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1024))
+        {
+            for (int p = 0; p < 12; p++)
+            {
+                Fresh(store, (1, p));
+                store.StageEntries(1, p, 1, [E(1, p, 900)], sync: false);
+                await CommitAsync(store).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            Directory.GetFiles(LogDir(dir), "wal-*").Length.Should().BeLessThanOrEqualTo(2 * 12 + 2);
+        }
+
+        await using var reopened = new FileRaftStateStore(dir.File);
+        for (int p = 0; p < 12; p++) Entries(reopened.LoadLog(1, p)!).Should().Equal((1, 1, (byte)p));
+    }
+
+    sealed class NoOutbox : IReplicaOutbox
+    {
+        public void Stage(int unit, int partition, HardState state) { }
+
+        public void Send(int toNodeId, int unit, int partition, RaftMessage message) { }
+    }
+
+    static async Task<bool> RecoveringAsync(FileRaftStateStore store, GrainDurability durability)
+    {
+        await using var replica = new PartitionReplica<long, LongCodec, CounterState, CounterCodec>(
+            1, 0, 1, [1, 2, 3], ClusterTestKit.Raft, new PartitionOptions(), store, new NoOutbox(), durability: durability);
+        await CommitAsync(store);
+        return replica.Recovering;
+    }
+
+    // Revision: con LocalLog por defecto, un host que actualiza desde Memory (estado duro sin WAL) volvia con un log vacio que votaba.
+    [Fact]
+    public async Task ReplicaVotesOnlyWithATrustedLog()
+    {
+        using var dir = new TestDirectory();
+        await using var store = new FileRaftStateStore(dir.File);
+
+        // Fresca (termino 0): nunca confirmo nada; su log vacio es completo.
+        (await RecoveringAsync(store, GrainDurability.LocalLog)).Should().BeFalse();
+        store.LoadLog(1, 0).Should().NotBeNull();
+
+        // Unidad que pasa a Memory: lo que confirme no se escribe, asi que su log deja de ser de fiar.
+        store.Stage(1, 0, new HardState(3, 2));
+        (await RecoveringAsync(store, GrainDurability.Memory)).Should().BeTrue();
+        store.LoadLog(1, 0).Should().BeNull();
+
+        // De vuelta a LocalLog (o actualizacion, o WAL perdido): termino > 0 sin log de fiar, aprendiz.
+        (await RecoveringAsync(store, GrainDurability.LocalLog)).Should().BeTrue();
+        store.LoadLog(1, 0).Should().BeNull();
     }
 }

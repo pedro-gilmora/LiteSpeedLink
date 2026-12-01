@@ -28,12 +28,16 @@ internal sealed class RaftLogFiles : IDisposable
     const byte EntriesKind = 3;
     const byte SnapshotKind = 4;
     const byte ResetFlag = 1;
+    // El log en disco de la particion esta completo (todo lo que la replica confirmo esta aqui): solo entonces se entrega a una replica.
+    const byte TrustedFlag = 2;
+    const byte MarkerTrust = 1, MarkerResetUntrusted = 2, MarkerResetTrusted = 3;
     const int FrameHeader = 12;
     const int MaxRetainedPayload = 8 * 1024 * 1024;
 
     readonly string _dir;
     readonly long _segmentBytes;
     readonly int _maxSegments;
+    int _segmentLimit;
 
     // Staging: el llamador tiene el cerrojo del almacen. Se intercambia con el lote al empezar el commit.
     List<Staged> _staged = new();
@@ -71,12 +75,15 @@ internal sealed class RaftLogFiles : IDisposable
         public long FileIndex = -1;
         public long SnapshotLength;
         public uint SnapshotCrc;
+        // Log completo: lo que la replica confirmo esta aqui (fresca, o aprendiz ya al dia). Si no, la replica vuelve como aprendiz.
+        public bool Trusted;
         // Solo al abrir: hubo registros antes del primer Reset (muertos si luego aparece uno).
         public bool Anchored;
         public bool Skipped;
     }
 
-    readonly record struct Staged(int Unit, int Partition, long From, int Offset, int Count, RaftSnapshot? Snapshot);
+    // Marker != 0: cambio de confianza (y, con Reset, log vaciado) sin entries.
+    readonly record struct Staged(int Unit, int Partition, long From, int Offset, int Count, RaftSnapshot? Snapshot, byte Marker = 0);
 
     public RaftLogFiles(string directory, int flushMs, long segmentBytes, int maxSegments = 4)
     {
@@ -85,7 +92,7 @@ internal sealed class RaftLogFiles : IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(maxSegments, 2);
         _dir = directory;
         _segmentBytes = segmentBytes;
-        _maxSegments = maxSegments;
+        _maxSegments = _segmentLimit = maxSegments;
         Directory.CreateDirectory(_dir);
         foreach (string temp in Directory.EnumerateFiles(_dir, "*.tmp")) File.Delete(temp);
 
@@ -121,24 +128,29 @@ internal sealed class RaftLogFiles : IDisposable
     public Exception? Fault => _fault;
 
     /// <summary>
-    /// Copia del log de la particion tal como quedara en disco: lo escrito mas lo staged pendiente. null si no hay nada. El llamador
-    /// tiene el gate de I/O del almacen (ningun lote a medias) y su cerrojo (staging quieto).
+    /// Copia del log de la particion tal como quedara en disco: lo escrito mas lo staged pendiente. null si no hay nada o si no es de
+    /// fiar (incompleto). El llamador tiene el gate de I/O del almacen (ningun lote a medias) y su cerrojo (staging quieto).
     /// </summary>
     public RaftLog? Copy(int unit, int partition)
     {
         var key = (unit, partition);
         bool any = _parts.TryGetValue(key, out var part);
+        bool trusted = any && part!.Trusted;
         var log = new RaftLog();
         if (any) CopyInto(part!.Log, log);
         foreach (var record in _staged)
         {
             if (record.Unit != unit || record.Partition != partition) continue;
-            any = true;
-            if (record.Snapshot is { } snapshot) log.Restore(snapshot);
+            if (record.Marker != 0)
+            {
+                if (record.Marker != MarkerTrust) log = new RaftLog();
+                trusted = record.Marker != MarkerResetUntrusted;
+            }
+            else if (record.Snapshot is { } snapshot) log.Restore(snapshot);
             else log.ReplaceFrom(record.From, CollectionsMarshal.AsSpan(_stagedEntries).Slice(record.Offset, record.Count));
         }
 
-        return any ? log : null;
+        return trusted ? log : null;
     }
 
     void CopyInto(RaftLog source, RaftLog target)
@@ -159,6 +171,10 @@ internal sealed class RaftLogFiles : IDisposable
     // Sin fsync propio: solo el que sustituye el log se escribe en el commit, y ese fuerza el fsync alli.
     public void StageSnapshot(int unit, int partition, RaftSnapshot snapshot) =>
         _staged.Add(new Staged(unit, partition, 0, 0, 0, snapshot));
+
+    // reset: vacia el log de la particion y fija trusted. Sin reset: el log en disco pasa a estar completo (trusted se ignora).
+    public void StageLogState(int unit, int partition, bool reset, bool trusted) =>
+        _staged.Add(new Staged(unit, partition, 0, 0, 0, null, reset ? trusted ? MarkerResetTrusted : MarkerResetUntrusted : MarkerTrust));
 
     // Pasa lo staged al lote del siguiente Commit; el llamador tiene el cerrojo del almacen.
     public void TakeStaged()
@@ -184,7 +200,24 @@ internal sealed class RaftLogFiles : IDisposable
                 var key = (record.Unit, record.Partition);
                 if (!_parts.TryGetValue(key, out var part)) _parts.Add(key, part = new Part());
 
-                if (record.Snapshot is { } snapshot)
+                if (record.Marker != 0)
+                {
+                    // Registro sin entries que lleva la nueva confianza; con reset vacia el log (y su snapshot en disco, tras el fsync).
+                    bool drop = record.Marker != MarkerTrust;
+                    part.Trusted = record.Marker != MarkerResetUntrusted;
+                    if (drop && part.FileIndex >= 0)
+                    {
+                        _obsolete.Add(SnapshotPath(record.Unit, record.Partition, part.FileIndex));
+                        part.FileIndex = -1;
+                        sync = true;
+                    }
+
+                    long next = drop ? 1 : part.Log.LastIndex + 1;
+                    bool anchor = drop || (next == 1 && part.Log.Snapshot is null);
+                    if (anchor) Reanchor(part);
+                    AppendEntries(part, anchor, key, next, default);
+                }
+                else if (record.Snapshot is { } snapshot)
                 {
                     var log = part.Log;
                     // No mas nuevo que la base: Restore lo ignoraria (el diario no los reporta).
@@ -201,7 +234,7 @@ internal sealed class RaftLogFiles : IDisposable
                     PersistSnapshot(part, key, snapshot);
                     Reanchor(part);
                     part.Log.Restore(snapshot);
-                    AppendSnapshot(reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                    AppendSnapshot(part, reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
                     sync = true;
                 }
                 else
@@ -210,7 +243,7 @@ internal sealed class RaftLogFiles : IDisposable
                     bool reset = record.From == 1 && part.Log.Snapshot is null;
                     if (reset) Reanchor(part);
                     part.Log.ReplaceFrom(record.From, entries);
-                    AppendEntries(reset, key, record.From, entries);
+                    AppendEntries(part, reset, key, record.From, entries);
                 }
             }
 
@@ -222,7 +255,21 @@ internal sealed class RaftLogFiles : IDisposable
             }
 
             DeleteObsolete();
-            while (_segments.Count > _maxSegments && _segments[0] != _segments[^1]) FreeOldest();
+
+            // ponytail: el tope de segmentos se adapta a lo vivo. Si liberar el mas viejo no baja la cuenta (lo vivo no cabe en el tope:
+            // el copy-forward rueda a uno nuevo), se dobla en vez de reescribir en bucle; vuelve a bajar cuando sobra. Mejora: contar bytes vivos.
+            while (_segments.Count > _segmentLimit && _segments[0] != _segments[^1])
+            {
+                int before = _segments.Count;
+                FreeOldest();
+                if (_segments.Count >= before)
+                {
+                    _segmentLimit = 2 * _segments.Count;
+                    break;
+                }
+            }
+
+            if (_segmentLimit > _maxSegments && _segments.Count * 4 <= _segmentLimit) _segmentLimit = Math.Max(_maxSegments, _segmentLimit / 2);
         }
         catch (Exception ex)
         {
@@ -293,12 +340,12 @@ internal sealed class RaftLogFiles : IDisposable
             if (log.Snapshot is { } snapshot)
             {
                 if (part.FileIndex != snapshot.LastIndex) PersistSnapshot(part, key, snapshot);
-                AppendSnapshot(reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
-                AppendEntries(reset: false, key, log.FirstIndex, CollectionsMarshal.AsSpan(_slice));
+                AppendSnapshot(part, reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                AppendEntries(part, reset: false, key, log.FirstIndex, CollectionsMarshal.AsSpan(_slice));
             }
             else
             {
-                AppendEntries(reset: true, key, 1, CollectionsMarshal.AsSpan(_slice));
+                AppendEntries(part, reset: true, key, 1, CollectionsMarshal.AsSpan(_slice));
             }
 
             _anchored.Add(part);
@@ -426,9 +473,9 @@ internal sealed class RaftLogFiles : IDisposable
         return FileRaftStateStore.Crc32C(snapshot.Data.Span);
     }
 
-    void AppendEntries(bool reset, (int Unit, int Partition) key, long from, ReadOnlySpan<RaftEntry> entries)
+    void AppendEntries(Part part, bool reset, (int Unit, int Partition) key, long from, ReadOnlySpan<RaftEntry> entries)
     {
-        AppendHead(EntriesKind, reset, key);
+        AppendHead(EntriesKind, reset, part.Trusted, key);
         Varint.Write(_payload, (ulong)from);
         Varint.Write(_payload, (ulong)entries.Length);
         foreach (var entry in entries)
@@ -440,19 +487,20 @@ internal sealed class RaftLogFiles : IDisposable
         }
     }
 
-    void AppendSnapshot(bool reset, (int Unit, int Partition) key, long index, long term, long length, uint crc)
+    void AppendSnapshot(Part part, bool reset, (int Unit, int Partition) key, long index, long term, long length, uint crc)
     {
-        AppendHead(SnapshotKind, reset, key);
+        AppendHead(SnapshotKind, reset, part.Trusted, key);
         Varint.Write(_payload, (ulong)index);
         Varint.Write(_payload, (ulong)term);
         Varint.Write(_payload, (ulong)length);
         Varint.Write(_payload, crc);
     }
 
-    void AppendHead(byte kind, bool reset, (int Unit, int Partition) key)
+    // Cada registro lleva la confianza actual de su particion: al reabrir manda la del ultimo aplicado (sobrevive al copy-forward).
+    void AppendHead(byte kind, bool reset, bool trusted, (int Unit, int Partition) key)
     {
         Varint.WriteByte(_payload, kind);
-        Varint.WriteByte(_payload, reset ? ResetFlag : (byte)0);
+        Varint.WriteByte(_payload, (byte)((reset ? ResetFlag : 0) | (trusted ? TrustedFlag : 0)));
         Varint.Write(_payload, (ulong)key.Unit);
         Varint.Write(_payload, (ulong)key.Partition);
     }
@@ -484,7 +532,8 @@ internal sealed class RaftLogFiles : IDisposable
         while (!payload.IsEmpty)
         {
             byte kind = Varint.ReadByte(ref payload);
-            bool reset = (Varint.ReadByte(ref payload) & ResetFlag) != 0;
+            byte flags = Varint.ReadByte(ref payload);
+            bool reset = (flags & ResetFlag) != 0;
             var key = (ReadInt(ref payload), ReadInt(ref payload));
             if (!_parts.TryGetValue(key, out var part)) _parts.Add(key, part = new Part());
             if (reset)
@@ -492,6 +541,11 @@ internal sealed class RaftLogFiles : IDisposable
                 part.Log = new RaftLog();
                 part.Anchor = segment;
                 part.Anchored = true;
+            }
+
+            if (part.Anchored)
+            {
+                part.Trusted = (flags & TrustedFlag) != 0;
             }
 
             switch (kind)

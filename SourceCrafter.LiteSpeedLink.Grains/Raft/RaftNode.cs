@@ -242,7 +242,8 @@ public sealed class RaftNode
         CommitIndex = AppliedIndex = log.Snapshot?.LastIndex ?? 0;
 
         // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar (Durability = Memory).
-        // Un log con diario (LocalLog) viene del disco y es autoritativo aunque este vacio: el nodo vota. Con Memory nunca hay snapshot aqui.
+        // Un log con diario al construir viene de un disco que el almacen da por completo (LocalLog, ver PartitionReplica): es
+        // autoritativo aunque este vacio y el nodo vota. Un aprendiz LocalLog recibe el diario despues de construirse. Con Memory nunca hay snapshot aqui.
         Recovering = log.Journal is null && log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
 
         // Stickiness de reinicio: un nodo con termino persistido pudo seguir a un lider vivo justo antes de caer.

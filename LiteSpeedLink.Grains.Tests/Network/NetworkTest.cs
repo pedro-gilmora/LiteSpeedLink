@@ -443,6 +443,29 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
     }
 
+    // Revision: un host que pierde su WAL (o actualiza desde Memory) vuelve como aprendiz; una vez al dia su log es de fiar y el siguiente
+    // reinicio ya vota con el.
+    [LoopbackAliasFact]
+    public async Task HostWithoutItsLogRejoinsAsALearnerThenAsAVoter()
+    {
+        const int keys = 32;
+        await using var cluster = new NetworkCluster();
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        for (long key = 0; key < keys; key++) await router.CallAsync(key, true, Args(1, 1), default);
+
+        int[] used = [.. Enumerable.Range(0, keys).Select(k => cluster.Units[0]!.PartitionOf(k)).Distinct()];
+        await cluster.StopAsync(1);
+        cluster.DeleteLog(1);
+        await cluster.StartAsync(1);
+        Eventually(() => used.All(p => cluster.Units[1]!.Replica(p) is { Recovering: false }), 30_000);
+
+        await cluster.StopAsync(1);
+        await cluster.StartAsync(1);
+        foreach (int p in used) cluster.Units[1]!.Replica(p).Should().BeOfType<PartitionReplica<long, LongCodec, CounterState, CounterCodec>>().Which.Recovering.Should().BeFalse();
+    }
+
     // Un host perdido y vuelto deja de ser sospechoso en cuanto el cliente reconecta (sonda), sin esperar a que le llegue una llamada.
     [LoopbackAliasFact]
     public async Task RestartedHostIsTrustedOnceReachable()
@@ -688,6 +711,9 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
 
         public bool AllLed() => Enumerable.Range(0, partitions).All(p => Units.Any(u => u?.Replica(p) is { IsLeader: true }));
+
+        // Pierde el WAL de un host parado (el archivo de estado duro queda): como actualizar desde Memory.
+        public void DeleteLog(int i) => Directory.Delete(_dirs[i].File + ".log", recursive: true);
 
         public async ValueTask DisposeAsync()
         {

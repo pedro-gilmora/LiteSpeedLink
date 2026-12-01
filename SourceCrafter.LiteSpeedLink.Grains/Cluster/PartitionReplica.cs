@@ -85,6 +85,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     volatile int _leader;
     volatile bool _recovering;
 
+    // Diario de un aprendiz LocalLog cuyo log en disco aun no es de fiar (solo desde el executor).
+    StoreJournal? _untrustedLog;
+
     // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
     // random: fuente de los timeouts de eleccion del nodo (con semilla, reproducible); null = new Random().
     // timers: plazos del host; la replica se despierta sola en su siguiente plazo (latido, eleccion, aparcado). null = Tick externo.
@@ -107,13 +110,42 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             incarnation = store.NextIncarnation();
         }
         var log = new RaftLog();
-        if (durability != GrainDurability.Memory && store.KeepsLogs)
+        StoreJournal? learnerJournal = null;
+        if (store.KeepsLogs)
         {
-            log = store.LoadLog(unit, partition) ?? log;
-            log.Journal = new StoreJournal(store, unit, partition, durability == GrainDurability.LocalLogSync);
+            RaftLog? loaded = store.LoadLog(unit, partition);
+            if (durability == GrainDurability.Memory)
+            {
+                // Un log de cuando la unidad era LocalLog deja de estar completo: lo que esta replica confirme no se escribe.
+                if (loaded is not null) store.StageLogState(unit, partition, reset: true, trusted: false);
+            }
+            else
+            {
+                var journal = new StoreJournal(store, unit, partition, durability == GrainDurability.LocalLogSync);
+                if (loaded is not null)
+                {
+                    log = loaded;
+                    log.Journal = journal;
+                }
+                else
+                {
+                    // Sin log de fiar en disco. Con termino 0 nunca confirmo nada: el log vacio es completo y la replica vota. Si no
+                    // (actualizacion desde Memory, WAL perdido, aprendiz caido a medias) vuelve como aprendiz, con el diario puesto tras
+                    // construir el nodo (sin el, RaftNode lo marca Recovering), y su log pasa a ser de fiar al salir de Recovering.
+                    bool fresh = persisted.CurrentTerm == 0;
+                    store.StageLogState(unit, partition, reset: true, trusted: fresh);
+                    if (fresh) log.Journal = journal;
+                    else learnerJournal = journal;
+                }
+            }
         }
 
         _node = new RaftNode(selfId, voters, raft, random ?? new Random(), persisted, log, _clock(), incarnation) { MessagePool = messages };
+        if (learnerJournal is not null)
+        {
+            log.Journal = learnerJournal;
+            _untrustedLog = learnerJournal;
+        }
         _messagePool = messages;
         _voters = [.. voters];
         _recovering = _node.Recovering;
@@ -564,6 +596,13 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         if (_node.HardStateChanged)
         {
             _outbox.Stage(Unit, Partition, _node.HardState);
+        }
+
+        // Aprendiz LocalLog que acaba de ponerse al dia: su log en disco es de fiar antes de que salga ninguna respuesta que ya cuente.
+        if (_untrustedLog is { } journal && !_node.Recovering)
+        {
+            journal.Trust();
+            _untrustedLog = null;
         }
 
         _node.TakeMessages(_messages);
