@@ -25,8 +25,80 @@ internal static class Wire
         { SpecialType: SpecialType.System_String } => Kind.String,
         { TypeKind: TypeKind.Enum } => Kind.Unmanaged,
         { SpecialType: >= SpecialType.System_Boolean and <= SpecialType.System_Double } => Kind.Unmanaged,
+        // Un [MemoryPackUnion] abstracto o interfaz no implementa IMemoryPackable<T> (WritePackable no compila): su formateador va por
+        // WriteValue, con los mismos bytes.
+        { IsAbstract: true } => Kind.Value,
         _ => t.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "MemoryPack.MemoryPackableAttribute") ? Kind.Packable : Kind.Value
     };
+
+    /// <summary>
+    /// Casos de una union de C# 15 (<c>union E(A, B)</c> o un tipo con <c>[Union]</c>): los constructores publicos de un parametro, en orden de
+    /// declaracion. Null si no es una union. Se reconoce por el atributo o por <c>IUnion</c> (con cualquier version de Roslyn).
+    /// </summary>
+    public static ITypeSymbol[]? UnionCases(ITypeSymbol t)
+    {
+        if (t is not INamedTypeSymbol named
+            || !(named.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.UnionAttribute")
+                || named.AllInterfaces.Any(i => i.ToDisplayString() == "System.Runtime.CompilerServices.IUnion")))
+            return null;
+
+        var cases = named.InstanceConstructors
+            .Where(c => c.DeclaredAccessibility == Accessibility.Public && c.Parameters.Length == 1)
+            .Select(c => c.Parameters[0].Type)
+            .ToArray();
+        return cases.Length is > 0 and <= 256 ? cases : null;
+    }
+
+    /// <summary>
+    /// Codec de los eventos de un grain (spec 6.9), decidido en compilacion: una union de C# va como <c>[indice de caso][caso]</c> (MemoryPack no
+    /// las conoce); cualquier otro tipo, como un argumento.
+    /// </summary>
+    public static void EventCodec(StringBuilder code, string name, ITypeSymbol type)
+    {
+        var full = Name(type);
+        string write, read;
+        if (UnionCases(type) is { } cases)
+        {
+            var w = new StringBuilder("switch (value.Value)\n            {\n");
+            var r = new StringBuilder("__r.ReadUnmanaged<byte>() switch\n            {\n");
+            for (var i = 0; i < cases.Length; i++)
+            {
+                w.Append("                case ").Append(Name(cases[i])).Append(" __u: __w.WriteUnmanaged((byte)").Append(i).Append("); ")
+                    .Append(Write(cases[i], "__u")).Append(" break;\n");
+                r.Append("                ").Append(i).Append(" => new ").Append(full).Append('(').Append(Read(cases[i])).Append("),\n");
+            }
+
+            write = w.Append("                default: throw new global::System.IO.InvalidDataException(\"A grain event union without a case.\");\n            }").ToString();
+            read = r.Append("                _ => throw new global::System.IO.InvalidDataException(\"Unknown grain event union case.\")\n            }").ToString();
+        }
+        else
+        {
+            write = Write(type, "value");
+            read = Read(type);
+        }
+
+        code.Append($$"""
+
+            internal readonly struct {{name}}
+            {
+                public static void Write({{BufferWriter}} writer, {{full}} value)
+                {
+                    using var __s = {{WriterPool}}.Rent(null);
+                    var __w = new {{Writer}}<{{BufferWriter}}>(ref writer, __s);
+                    {{write}}
+                    __w.Flush();
+                }
+
+                public static {{full}} Read(global::System.ReadOnlySpan<byte> source)
+                {
+                    using var __s = {{ReaderPool}}.Rent(null);
+                    var __r = new {{Reader}}(source, __s);
+                    return {{read}};
+                }
+            }
+
+        """);
+    }
 
     public static string Name(ITypeSymbol t) =>
         (t.IsReferenceType ? t.WithNullableAnnotation(NullableAnnotation.NotAnnotated) : t).ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);

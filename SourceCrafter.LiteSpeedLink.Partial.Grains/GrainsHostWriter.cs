@@ -379,6 +379,7 @@ public sealed class GrainsHostWriter : LslHostWriter
 
         Wire.KeyCodec(code, u.Field + "_Key", u.KeyType!);
         Wire.StateCodec(code, u.Field + "_State", u.StateFullName);
+        if (u.EventType is { } eventType) Wire.EventCodec(code, u.Field + "_Event", eventType);
 
         foreach (var op in u.Operations)
         {

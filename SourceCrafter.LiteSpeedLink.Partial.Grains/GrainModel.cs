@@ -74,6 +74,10 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor BadReadOnly = new("LSLGR029", "Invalid [ReadOnly] operation",
         "Operation '{1}' of replicated grain unit '{0}' is [ReadOnly] but {2}.", Category, DiagnosticSeverity.Error, true);
 
+    private static readonly DiagnosticDescriptor BoxedEventCase = new("LSLGR032", "Value-type case in a grain event union",
+        "Event union '{1}' of grain unit '{0}' has value-type case '{2}': a union stores its case as object, so each publish boxes it. Prefer a record class.",
+        Category, DiagnosticSeverity.Info, true);
+
     private static readonly DiagnosticDescriptor ReplicatedInterleave = new("LSLGR013", "Reentrant or [Interleave] on a replicated unit",
         "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
 
@@ -212,7 +216,8 @@ internal sealed class GrainModel
 
     public List<Diagnostic> Diagnostics { get; } = [];
 
-    public bool IsValid => Diagnostics.Count == 0;
+    // Solo los errores invalidan la unidad: un aviso (LSLGR032) no debe dejarla sin generar.
+    public bool IsValid => !Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
 
     /// <summary>Campo de la tabla: lleva el nombre del miembro del contenedor, unico aunque dos contratos se llamen igual.</summary>
     public string Field { get; }
@@ -587,6 +592,10 @@ internal sealed class GrainModel
 
         if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)
             Diagnostics.Add(Diagnostic.Create(BadState, unitLocation, UnitName, state.ToDisplayString()));
+
+        if (EventType is not null && Wire.UnionCases(EventType) is { } cases)
+            foreach (var boxed in cases.Where(c => c.IsValueType))
+                Diagnostics.Add(Diagnostic.Create(BoxedEventCase, unitLocation, UnitName, EventType.ToDisplayString(), boxed.ToDisplayString()));
 
         Disposal = impl!.AllInterfaces.Any(i => i.ToDisplayString() == "System.IAsyncDisposable") ? 2
             : impl.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable") ? 1

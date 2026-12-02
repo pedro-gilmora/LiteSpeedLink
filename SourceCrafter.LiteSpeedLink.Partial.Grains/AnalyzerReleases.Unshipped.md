@@ -34,3 +34,4 @@ LSLGR026 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported placed opera
 LSLGR027 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain unit id
 LSLGR028 | SourceCrafter.LiteSpeedLink.Grains | Error | [ReadOnly] on a non-replicated unit
 LSLGR029 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid [ReadOnly] operation
+LSLGR032 | SourceCrafter.LiteSpeedLink.Grains | Info | Value-type case in a grain event union

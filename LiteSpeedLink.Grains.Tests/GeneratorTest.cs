@@ -596,6 +596,25 @@ public class GeneratorTest
     [Fact]
     public void MissingGrainStateReportsLSLGR011() => RejectedReplicated(Replicated(withState: false), "LSLGR011", contract: false);
 
+    // Una union de eventos con un caso valor (spec 6.9): cada Publish lo encajonaria; aviso informativo, sin bloquear. Union escrita a mano
+    // (el patron [Union] de C# 15): el Roslyn del arnes no conoce la palabra clave, y el generador las reconoce igual.
+    [Fact]
+    public void ValueTypeEventCaseReportsLSLGR032()
+    {
+        var r = RunReplicated(Replicated(stateType: "CounterState, Ev", extra: """
+            [System.Runtime.CompilerServices.Union]
+            public readonly struct Ev : System.Runtime.CompilerServices.IUnion
+            {
+                readonly object? _value;
+                public Ev(int value) => _value = value;
+                public Ev(string value) => _value = value;
+                public object? Value => _value;
+            }
+            """));
+        Assert.True(r.HasDiagnostic("LSLGR032"), "LSLGR032 expected:\n" + string.Join("\n", r.All));
+        Assert.Contains("__w.WriteUnmanaged((byte)1); __w.WriteString(__u);", string.Concat(r.Sources.Values));
+    }
+
     [Fact]
     public void DurableWithoutReplicationReportsLSLGR012()
     {
