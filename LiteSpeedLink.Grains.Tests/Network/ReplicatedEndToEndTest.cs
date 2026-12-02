@@ -146,10 +146,8 @@ public sealed partial class ReplicatedCounterState
     public long Value { get; set; }
 }
 
-public sealed class ReplicatedCounter : IReplicatedCounter, IGrainState<ReplicatedCounterState>
+public sealed class ReplicatedCounter : Grain<ReplicatedCounterState>, IReplicatedCounter
 {
-    public ReplicatedCounterState State { get; set; } = new();
-
     public ValueTask Add(long id, int n)
     {
         State.Value += n;

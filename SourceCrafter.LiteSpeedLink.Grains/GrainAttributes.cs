@@ -11,7 +11,7 @@ public sealed class GrainAttribute : Attribute
     public int TurnTimeoutMs { get; set; } = 30_000;
     public bool Reentrant { get; set; }
 
-    /// <summary>1 (un host, sin Raft), 3 o 5. Con mas de 1 la clase implementa <see cref="IGrainState{TState}"/>.</summary>
+    /// <summary>1 (un host, sin Raft), 3 o 5. Con mas de 1 la clase deriva de <see cref="Grain{TState}"/>.</summary>
     public int Replicas { get; set; } = 1;
 
     /// <summary>Particiones de la unidad replicada, de 1 a 65536 (fijadas en compilacion en host y cliente).</summary>
@@ -92,10 +92,39 @@ public sealed class ReadOnlyAttribute : Attribute
 }
 
 /// <summary>
-/// Estado replicado de un grain (<c>Replicas</c> &gt; 1): el codigo generado asigna <see cref="State"/> antes de cada llamada y lo lee
-/// despues. <typeparamref name="TState"/> es un tipo <c>[MemoryPackable]</c> con constructor sin parametros.
+/// Base de un grain replicado (<c>Replicas</c> &gt; 1): el codigo generado asigna <see cref="State"/> antes de cada llamada y lo lee
+/// despues. <typeparamref name="TState"/> es un tipo <c>[MemoryPackable]</c> con constructor sin parametros. La clase solo aporta
+/// comportamiento y dependencias (una instancia por llamada): un campo suyo seria estado sin replicar.
 /// </summary>
-public interface IGrainState<TState>
+public abstract class Grain<TState>
 {
-    TState State { get; set; }
+    public TState State { get; set; } = default!;
 }
+
+/// <summary>
+/// Grain replicado que publica eventos a los suscriptores de su clave (spec 6.9). Los eventos van en la misma entrada del log que el
+/// estado de la llamada: se comprometen o se pierden con el. <typeparamref name="TEvent"/> es <c>[MemoryPackable]</c>, una union de
+/// C# 15 o un <c>[MemoryPackUnion]</c>; con varios tipos de evento, una union.
+/// </summary>
+public abstract class Grain<TState, TEvent> : Grain<TState>
+{
+    /// <summary>Del codigo generado: la lista de la llamada en curso (null fuera de ella).</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public List<TEvent>? PublishedEvents { get; set; }
+
+    /// <summary>Publica en la llamada en curso; fuera de ella (una tarea que sobrevive al handler) lanza.</summary>
+    protected void Publish(TEvent e) =>
+        (PublishedEvents ?? throw new InvalidOperationException("Publish is only valid while the grain's handler runs.")).Add(e);
+
+    /// <summary>Cuerpo de una operacion de suscripcion: nunca se ejecuta, el host generado la sirve desde la ventana de eventos.</summary>
+    protected static IAsyncEnumerable<GrainEvent<TEvent>> Subscription() => throw new NotSupportedException("Grain subscriptions are served by the generated grains host.");
+}
+
+/// <summary>Posicion de un evento: termino e indice de su entrada del log y su numero dentro de ella (spec 6.9).</summary>
+public readonly record struct GrainPosition(long Term, long Index, int Ordinal);
+
+/// <summary>
+/// Elemento de una suscripcion. Con <see cref="IsRewind"/>, descartar lo recibido despues de <see cref="Position"/> (eventos de entradas
+/// que el nuevo lider no tenia) y seguir; <see cref="Value"/> no vale.
+/// </summary>
+public readonly record struct GrainEvent<TEvent>(GrainPosition Position, TEvent Value, bool IsRewind);

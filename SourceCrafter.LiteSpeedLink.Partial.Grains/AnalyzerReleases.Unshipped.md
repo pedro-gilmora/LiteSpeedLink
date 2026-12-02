@@ -15,7 +15,7 @@ LSLGR007 | SourceCrafter.LiteSpeedLink.Grains | Error | [GrainKey] type without 
 LSLGR008 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain replication
 LSLGR009 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated input returns a value
 LSLGR010 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated stream operation
-LSLGR011 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grain without IGrainState<TState>
+LSLGR011 | SourceCrafter.LiteSpeedLink.Grains | Error | Replicated grain without Grain<TState> base class
 LSLGR012 | SourceCrafter.LiteSpeedLink.Grains | Error | [Durable] on a non-replicated unit
 LSLGR013 | SourceCrafter.LiteSpeedLink.Grains | Error | Reentrant or [Interleave] on a replicated unit
 LSLGR014 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported replicated operation shape

@@ -303,10 +303,8 @@ public sealed partial class LoadLedgerState
     public long Violations { get; set; }
 }
 
-public sealed class LoadLedger : ILoadLedger, IGrainState<LoadLedgerState>
+public sealed class LoadLedger : Grain<LoadLedgerState>, ILoadLedger
 {
-    public LoadLedgerState State { get; set; } = new();
-
     public ValueTask Add(long id, int client, long index, int n)
     {
         Apply(client, index, n);

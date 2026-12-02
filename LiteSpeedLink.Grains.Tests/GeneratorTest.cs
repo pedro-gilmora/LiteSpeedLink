@@ -307,9 +307,9 @@ public class GeneratorTest
         }
 
         {{classGrain}}
-        public sealed class Counter : ICounter{{(withState ? ", IGrainState<" + stateType + ">" : "")}}{{bases}}
+        public sealed class Counter : {{(withState ? "Grain<" + stateType + ">, " : "")}}ICounter{{bases}}
         {
-            public {{stateType}} State { get; set; } = new();
+            {{(withState ? "" : "public " + stateType + " State { get; set; } = new();")}}
             {{impl}}
             {{(bases.Contains("IDisposable") ? "public void Dispose() { }" : "")}}
         }
@@ -689,8 +689,8 @@ public class GeneratorTest
         static string Two(string first, string second) => Replicated(registration: "[Transient<IUnit268724, Unit1>, Transient<IUnit698200, Unit2>]", extra: $$"""
             {{first}} public interface IUnit268724 : IServiceUnit { ValueTask Add([GrainKey] long id); }
             {{second}} public interface IUnit698200 : IServiceUnit { ValueTask Add([GrainKey] long id); }
-            public sealed class Unit1 : IUnit268724, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
-            public sealed class Unit2 : IUnit698200, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            public sealed class Unit1 : Grain<CounterState>, IUnit268724 { public ValueTask Add(long id) => default; }
+            public sealed class Unit2 : Grain<CounterState>, IUnit698200 { public ValueTask Add(long id) => default; }
             """).Replace("ServiceUnit<ICounter>", "ServiceUnit<IUnit268724>, ServiceUnit<IUnit698200>");
 
         var same = RunReplicated(Two("[Grain(Replicas = 3, Id = 9)]", "[Grain(Replicas = 3, Id = 9)]"));
@@ -749,8 +749,8 @@ public class GeneratorTest
         var r = RunReplicated(Replicated(registration: "[Transient<IUnit268724, Unit1>, Transient<IUnit698200, Unit2>]", extra: """
             [Grain(Replicas = 3)] public interface IUnit268724 : IServiceUnit { ValueTask Add([GrainKey] long id); }
             [Grain(Replicas = 3)] public interface IUnit698200 : IServiceUnit { ValueTask Add([GrainKey] long id); }
-            public sealed class Unit1 : IUnit268724, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
-            public sealed class Unit2 : IUnit698200, IGrainState<CounterState> { public CounterState State { get; set; } = new(); public ValueTask Add(long id) => default; }
+            public sealed class Unit1 : Grain<CounterState>, IUnit268724 { public ValueTask Add(long id) => default; }
+            public sealed class Unit2 : Grain<CounterState>, IUnit698200 { public ValueTask Add(long id) => default; }
             """).Replace("ServiceUnit<ICounter>", "ServiceUnit<IUnit268724>, ServiceUnit<IUnit698200>"));
 
         var collisions = r.All.Where(d => d.Id == "LSLGR020").Select(d => d.GetMessage()).ToArray();

@@ -135,10 +135,8 @@ namespace LiteSpeedLink.Grains.AotSmoke
         public long Value { get; set; }
     }
 
-    public sealed class SmokeCounter : ISmokeCounter, IGrainState<SmokeCounterState>
+    public sealed class SmokeCounter : Grain<SmokeCounterState>, ISmokeCounter
     {
-        public SmokeCounterState State { get; set; } = new();
-
         public ValueTask Add(long id, int n)
         {
             State.Value += n;

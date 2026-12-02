@@ -1525,6 +1525,8 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Simulaciones: semillas pares con offload y retardo de 0 a 60 ms; 3000 semillas en verde.
       - Pruebas: `OffloadedSnapshotsKeepEveryReplicaConsistent`; la captura comparada byte a byte con `WriteSnapshot`.
       - Medido: 6 rondas por build en orden alterno, medianas dentro de +-2 %, mismos bytes. Artefactos: `files/bench-snap/`.
+    - **P3d. Streams con `Rewind`** (plan `docs/superpowers/plans/2026-12-02-lsl-grains-p3d-streams.md`; spec 6.9):
+      - P3d.1: `Grain<TState>` (clase base) sustituye a `IGrainState<TState>`; `Grain<TState, TEvent>` con `Publish`. Medido con Docker y WSL parados (con ellos, un A/A da +-4 %): todas las filas dentro de +-2 % (Input_x100 -3,7 %), 20-80 B menos por llamada (los grains ya no crean un estado que se sobrescribe).
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.

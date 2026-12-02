@@ -19,7 +19,8 @@ internal sealed class GrainModel
     private const string InterleaveAttribute = "SourceCrafter.LiteSpeedLink.InterleaveAttribute";
     private const string DurableAttribute = "SourceCrafter.LiteSpeedLink.DurableAttribute";
     private const string ReadOnlyAttribute = "SourceCrafter.LiteSpeedLink.ReadOnlyAttribute";
-    private const string GrainState = "SourceCrafter.LiteSpeedLink.IGrainState<TState>";
+    private const string GrainState = "SourceCrafter.LiteSpeedLink.Grain<TState>";
+    private const string GrainEvents = "SourceCrafter.LiteSpeedLink.Grain<TState, TEvent>";
     private const string PersistentGrain = "SourceCrafter.LiteSpeedLink.IPersistentGrain<TState>";
     private const string GrainStorage = "global::SourceCrafter.LiteSpeedLink.IGrainStorage";
     private const string ServiceUnit = "SourceCrafter.LiteSpeedLink.IServiceUnit";
@@ -59,8 +60,8 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor ReplicatedStream = new("LSLGR010", "Replicated stream operation",
         "Operation '{1}' of replicated grain unit '{0}' streams its result; replicated streams are not supported yet.", Category, DiagnosticSeverity.Error, true);
 
-    private static readonly DiagnosticDescriptor MissingState = new("LSLGR011", "Replicated grain without IGrainState<TState>",
-        "Replicated grain '{0}' must implement IGrainState<TState> exactly once.", Category, DiagnosticSeverity.Error, true);
+    private static readonly DiagnosticDescriptor MissingState = new("LSLGR011", "Replicated grain without Grain<TState>",
+        "Replicated grain '{0}' must derive from Grain<TState> (or Grain<TState, TEvent>).", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor DurableNotReplicated = new("LSLGR012", "[Durable] on a non-replicated unit",
         "Operation '{1}' of unit '{0}' is [Durable], but the unit is not a replicated grain (Replicas = 3 or 5 on the contract's [Grain]).",
@@ -192,6 +193,11 @@ internal sealed class GrainModel
     public ITypeSymbol? KeyType { get; private set; }
 
     public string StateFullName { get; private set; } = "";
+
+    /// <summary>Tipo de evento si el grain deriva de <c>Grain&lt;TState, TEvent&gt;</c> (spec 6.9); null si no publica.</summary>
+    public string? EventFullName { get; private set; }
+
+    public ITypeSymbol? EventType { get; private set; }
 
     /// <summary>Clave del <c>IGrainStorage</c> de un grain persistente (<c>[Grain(Storage)]</c>, solo <c>Replicas = 1</c>), o null.</summary>
     public string? Storage { get; private set; }
@@ -555,15 +561,28 @@ internal sealed class GrainModel
 
     private void ReadState(ITypeSymbol? impl, Location? unitLocation)
     {
-        var states = impl?.AllInterfaces.Where(i => i.OriginalDefinition.ToDisplayString() == GrainState).ToArray() ?? [];
+        ITypeSymbol? state = null;
+        for (var type = impl?.BaseType; type is not null; type = type.BaseType)
+        {
+            var definition = type.OriginalDefinition.ToDisplayString();
+            if (definition == GrainEvents && EventFullName is null)
+            {
+                EventType = type.TypeArguments[1];
+                EventFullName = EventType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            }
+            else if (definition == GrainState)
+            {
+                state = type.TypeArguments[0];
+                break;
+            }
+        }
 
-        if (states.Length != 1)
+        if (state is null)
         {
             Diagnostics.Add(Diagnostic.Create(MissingState, unitLocation, UnitName));
             return;
         }
 
-        var state = states[0].TypeArguments[0];
         StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
         if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)

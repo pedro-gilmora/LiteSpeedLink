@@ -374,7 +374,8 @@ public sealed class GrainsHostWriter : LslHostWriter
     private static void Unit(StringBuilder code, GrainModel u)
     {
         var call = Cluster + "GrainCall<" + u.KeyFullName + ", " + u.StateFullName + ">";
-        var state = "global::SourceCrafter.LiteSpeedLink.IGrainState<" + u.StateFullName + ">";
+        // Cast de clase (no de interfaz): el miembro del proveedor puede estar tipado como el contrato.
+        var state = "global::SourceCrafter.LiteSpeedLink.Grain<" + u.StateFullName + ">";
 
         Wire.KeyCodec(code, u.Field + "_Key", u.KeyType!);
         Wire.StateCodec(code, u.Field + "_State", u.StateFullName);

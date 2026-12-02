@@ -82,8 +82,11 @@ Anti-goals (failure even if it "works")
 > - `[Grain(Id = N)]` (also on the contract) fixes the unit id the cluster places and persists by. Without it the id is a 31-bit
 >   hash of the contract's full name, so renaming the contract or its namespace moves all of its state; set it before deploying.
 >   Ids are positive (LSLGR027) and unique per container (LSLGR020).
-> - The grain class implements `IGrainState<TState>` (`TState` `[MemoryPackable]`, parameterless constructor); the live state
->   is the activation, and an instance field would be unreplicated state.
+> - The grain class derives from `Grain<TState>` (`TState` `[MemoryPackable]`, parameterless constructor), or from
+>   `Grain<TState, TEvent>` to publish events (6.9). The live state is the activation, and an instance field would be unreplicated
+>   state. A grain is a `sealed class`: one instance per call, so a struct would only be boxed. Since P3d this replaces
+>   `IGrainState<TState>`; the generated host writes `State` through a class cast and the grain needs no `State = new()`
+>   initializer, which saved 20-80 B per call.
 > - The generated client raises a `<Unit>Failover` event of `Action<GrainFailover>`, with
 >   `GrainFailover(Partition, From, To, Replayed)` (host indices, -1 if unknown).
 > - Not shipped yet: `IGrainContext` (clock, random, request id), the `KeyedActivations<...>`/`IGrainPolicy` closed types and

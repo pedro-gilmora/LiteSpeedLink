@@ -346,10 +346,8 @@ public sealed partial class BenchCounterState
     public long Value { get; set; }
 }
 
-public sealed class ReplicatedBench : IReplicatedBench, SourceCrafter.LiteSpeedLink.IGrainState<BenchCounterState>
+public sealed class ReplicatedBench : SourceCrafter.LiteSpeedLink.Grain<BenchCounterState>, IReplicatedBench
 {
-    public BenchCounterState State { get; set; } = new();
-
     public ValueTask Add(long id, int n)
     {
         State.Value += n;
@@ -363,10 +361,8 @@ public sealed class ReplicatedBench : IReplicatedBench, SourceCrafter.LiteSpeedL
     public ValueTask<long> GetStale(long id) => new(State.Value);
 }
 
-public sealed class FailoverProbe : IFailoverProbe, SourceCrafter.LiteSpeedLink.IGrainState<BenchCounterState>
+public sealed class FailoverProbe : SourceCrafter.LiteSpeedLink.Grain<BenchCounterState>, IFailoverProbe
 {
-    public BenchCounterState State { get; set; } = new();
-
     public ValueTask Add(long id, int n)
     {
         State.Value += n;
