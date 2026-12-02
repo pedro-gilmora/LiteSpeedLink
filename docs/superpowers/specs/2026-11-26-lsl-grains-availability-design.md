@@ -485,6 +485,15 @@ Deferred from P2b to P2c (the P2b API and snapshot path are correct but not yet 
   call. P2c moves it to the batch: a staged-state callback, or `SetStagedState` per key before `Flush`.
 - **Asynchronous snapshots** (6.2). P2b snapshots synchronously and in O(state) inside `Advance`. P2c triggers them by log bytes
   and serializes off the apply thread over immutable byte references.
+  - *As implemented (P3):* `PartitionMachine.SnapshotOffload` receives a `SnapshotJob` captured by `PartitionState.Capture()`:
+    O(keys + stored outcomes) reference copies, no byte copies, since state and outcome bytes are immutable memory from the log.
+    `PartitionReplica` serializes it on the ThreadPool and posts it back to its executor. `CompleteSnapshot` compacts unless a leader
+    snapshot replaced the state in between (generation), or the log no longer covers the index. One job is in flight at a time.
+  - The offload is used only when the previous snapshot was at least `PartitionOptions.AsyncSnapshotMinBytes` (256 KB). For small
+    states the hop out and back costs more than serializing, and capturing copies every outcome list; measured +5% on Durable_x100
+    without the threshold. Below it the snapshot is written inline, as before.
+  - Both paths pre-size the buffer to the previous snapshot + 1/8, so it neither doubles on every growth nor pins up to 2x in the log.
+    `Capture().Write` and `WriteSnapshot` are checked byte for byte.
 
 The networked implementation wraps the same state machine.
 

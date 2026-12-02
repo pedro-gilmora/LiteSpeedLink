@@ -224,6 +224,13 @@ public class PartitionStateTest
 
             s.OutcomeDropped(2, 5, 1).Should().BeFalse();
         }
+
+        // La captura para serializar fuera de hilo (spec 6.2) escribe los mismos bytes, aunque el estado cambie despues de capturar.
+        var view = state.Capture();
+        state.Apply(Entry(8, 5, Call(1, 8, durable: true, result: [9])));
+        var captured = new ArrayBufferWriter<byte>();
+        view.Write(captured);
+        captured.WrittenSpan.SequenceEqual(snapshot.WrittenSpan).Should().BeTrue();
     }
 
     [Fact]

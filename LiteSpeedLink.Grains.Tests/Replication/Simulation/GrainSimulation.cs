@@ -20,7 +20,7 @@ public sealed record GrainSimulationSettings(
 public sealed record GrainSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
     long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
-    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0);
+    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0, int AsyncSnapshots = 0, int AsyncSnapshotsDropped = 0);
 
 /// <summary>
 /// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
@@ -87,11 +87,17 @@ public sealed class GrainSimulation : IRaftSimulationApp
     long _expiredResults;
     int _installs;
 
+    // Semillas pares: snapshots asincronos (como el host). La serializacion vuelve tras un retardo, asi que una instalacion del lider,
+    // un reinicio o mas aplicacion pueden pasar entre medias.
+    readonly bool _asyncSnapshots;
+    int _asyncSnapshots_completed, _asyncSnapshots_dropped;
+
     public GrainSimulation(GrainSimulationSettings settings)
     {
         _s = settings;
         _n = settings.Voters;
-        _options = settings.ShortRetention ? new PartitionOptions { DedupRetentionMs = ShortRetentionMs } : new PartitionOptions();
+        _options = settings.ShortRetention ? new PartitionOptions { DedupRetentionMs = ShortRetentionMs, AsyncSnapshotMinBytes = 0 } : new PartitionOptions { AsyncSnapshotMinBytes = 0 };
+        _asyncSnapshots = settings.Seed % 2 == 0;
         _machines = new PartitionMachine<long, LongCodec>[_n];
         _tickets = new Dictionary<long, HostTicket>[_n];
         _activations = new Dictionary<long, (long, ulong)>[_n];
@@ -125,7 +131,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         return new GrainSimulationResult(
             r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
             _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults,
-            r.DurableRestarts);
+            r.DurableRestarts, _asyncSnapshots_completed, _asyncSnapshots_dropped);
     }
 
     public long Identity(RaftEntry entry)
@@ -146,7 +152,12 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
     public void Created(int i, RaftNode node)
     {
-        _machines[i] = new PartitionMachine<long, LongCodec>(node, _options);
+        PartitionMachine<long, LongCodec>? machine = null;
+        machine = new PartitionMachine<long, LongCodec>(node, _options)
+        {
+            SnapshotOffload = _asyncSnapshots ? job => _sim.Schedule(_sim.Now + _sim.Rng.Next(0, 60), new SnapshotDone(i, machine!, job)) : null,
+        };
+        _machines[i] = machine;
         _tickets[i] = new();
         _activations[i] = new();
         _activationEpoch[i] = _machines[i].ActivationEpoch;
@@ -239,6 +250,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
                 break;
             case Request request:
                 OnRequest(request);
+                break;
+            case SnapshotDone done:
+                OnSnapshotDone(done);
                 break;
             case Reply reply:
                 OnReply(reply);
@@ -961,6 +975,30 @@ public sealed class GrainSimulation : IRaftSimulationApp
         long Index, long Timestamp, long LastAppliedAt, bool Failed, ReadOnlyMemory<byte> Result, bool LastFailed, ReadOnlyMemory<byte> LastResult);
 
     sealed record Pump(int Client);
+
+    sealed record SnapshotDone(int Node, PartitionMachine<long, LongCodec> Machine, PartitionMachine<long, LongCodec>.SnapshotJob Job);
+
+    // Fin de una serializacion: solo en la misma maquina (un reinicio la sustituye) y con el nodo vivo; pausado, espera.
+    void OnSnapshotDone(SnapshotDone done)
+    {
+        if (!ReferenceEquals(_machines[done.Node], done.Machine) || _sim.NodeAt(done.Node) is null)
+        {
+            return;
+        }
+
+        if (_sim.IsPaused(done.Node))
+        {
+            _sim.Schedule(_sim.Now + 10, done);
+            return;
+        }
+
+        long first = done.Machine.Node.Log.FirstIndex;
+        done.Job.Serialize();
+        done.Machine.CompleteSnapshot(done.Job);
+        if (done.Machine.Node.Log.FirstIndex != first) _asyncSnapshots_completed++;
+        else _asyncSnapshots_dropped++;
+        _sim.AfterInput(done.Node);
+    }
 
     sealed record Request(int Client, int Node, CallRequest<long> Call);
 

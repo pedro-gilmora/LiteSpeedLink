@@ -76,6 +76,10 @@ public sealed class PartitionMachine<TKey, TCodec>
     // Ultimo indice aplicado por esta maquina (snapshot instalado o entry aplicado); la lectura por lease exige alcanzar el commit.
     long _applied;
 
+    // Snapshot asincrono (spec 6.2): uno en vuelo como mucho; la generacion sube con cada instalacion de un snapshot del lider.
+    bool _snapshotInFlight;
+    long _stateGeneration;
+
     // Handoff planificado (spec 6.8): destino (0 = ninguno) y si ya se pidio la transferencia al nodo.
     int _handoffTarget;
     bool _transferring;
@@ -107,6 +111,69 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// ronda confirmada de un lider nuevo acaban en cualquier momento, y esperar un latido entero anadia hasta 200 ms al failover.
     /// </summary>
     public int ElectingRetryMs => Math.Max(1, Node.Options.HeartbeatIntervalMs / 4);
+
+    /// <summary>
+    /// Si se asigna, los snapshots se serializan fuera del hilo de la maquina: recibe el trabajo ya capturado (O(claves), sin copiar bytes),
+    /// debe llamar a <see cref="SnapshotJob.Serialize"/> en cualquier hilo y despues a <see cref="CompleteSnapshot"/> en el hilo de la
+    /// maquina. Sin asignar, se serializa en linea en <see cref="Advance"/> (simulaciones y pruebas deterministas).
+    /// </summary>
+    public Action<SnapshotJob>? SnapshotOffload { get; init; }
+
+    /// <summary>Instala un snapshot de <see cref="SnapshotOffload"/>; se descarta si un snapshot del lider sustituyo el estado entre medias.</summary>
+    public void CompleteSnapshot(SnapshotJob job)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        _snapshotInFlight = false;
+        if (job.Error is { } error)
+        {
+            throw new InvalidOperationException("Serializing a partition snapshot failed.", error);
+        }
+
+        // Instalado otro estado, o un log que ya no cubre el indice (compactado por otro snapshot): el trabajo describe otra historia.
+        if (job.Generation != _stateGeneration || job.Index < Node.Log.FirstIndex || job.Index > Node.AppliedIndex)
+        {
+            return;
+        }
+
+        Node.Compact(job.Index, job.Data);
+        _compactedIndex = job.Index;
+        _lastSnapshotBytes = job.Data.Length;
+    }
+
+    /// <summary>Snapshot capturado en <see cref="Advance"/> y pendiente de serializar (ver <see cref="SnapshotOffload"/>).</summary>
+    public sealed class SnapshotJob
+    {
+        readonly PartitionSnapshotView<TKey, TCodec> _view;
+        readonly long _sizeHint;
+
+        internal SnapshotJob(PartitionSnapshotView<TKey, TCodec> view, long index, long generation, long sizeHint) =>
+            (_view, Index, Generation, _sizeHint) = (view, index, generation, sizeHint);
+
+        public long Index { get; }
+
+        internal long Generation { get; }
+
+        public ReadOnlyMemory<byte> Data { get; private set; }
+
+        internal Exception? Error { get; private set; }
+
+        public void Serialize()
+        {
+            try
+            {
+                var writer = new ArrayBufferWriter<byte>(InitialCapacity(_sizeHint));
+                _view.Write(writer);
+                Data = writer.WrittenMemory;
+            }
+            catch (Exception ex)
+            {
+                Error = ex;
+            }
+        }
+
+        // Tamano del snapshot anterior mas un octavo: el buffer no se duplica en cada crecimiento (ni retiene hasta 2x en el log).
+        internal static int InitialCapacity(long previousBytes) => (int)Math.Clamp(previousBytes + previousBytes / 8, 256, Array.MaxLength);
+    }
 
     /// <summary>
     /// Lectura <c>[ReadOnly]</c> (spec 6.12) sobre lo comprometido de la clave, sin log, seq ni dedup. Con <paramref name="maxStalenessMs"/>
@@ -357,6 +424,8 @@ public sealed class PartitionMachine<TKey, TCodec>
             _compactedIndex = _applied = snapshot.LastIndex;
             _bytesSinceSnapshot = 0;
             _lastSnapshotBytes = snapshot.Data.Length;
+            // Un snapshot propio en vuelo describe un estado que ya no es este: se descarta al volver.
+            _stateGeneration++;
         }
 
         Node.TakeCommitted(_committed);
@@ -373,15 +442,26 @@ public sealed class PartitionMachine<TKey, TCodec>
 
         _committed.Clear();
 
-        if ((_applied - _compactedIndex >= _options.SnapshotEveryEntries || _bytesSinceSnapshot >= _options.SnapshotMinBytes)
+        if (!_snapshotInFlight
+            && (_applied - _compactedIndex >= _options.SnapshotEveryEntries || _bytesSinceSnapshot >= _options.SnapshotMinBytes)
             && _bytesSinceSnapshot >= _lastSnapshotBytes && _applied > _compactedIndex)
         {
-            var writer = new ArrayBufferWriter<byte>();
-            State.WriteSnapshot(writer);
-            Node.Compact(_applied, writer.WrittenMemory);
-            _compactedIndex = _applied;
             _bytesSinceSnapshot = 0;
-            _lastSnapshotBytes = writer.WrittenCount;
+            if (SnapshotOffload is { } offload && _lastSnapshotBytes >= _options.AsyncSnapshotMinBytes)
+            {
+                // Fuera de este hilo: lo aplicado sigue; CompleteSnapshot lo instala despues (spec 6.2).
+                _snapshotInFlight = true;
+                offload(new SnapshotJob(State.Capture(), _applied, _stateGeneration, _lastSnapshotBytes));
+            }
+            else
+            {
+                // En linea y sin capturar (capturar copia los resultados guardados de cada registro de dedup).
+                var writer = new ArrayBufferWriter<byte>(SnapshotJob.InitialCapacity(_lastSnapshotBytes));
+                State.WriteSnapshot(writer);
+                Node.Compact(_applied, writer.WrittenMemory);
+                _compactedIndex = _applied;
+                _lastSnapshotBytes = writer.WrittenCount;
+            }
         }
 
         if (_parked.Count > 0)

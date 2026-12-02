@@ -175,6 +175,25 @@ public class PartitionReplicaTest
         }
     }
 
+    // Snapshots serializados en el ThreadPool (spec 6.2) e instalados de vuelta en el executor de cada replica: sin fallos y todas al dia.
+    [Fact]
+    public async Task OffloadedSnapshotsKeepEveryReplicaConsistent()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions { SnapshotEveryEntries = 4, AsyncSnapshotMinBytes = 0 });
+        for (long seq = 1; seq <= 40; seq++)
+        {
+            var (_, reply) = await cluster.InvokeOnLeaderAsync(1, 5, seq, durable: true, Increment);
+            Decode(reply.Result).Should().Be(seq);
+        }
+
+        foreach (var replica in cluster.Replicas)
+        {
+            Eventually(() => replica.ReadAsync(5, 10_000).GetAwaiter().GetResult() is { Reply.Status: CallStatus.Ok } read && ValueOf(read) == 40);
+        }
+
+        cluster.Faults.Should().Be(0);
+    }
+
     [Fact]
     public async Task IdleActivationsAreEvictedButNotWhileRunning()
     {

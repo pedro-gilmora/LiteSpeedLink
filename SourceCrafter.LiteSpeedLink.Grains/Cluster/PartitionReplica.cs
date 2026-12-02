@@ -163,7 +163,16 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _messagePool = messages;
         _voters = [.. voters];
         _recovering = _node.Recovering;
-        _machine = new PartitionMachine<TKey, TCodec>(_node, options, this);
+        _machine = new PartitionMachine<TKey, TCodec>(_node, options, this)
+        {
+            // Snapshot fuera del executor: la serializacion O(estado) no retrasa las llamadas de la particion.
+            SnapshotOffload = job => ThreadPool.UnsafeQueueUserWorkItem(static s =>
+            {
+                var (replica, job) = ((PartitionReplica<TKey, TCodec, TState, TStateCodec>, PartitionMachine<TKey, TCodec>.SnapshotJob))s!;
+                job.Serialize();
+                replica._executor.Post(new SnapshotDoneWork(replica, job));
+            }, (this, job), preferLocal: false),
+        };
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ActivationIdleMs, 1);
         _activationIdleMs = options.ActivationIdleMs;
         _inboxWork = new InboxWork(this);
@@ -1040,6 +1049,17 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class SyncedWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner) : IExecutorWork
     {
         public void Run() => owner.OnSynced();
+    }
+
+    sealed class SnapshotDoneWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, PartitionMachine<TKey, TCodec>.SnapshotJob job) : IExecutorWork
+    {
+        public void Run()
+        {
+            if (!owner._faulted && !owner._disposed)
+            {
+                owner._machine.CompleteSnapshot(job);
+            }
+        }
     }
 
     sealed class UnreachableWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, int leaderId) : IExecutorWork

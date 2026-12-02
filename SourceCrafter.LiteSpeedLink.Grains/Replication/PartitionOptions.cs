@@ -13,6 +13,10 @@ public sealed class PartitionOptions
     // el coste de snapshot queda amortizado O(1) por byte del log.
     public int SnapshotMinBytes { get; init; } = 1_048_576;
 
+    // Con un SnapshotOffload del host, el snapshot se serializa fuera del hilo de la maquina solo si el anterior ocupo al menos esto: un
+    // estado pequeno se serializa en menos de lo que cuesta el salto al ThreadPool y de vuelta (medido: +5-8% en las filas x100).
+    public int AsyncSnapshotMinBytes { get; init; } = 262_144;
+
     // Solo del host (no replicado): el lider descarta la activacion viva de una clave sin llamadas en este tiempo y sin nada por
     // comprometer; la siguiente llamada la recrea de los bytes comprometidos. Se detecta entre 1x y 1,25x. Como CollectionAge de Orleans.
     public int ActivationIdleMs { get; init; } = 900_000;

@@ -73,7 +73,7 @@ public class GrainSimulationTest(ITestOutputHelper output)
             + $"timeouts {results.Sum(r => r.Timeouts)}, rebaselines {results.Sum(r => r.Rebaselines)}, gap retries "
             + $"{results.Sum(r => r.GapRetries)}, pendings {results.Sum(r => r.Pendings)}, failed calls {results.Sum(r => r.FailedCalls)}, "
             + $"durable replies {results.Sum(r => r.DurableReplies)}, restarts {results.Sum(r => r.Restarts)} (durable "
-            + $"{results.Sum(r => r.DurableRestarts)}), snapshots installed "
+            + $"{results.Sum(r => r.DurableRestarts)}), async snapshots {results.Sum(r => r.AsyncSnapshots)} (dropped {results.Sum(r => r.AsyncSnapshotsDropped)}), snapshots installed "
             + $"{results.Sum(r => r.SnapshotsInstalled)}, min calls per seed {results.Min(r => r.Calls)}; stated limit "
             + $"{results.Sum(r => r.StatedLimit)} in {results.Count(r => r.StatedLimit > 0)} seeds (expired result "
             + $"{results.Sum(r => r.ExpiredResults)}), first: "

@@ -129,6 +129,8 @@ public sealed class PartitionState<TKey, TCodec>
     public bool OutcomeDropped(ulong clientId, TKey key, long seq) =>
         _dedup.TryGetValue((clientId, key), out DedupRecord? rec) && seq <= rec.DroppedThrough;
 
+    // En linea (sin capturar): el formato lo repite PartitionSnapshotView.Write para la serializacion fuera de hilo; una prueba los
+    // compara byte a byte.
     public void WriteSnapshot(IBufferWriter<byte> writer)
     {
         Varint.WriteByte(writer, FormatTag);
@@ -159,6 +161,26 @@ public sealed class PartitionState<TKey, TCodec>
             }
         }
     }
+
+    /// <summary>
+    /// Copia de referencias del estado en este punto (O(claves + registros de dedup), sin copiar bytes: los estados y resultados son
+    /// memoria inmutable que viene del log). Se puede serializar en otro hilo mientras esta particion sigue aplicando.
+    /// </summary>
+    public PartitionSnapshotView<TKey, TCodec> Capture()
+    {
+        var states = new KeyValuePair<TKey, ReadOnlyMemory<byte>>[_states.Count];
+        int i = 0;
+        foreach (var entry in _states) states[i++] = entry;
+
+        var dedup = new PartitionSnapshotView<TKey, TCodec>.Dedup[_dedup.Count];
+        i = 0;
+        foreach (var (id, rec) in _dedup)
+            dedup[i++] = new(id.ClientId, id.Key, rec.Applied, rec.LastTouched, rec.DroppedThrough, [.. rec.Outcomes]);
+
+        return new PartitionSnapshotView<TKey, TCodec>(_lastSweep, LastTimestamp, states, dedup);
+    }
+
+    internal const byte SnapshotFormat = FormatTag;
 
     public static PartitionState<TKey, TCodec> ReadSnapshot(ReadOnlyMemory<byte> data, PartitionOptions options)
     {
@@ -210,5 +232,56 @@ public sealed class PartitionState<TKey, TCodec>
         // Mayor seq cuyo resultado se tiro por el tope (0 = ninguno).
         public long DroppedThrough { get; set; }
         public List<(long Seq, bool Failed, ReadOnlyMemory<byte> Result)> Outcomes { get; } = new();
+    }
+}
+
+/// <summary>
+/// Estado de una particion capturado por <see cref="PartitionState{TKey, TCodec}.Capture"/>: inmutable, se serializa en cualquier hilo con el
+/// mismo formato que lee <see cref="PartitionState{TKey, TCodec}.ReadSnapshot"/>.
+/// </summary>
+public sealed class PartitionSnapshotView<TKey, TCodec>
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    internal readonly record struct Dedup(ulong ClientId, TKey Key, long Applied, long LastTouched, long DroppedThrough,
+        (long Seq, bool Failed, ReadOnlyMemory<byte> Result)[] Outcomes);
+
+    readonly long _lastSweep;
+    readonly long _lastTimestamp;
+    readonly KeyValuePair<TKey, ReadOnlyMemory<byte>>[] _states;
+    readonly Dedup[] _dedup;
+
+    internal PartitionSnapshotView(long lastSweep, long lastTimestamp, KeyValuePair<TKey, ReadOnlyMemory<byte>>[] states, Dedup[] dedup)
+        => (_lastSweep, _lastTimestamp, _states, _dedup) = (lastSweep, lastTimestamp, states, dedup);
+
+    public void Write(IBufferWriter<byte> writer)
+    {
+        Varint.WriteByte(writer, PartitionState<TKey, TCodec>.SnapshotFormat);
+        Varint.Write(writer, (ulong)_lastSweep);
+        Varint.Write(writer, (ulong)_lastTimestamp);
+
+        Varint.Write(writer, (ulong)_states.Length);
+        foreach (var (key, state) in _states)
+        {
+            TCodec.Write(writer, key);
+            Varint.WriteBytes(writer, state.Span);
+        }
+
+        Varint.Write(writer, (ulong)_dedup.Length);
+        foreach (Dedup rec in _dedup)
+        {
+            Varint.WriteFixed64(writer, rec.ClientId);
+            TCodec.Write(writer, rec.Key);
+            Varint.Write(writer, (ulong)rec.Applied);
+            Varint.Write(writer, (ulong)rec.LastTouched);
+            Varint.Write(writer, (ulong)rec.DroppedThrough);
+            Varint.Write(writer, (ulong)rec.Outcomes.Length);
+            foreach (var outcome in rec.Outcomes)
+            {
+                Varint.Write(writer, (ulong)outcome.Seq);
+                Varint.WriteByte(writer, outcome.Failed ? (byte)1 : (byte)0);
+                Varint.WriteBytes(writer, outcome.Result.Span);
+            }
+        }
     }
 }
