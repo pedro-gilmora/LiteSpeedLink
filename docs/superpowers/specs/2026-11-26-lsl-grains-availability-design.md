@@ -373,6 +373,26 @@ As implemented (P3a):
   term (linearizable). In the Raft core this is `CanServeLeaseRead`: a valid lease, a commit index whose entry is of the current
   term (the new leader's no-op is committed), and applied index >= commit index.
 
+**As implemented (P3c):**
+
+- `[ReadOnly]` (`MaxStalenessMs = 0`, linearizable) is served by the leaseholder, with everything committed applied and no handoff
+  in progress. `[ReadOnly(MaxStalenessMs = N)]` is served by any replica that is not `Recovering`, has everything committed applied,
+  and was in sync with its leader within the last `N` ms of **its own monotonic clock**: the last accepted `Append` of a newer round
+  of the term's leader after which its commit reached the leader's (`RaftNode.CanServeStaleRead`). No cross-host clock comparison.
+- A read is never logged and takes no seq: it serves the **committed** bytes of the key, deserialized into a fresh instance. A
+  tentative write (an input acknowledged before commit, a `[Durable]` awaiting commit) is not visible until committed, and what a
+  read handler mutates is discarded. The replica's executor only checks readiness and hands back the bytes (immutable, from the
+  log); the handler runs outside it, so a slow read never delays the partition.
+- Wire: `IGrainsPeer.Read`, body `[key][op id][args]`, with no client id, seq or ack. The operation's kind and staleness come from the
+  host's compiled table, never from the request: a write op sent via `Read` answers `Failed` without running, and a read op sent via
+  `Invoke` fails inside the unit (its seq is covered). A read never touches session or dedup state.
+- Client: `GrainRouter.ReadAsync` sends linearizable reads to the cached leader (else rank order) and rotates stale reads across the
+  replicas; `NotLeader`/`Electing` go to the hint or the next replica, a connector failure is a host loss, and it backs off
+  `RedirectBackoffMs` after two rounds without an answer. It retries until an answer or cancellation.
+- Generator: LSLGR028 (`[ReadOnly]` on a unit that is not replicated), LSLGR029 (also `[Durable]`, no result, or negative staleness).
+- Measured (LocalLog, probe 15, 6 rounds): `Read` 47.7 us / 1371 B, `StaleRead` 46.7 us / 1366 B, against `Durable` 120 us / 2.8 KB.
+  Write rows against the build before P3c, in alternating order: within noise, same bytes.
+
 ## 7. Costs
 
 | Where | Cost |
@@ -427,6 +447,9 @@ As implemented (P3a):
   result is gone, and any replay of a seq between the client's ack and the first seq of a pair record recreated above it (its
   outcome is unknown; an `Ok` there could hide a failure). The confirmation rule (6.6) keeps a live client clear of it, unless the
   client is cut off from every ready leader for longer than the retention.
+- **Stale reads** (`[ReadOnly(MaxStalenessMs = N)]`): the bound is measured on the serving replica's clock from when it received the
+  leader's message, so the real staleness is up to `N` plus that message's one-way delay. An input acknowledged before commit is not
+  visible to any read until it commits (typically one round); read-your-writes needs `[Durable]`.
 - **Clocks**: lease safety assumes monotonic clock rates drift by less than `MaxDrift` (for example 1%). Wall-clock
   synchronization is not required.
 - **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).

@@ -54,7 +54,7 @@ public class ReplicatedComparisonBenchmarks
         await CleanupOrleans();
     }
 
-    [GlobalSetup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100)])]
+    [GlobalSetup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100), nameof(Lsl_Read), nameof(Lsl_StaleRead)])]
     public async Task SetupLsl()
     {
         _cluster = LslGrainsCluster.Start();
@@ -65,9 +65,11 @@ public class ReplicatedComparisonBenchmarks
         await Lsl_Durable();
         await Lsl_Input_x100();
         await Lsl_Durable_x100();
+        await Lsl_Read();
+        await Lsl_StaleRead();
     }
 
-    [GlobalSetup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100)])]
+    [GlobalSetup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100), nameof(Orleans_Read)])]
     public async Task SetupOrleans()
     {
         int siloPort = OrleansSilos.FreePort(), gatewayPort = OrleansSilos.FreePort();
@@ -82,12 +84,13 @@ public class ReplicatedComparisonBenchmarks
         await Orleans_Durable();
         await Orleans_Input_x100();
         await Orleans_Durable_x100();
+        await Orleans_Read();
     }
 
-    [GlobalCleanup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100)])]
+    [GlobalCleanup(Targets = [nameof(Lsl_Input), nameof(Lsl_Durable), nameof(Lsl_Input_x100), nameof(Lsl_Durable_x100), nameof(Lsl_Read), nameof(Lsl_StaleRead)])]
     public async Task CleanupLsl() => await _cluster.DisposeAsync();
 
-    [GlobalCleanup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100)])]
+    [GlobalCleanup(Targets = [nameof(Orleans_Input), nameof(Orleans_Durable), nameof(Orleans_Input_x100), nameof(Orleans_Durable_x100), nameof(Orleans_Read)])]
     public async Task CleanupOrleans()
     {
         await _orleansClientHost.StopAsync();
@@ -139,6 +142,17 @@ public class ReplicatedComparisonBenchmarks
         for (int i = 0; i < calls.Length; i++) calls[i] = _grains[i].AddDurable(1).AsTask();
         return All(await Task.WhenAll(calls));
     }
+
+    // Lecturas (P3c): LSL [ReadOnly] linealizable (lider con lease, estado comprometido) y con antiguedad acotada (cualquier replica);
+    // Orleans lee la activacion en memoria.
+    [Benchmark(Baseline = true), BenchmarkCategory("Read")]
+    public async Task<long> Lsl_Read() => Positive(await _lsl.GetAsync(0));
+
+    [Benchmark, BenchmarkCategory("Read")]
+    public async Task<long> Lsl_StaleRead() => Positive(await _lsl.GetStaleAsync(0));
+
+    [Benchmark, BenchmarkCategory("Read")]
+    public async Task<long> Orleans_Read() => Positive(await _grain.Get());
 
     // Cada clave solo crece (suma 1 por llamada): un 0 o negativo es un resultado incorrecto.
     private static long Positive(long value) => value > 0 ? value : throw new InvalidOperationException($"AddAndGet returned {value}");
@@ -311,6 +325,10 @@ public interface IReplicatedBench : IServiceUnit
     ValueTask Add([GrainKey] long id, int n);
 
     [Durable] ValueTask<long> AddAndGet([GrainKey] long id, int n);
+
+    [ReadOnly] ValueTask<long> Get([GrainKey] long id);
+
+    [ReadOnly(MaxStalenessMs = 1000)] ValueTask<long> GetStale([GrainKey] long id);
 }
 
 /// <summary>Sonda del failover: una sola particion, asi que su lider es el host con <c>LedPartitions == 1</c>.</summary>
@@ -339,6 +357,10 @@ public sealed class ReplicatedBench : IReplicatedBench, SourceCrafter.LiteSpeedL
     }
 
     public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+
+    public ValueTask<long> Get(long id) => new(State.Value);
+
+    public ValueTask<long> GetStale(long id) => new(State.Value);
 }
 
 public sealed class FailoverProbe : IFailoverProbe, SourceCrafter.LiteSpeedLink.IGrainState<BenchCounterState>
@@ -390,6 +412,9 @@ public interface IStateGrain : IGrainWithIntegerKey
     ValueTask Add(int n);
 
     ValueTask<long> AddDurable(int n);
+
+    // Lectura del estado en memoria de la activacion (unica en el cluster): el equivalente de [ReadOnly] de LSL.
+    ValueTask<long> Get();
 }
 
 public sealed class StateGrain([PersistentState("counter", OrleansSilos.Storage)] global::Orleans.Runtime.IPersistentState<OrleansCounterState> counter) : Grain, IStateGrain
@@ -406,6 +431,8 @@ public sealed class StateGrain([PersistentState("counter", OrleansSilos.Storage)
         await counter.WriteStateAsync();
         return counter.State.Value;
     }
+
+    public ValueTask<long> Get() => new(counter.State.Value);
 }
 
 /// <summary>Devuelve el puerto del silo que lo aloja: el escenario de failover busca una clave alojada en el silo que va a matar.</summary>

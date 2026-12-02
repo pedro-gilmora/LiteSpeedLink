@@ -20,6 +20,8 @@ public static class Probe
             await RowAsync("Lsl_Durable", 2000, rounds, async () => await bench.Lsl_Durable());
             await RowAsync("Lsl_Input_x100", 200, rounds, async () => await bench.Lsl_Input_x100());
             await RowAsync("Lsl_Durable_x100", 200, rounds, async () => await bench.Lsl_Durable_x100());
+            await RowAsync("Lsl_Read", 2000, rounds, async () => await bench.Lsl_Read());
+            await RowAsync("Lsl_StaleRead", 2000, rounds, async () => await bench.Lsl_StaleRead());
         }
         finally
         {
