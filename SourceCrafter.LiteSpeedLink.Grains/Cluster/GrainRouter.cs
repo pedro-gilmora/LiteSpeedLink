@@ -212,7 +212,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         }
 
         // El host ignora cliente, seq y ack de una lectura: el conector no los envia (IGrainsPeer.Read).
-        int replicas = partition.Replicas.Length, misses = 0, hinted = -1;
+        int replicas = partition.Replicas.Length, misses = 0, hinted = -1, avoid = -1;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -220,19 +220,29 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                host = ReadTargetLocked(partition, maxStalenessMs, hinted, cursor + (uint)misses);
+                host = ReadTargetLocked(partition, maxStalenessMs, hinted, cursor + (uint)misses, avoid);
             }
 
             hinted = -1;
             GrainReply reply;
             try
             {
+                // Plazo por intento (AttemptTimeoutMs): un host colgado o cortado sin RST no retiene la lectura hasta que TCP se rinda.
                 ValueTask<GrainReply> pending = _connector.ReadAsync(host, key, args, _stopping);
-                reply = token.CanBeCanceled && !pending.IsCompleted ? await pending.AsTask().WaitAsync(token).ConfigureAwait(false) : await pending.ConfigureAwait(false);
+                reply = pending.IsCompleted
+                    ? await pending.ConfigureAwait(false)
+                    : await pending.AsTask().WaitAsync(TimeSpan.FromMilliseconds(_options.AttemptTimeoutMs), token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested || _stopping.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (TimeoutException)
+            {
+                // Puede ser un handler lento, no una perdida: solo esta lectura lo evita (sin tocar la sospecha ni las escrituras).
+                avoid = host;
+                await BackoffAsync(++misses).ConfigureAwait(false);
+                continue;
             }
             catch (Exception)
             {
@@ -241,13 +251,14 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 continue;
             }
 
+            avoid = -1;
             switch (reply.Status)
             {
                 case CallStatus.Ok:
                     lock (_gate)
                     {
                         _suspectUntil[host] = 0;
-                        if (maxStalenessMs == 0 && partition.Leader < 0) partition.Leader = host;
+                        if (maxStalenessMs == 0) partition.Leader = host;
                     }
 
                     return reply.Result;
@@ -259,10 +270,21 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                     await Task.Delay(Math.Max(1, reply.RetryAfterMs), token).ConfigureAwait(false);
                     continue;
                 default:
-                    // NotLeader (o un estado que una lectura no deberia recibir): a la pista, si la hay, o a la siguiente replica.
+                    // NotLeader (o un estado que una lectura no deberia recibir): el lider cacheado pasa a la pista (o se olvida si era este
+                    // host; el cursor lo avanzan los fallos) y se va a ella o a la siguiente replica. Una pista sospechosa espera
+                    // SuspectHintHoldMs en vez de girar.
                     hinted = HostOf(reply.LeaderHint);
                     if (hinted == host) hinted = -1;
-                    await BackoffAsync(++misses).ConfigureAwait(false);
+                    bool suspectHint;
+                    lock (_gate)
+                    {
+                        if (hinted >= 0) partition.Leader = hinted;
+                        else if (partition.Leader == host) partition.Leader = -1;
+                        suspectHint = hinted >= 0 && Suspect(hinted);
+                    }
+
+                    if (suspectHint) await Task.Delay(_options.SuspectHintHoldMs, token).ConfigureAwait(false);
+                    else await BackoffAsync(++misses).ConfigureAwait(false);
                     continue;
             }
         }
@@ -271,19 +293,20 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         Task BackoffAsync(int miss) => miss % (2 * replicas) == 0 ? Task.Delay(_options.RedirectBackoffMs, token) : Task.CompletedTask;
     }
 
-    // Bajo _gate: la pista si no es sospechosa; con antiguedad 0 el lider cacheado; si no, la primera replica no sospechosa desde el
-    // cursor (el de la particion mas los fallos si es linealizable; el de la lectura si no), o esa misma si todas lo son.
-    int ReadTargetLocked(PartitionState partition, int maxStalenessMs, int hinted, uint cursor)
+    // Bajo _gate: la pista si no es sospechosa; con antiguedad 0 el lider cacheado (salvo que esta lectura lo evite tras un plazo vencido);
+    // si no, la primera replica no evitada ni sospechosa desde el cursor (el de la particion mas los fallos si es linealizable; el de la
+    // lectura si no), o esa misma si todas lo son.
+    int ReadTargetLocked(PartitionState partition, int maxStalenessMs, int hinted, uint cursor, int avoid)
     {
-        if (hinted >= 0 && !Suspect(hinted)) return hinted;
-        if (maxStalenessMs == 0 && partition.Leader >= 0 && !Suspect(partition.Leader)) return partition.Leader;
+        if (hinted >= 0 && hinted != avoid && !Suspect(hinted)) return hinted;
+        if (maxStalenessMs == 0 && partition.Leader >= 0 && partition.Leader != avoid && !Suspect(partition.Leader)) return partition.Leader;
 
         int[] replicas = partition.Replicas;
         uint start = maxStalenessMs == 0 ? (uint)partition.Cursor + cursor : cursor;
         for (int i = 0; i < replicas.Length; i++)
         {
             int host = replicas[(int)((start + (uint)i) % (uint)replicas.Length)];
-            if (!Suspect(host)) return host;
+            if (host != avoid && !Suspect(host)) return host;
         }
 
         return replicas[(int)(start % (uint)replicas.Length)];

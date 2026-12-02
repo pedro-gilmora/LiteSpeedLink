@@ -538,8 +538,42 @@ public class GrainRouterTest
         (last.Key, last.Seq, last.Ack).Should().Be((1L, 3L, 2L));
     }
 
-    // Conector con respuestas guionizadas por host; registra cada envio con su instante y el mayor watermark ya respondido.
-    sealed class ScriptedConnector(Func<int, CallRequest<long>, ReadOnlyMemory<byte>, CancellationToken, ValueTask<GrainReply>> script)
+    // Lectura linealizable: un host colgado vence AttemptTimeoutMs y la lectura sigue en otra replica; el que responde Ok es el lider.
+    [Fact]
+    public async Task ReadAttemptTimesOutAndMovesOn()
+    {
+        int hung = Ranks[0], leader = Ranks[1];
+        var connector = new ScriptedConnector((_, _, _, _) => throw new UnreachableException(),
+            (host, token) => host == hung ? Hang(token) : host == leader ? Ok(0, 5) : Reply(CallStatus.NotLeader, hint: leader + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 100 });
+
+        Decode(await router.ReadAsync(1, 0, default, default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(5);
+        connector.Snapshot().Select(s => s.Host).Should().Equal(hung, leader);
+        router.CachedLeader(0).Should().Be(leader);
+    }
+
+    // Una lectura que topa con un lider depuesto cambia el lider cacheado a su pista, y el Ok del nuevo lider lo fija aunque ya hubiera uno.
+    [Fact]
+    public async Task ReadsFollowTheLeaderChange()
+    {
+        int leader = Ranks[0];
+        var connector = new ScriptedConnector((_, _, _, _) => throw new UnreachableException(),
+            (host, _) => host == Volatile.Read(ref leader) ? Ok(0, host) : Reply(CallStatus.NotLeader, hint: Volatile.Read(ref leader) + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector);
+
+        Decode(await router.ReadAsync(1, 0, default, default)).Should().Be(Ranks[0]);
+        router.CachedLeader(0).Should().Be(Ranks[0]);
+
+        Volatile.Write(ref leader, Ranks[2]);
+        Decode(await router.ReadAsync(1, 0, default, default)).Should().Be(Ranks[2]);
+        router.CachedLeader(0).Should().Be(Ranks[2]);
+        connector.Snapshot().Select(s => s.Host).Should().Equal(Ranks[0], Ranks[0], Ranks[2]);
+    }
+
+    // Conector con respuestas guionizadas por host; registra cada envio con su instante y el mayor watermark ya respondido. Las lecturas
+    // van a su propio guion (opcional) y se registran como Sent con Seq 0.
+    sealed class ScriptedConnector(Func<int, CallRequest<long>, ReadOnlyMemory<byte>, CancellationToken, ValueTask<GrainReply>> script,
+        Func<int, CancellationToken, ValueTask<GrainReply>>? read = null)
         : IGrainConnector<long>
     {
         public readonly record struct Sent(int Host, long Key, long Seq, long Ack, long At, long SeenWatermark);
@@ -575,7 +609,11 @@ public class GrainRouterTest
             lock (_sent) return _sent.ToArray();
         }
 
-        public ValueTask<GrainReply> ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token) =>
-            throw new NotSupportedException("The scripted connector only scripts calls.");
+        public ValueTask<GrainReply> ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token)
+        {
+            if (read is null) throw new NotSupportedException("This connector only scripts calls.");
+            lock (_sent) _sent.Add(new Sent(hostIndex, key, 0, 0, Stopwatch.GetTimestamp(), 0));
+            return read(hostIndex, token);
+        }
     }
 }

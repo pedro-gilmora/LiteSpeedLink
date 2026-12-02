@@ -24,6 +24,7 @@ public class WireTest
         ],
         Commit = 9,
         Reject = true,
+        Leased = true,
         RejectHint = 42,
         Round = 5,
         Incarnation = 6,
@@ -48,6 +49,7 @@ public class WireTest
         }
         actual.Commit.Should().Be(expected.Commit);
         actual.Reject.Should().Be(expected.Reject);
+        actual.Leased.Should().Be(expected.Leased);
         actual.RejectHint.Should().Be(expected.RejectHint);
         actual.Round.Should().Be(expected.Round);
         actual.Incarnation.Should().Be(expected.Incarnation);
@@ -277,7 +279,7 @@ public class WireTest
     }
 
     [Fact]
-    public void BoolByteOfTwoThrows()
+    public void UnknownFlagBitsThrow()
     {
         var writer = new ArrayBufferWriter<byte>();
         RaftWire.WriteMessage(writer, new RaftMessage());
@@ -285,8 +287,9 @@ public class WireTest
         valid[8].Should().Be(0);
         valid[^1].Should().Be(0);
 
+        // Byte de flags: bit 1 Reject, bit 2 Leased; cualquier otro bit es basura.
         byte[] badReject = valid.ToArray();
-        badReject[8] = 2;
+        badReject[8] = 4;
         byte[] badSnapshotFlag = valid.ToArray();
         badSnapshotFlag[^1] = 2;
 

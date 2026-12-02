@@ -44,6 +44,10 @@ public sealed class RaftMessage
     public long Commit { get; set; }
 
     public bool Reject { get; set; }
+
+    // Append del lider enviado dentro de su lease (ningun otro lider pudo comprometer nada aun): solo esos refrescan la frescura de las
+    // lecturas con antiguedad acotada en el seguidor. En el cable comparte el byte de Reject (bit 1): sin bytes extra.
+    public bool Leased { get; set; }
     // Solo en rechazos de Append: el mayor indice del seguidor <= el prev rechazado cuyo termino no supera el del prev del lider
     // (findConflictByTerm de etcd; 0 en el resto).
     public long RejectHint { get; set; }
@@ -93,7 +97,7 @@ public sealed class RaftMessage
         Type = default;
         From = To = 0;
         Term = LogTerm = Index = Commit = RejectHint = Round = Incarnation = Offset = Size = TransferFrom = 0;
-        Reject = false;
+        Reject = Leased = false;
         Snapshot = null;
         _entries = Array.Empty<RaftEntry>();
         if (_owned is not null)

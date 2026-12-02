@@ -46,6 +46,45 @@ public class RaftStaleReadTest
     }
 
     [Fact]
+    public void OnlyALeasedAppendRefreshesAFollower()
+    {
+        var (cluster, leader, follower) = Elected();
+        int window = 2 * cluster.Options.HeartbeatIntervalMs;
+        cluster.Isolated.Add(follower.Id);
+        cluster.Run(1500);
+
+        follower.Step(Beat(leader.Id, follower, leader.Term, round: 1000, leased: false), cluster.LocalNow(follower.Id));
+        follower.CanServeStaleRead(cluster.LocalNow(follower.Id), window).Should().BeFalse("a deposed or paused leader sends without its lease");
+
+        follower.Step(Beat(leader.Id, follower, leader.Term, round: 1001, leased: true), cluster.LocalNow(follower.Id));
+        follower.CanServeStaleRead(cluster.LocalNow(follower.Id), window).Should().BeTrue("a leased beat with a current-term commit is everything committed");
+    }
+
+    [Fact]
+    public void NewLeaderWithALaggingCommitDoesNotRefresh()
+    {
+        var (cluster, leader, follower) = Elected();
+        cluster.Isolated.Add(follower.Id);
+        cluster.Run(1500);
+
+        // El lider de un termino nuevo, antes de comprometer su no-op, solo conoce el commit del termino anterior.
+        int other = cluster.Nodes.First(n => n != leader && n != follower).Id;
+        follower.Step(Beat(other, follower, leader.Term + 1, round: 1, leased: true), cluster.LocalNow(follower.Id));
+        follower.Term.Should().Be(leader.Term + 1);
+        follower.CanServeStaleRead(cluster.LocalNow(follower.Id), 2 * cluster.Options.HeartbeatIntervalMs).Should().BeFalse("its commit may trail the old leader's");
+    }
+
+    static RaftMessage Beat(int from, RaftNode to, long term, long round, bool leased)
+    {
+        to.Log.TryTerm(to.Log.LastIndex, out long lastTerm).Should().BeTrue();
+        return new RaftMessage
+        {
+            Type = RaftMessageType.Append, From = from, To = to.Id, Term = term, Round = round, Leased = leased,
+            Index = to.Log.LastIndex, LogTerm = lastTerm, Commit = to.CommitIndex,
+        };
+    }
+
+    [Fact]
     public void RecoveringReplicaRefusesReads()
     {
         var (cluster, _, follower) = Elected();

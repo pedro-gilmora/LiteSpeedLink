@@ -631,9 +631,13 @@ public sealed class RaftNode
                 ContactLeader(message.From, now);
                 _leaderRound = Math.Max(_leaderRound, message.Round);
                 HandleAppend(message);
-                // Solo una ronda del lider de este termino posterior a la ultima que refresco: un Append duplicado o retrasado lleva un commit
-                // viejo. (_leaderRound no sirve: vuelve a 0 al pasar a seguidor dentro del mismo termino.)
-                if (!Recovering && (Term != _syncTerm || message.Round > _syncRound) && CommitIndex >= message.Commit)
+                // Refresca la frescura de las lecturas acotadas solo si el commit del lider es todo lo comprometido en el cluster:
+                // - enviado dentro de su lease (ningun otro lider pudo comprometer nada; un lider depuesto que aun envia no lo tiene);
+                // - su commit es de su termino (un lider nuevo arrastra el commit viejo hasta comprometer su no-op);
+                // - una ronda posterior a la ultima que refresco (un Append duplicado o retrasado lleva un commit viejo; _leaderRound no
+                //   sirve, vuelve a 0 al pasar a seguidor dentro del mismo termino).
+                if (!Recovering && message.Leased && (Term != _syncTerm || message.Round > _syncRound) && CommitIndex >= message.Commit
+                    && Log.TryTerm(message.Commit, out long commitTerm) && commitTerm == Term)
                 {
                     _syncedAt = now;
                     _syncTerm = Term;
@@ -1363,6 +1367,7 @@ public sealed class RaftNode
         append.Commit = CommitIndex;
         append.Round = _round;
         append.Incarnation = _fencedIncarnation[peer];
+        append.Leased = HasLease(now);
         Send(append);
     }
 

@@ -72,7 +72,7 @@ public static class RaftWire
         }
 
         GrainWire.WriteLong(writer, message.Commit);
-        Varint.WriteByte(writer, message.Reject ? (byte)1 : (byte)0);
+        Varint.WriteByte(writer, (byte)((message.Reject ? 1 : 0) | (message.Leased ? 2 : 0)));
         GrainWire.WriteLong(writer, message.RejectHint);
         GrainWire.WriteLong(writer, message.Round);
         GrainWire.WriteLong(writer, message.Incarnation);
@@ -162,7 +162,10 @@ public static class RaftWire
         }
 
         message.Commit = GrainWire.ReadLong(ref source);
-        message.Reject = ReadBool(ref source);
+        byte flags = Varint.ReadByte(ref source);
+        if (flags > 3) throw new InvalidDataException("Byte de banderas invalido.");
+        message.Reject = (flags & 1) != 0;
+        message.Leased = (flags & 2) != 0;
         message.RejectHint = GrainWire.ReadLong(ref source);
         message.Round = GrainWire.ReadLong(ref source);
         message.Incarnation = GrainWire.ReadLong(ref source);
