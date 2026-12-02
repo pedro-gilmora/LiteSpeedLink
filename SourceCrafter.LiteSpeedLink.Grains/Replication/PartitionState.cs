@@ -171,6 +171,27 @@ public sealed class PartitionState<TKey, TCodec>
     static int Compare(GrainPosition p, long index, int ordinal) => p.Index != index ? p.Index.CompareTo(index) : p.Ordinal.CompareTo(ordinal);
 
     /// <summary>
+    /// Punto de un Rewind (spec 6.9): la posicion del ultimo evento comprometido de la clave con indice &lt;= <paramref name="maxIndex"/>
+    /// (todo lo comprometido hasta ahi es comun a cualquier lider). Sin ninguno, el principio (<c>default</c>) si la ventana no tiro nada, o lo
+    /// tirado si cae dentro; false si lo tirado pasa de <paramref name="maxIndex"/> (se perdieron eventos que habria que reponer: Lost).
+    /// </summary>
+    public bool TryRewindPoint(TKey key, long maxIndex, out GrainPosition point)
+    {
+        point = default;
+        if (!_events.TryGetValue(key, out EventWindow? window)) return true;
+        for (int i = window.Count - 1; i >= 0; i--)
+            if (window[i].Position.Index <= maxIndex)
+            {
+                point = window[i].Position;
+                return true;
+            }
+
+        if (!window.HasDropped) return true;
+        point = window.DroppedThrough;
+        return point.Index <= maxIndex;
+    }
+
+    /// <summary>
     /// El resultado guardado de <paramref name="seq"/> pudo tirarse por <see cref="PartitionOptions.MaxStoredOutcomes"/>: su repeticion
     /// sin resultado responde Expired (aunque fuera un input con Ok, que no guardaba nada; no se distinguen).
     /// </summary>

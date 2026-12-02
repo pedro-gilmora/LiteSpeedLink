@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
@@ -95,6 +96,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // Diario de un aprendiz LocalLog cuyo log en disco aun no es de fiar (solo desde el executor).
     StoreJournal? _untrustedLog;
 
+    // Suscripciones a eventos por clave, solo en el lider y del termino _subscriptionTerm (spec 6.9). Solo desde el executor.
+    readonly Dictionary<TKey, List<GrainSubscription>> _subscribers = new();
+    readonly List<StreamEvent> _backlog = new();
+    readonly List<RaftEntry> _uncommitted = new();
+    readonly int _subscriberBuffer;
+    readonly bool _publishesEvents;
+    long _subscriptionTerm;
+
     // incarnation 0: la replica toma una nueva del almacen (NextIncarnation); si no, usa la dada (la del host en esta ejecucion).
     // random: fuente de los timeouts de eleccion del nodo (con semilla, reproducible); null = new Random().
     // timers: plazos del host; la replica se despierta sola en su siguiente plazo (latido, eleccion, aparcado). null = Tick externo.
@@ -102,11 +111,12 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     public PartitionReplica(
         int unit, int partition, int selfId, IReadOnlyList<int> voters, RaftOptions raft, PartitionOptions options,
         IRaftStateStore store, IReplicaOutbox outbox, Func<long>? clock = null, long incarnation = 0, Random? random = null,
-        ReplicaTimers? timers = null, RaftMessagePool? messages = null, GrainDurability durability = GrainDurability.Memory)
+        ReplicaTimers? timers = null, RaftMessagePool? messages = null, GrainDurability durability = GrainDurability.Memory, bool publishesEvents = false)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(outbox);
         ArgumentOutOfRangeException.ThrowIfNegative(incarnation);
+        _publishesEvents = publishesEvents;
         Unit = unit;
         Partition = partition;
         _outbox = outbox;
@@ -172,7 +182,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
                 job.Serialize();
                 replica._executor.Post(new SnapshotDoneWork(replica, job));
             }, (this, job), preferLocal: false),
+            EventsProposed = OnEventsProposed,
+            EventsApplied = OnEventsApplied,
         };
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.SubscriberBuffer, 1);
+        _subscriberBuffer = options.SubscriberBuffer;
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ActivationIdleMs, 1);
         _activationIdleMs = options.ActivationIdleMs;
         _inboxWork = new InboxWork(this);
@@ -253,6 +267,148 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         var work = new ReadWork<T>(this, read);
         _executor.Post(work);
         return work.Task;
+    }
+
+    /// <summary>
+    /// Suscripcion a los eventos de <paramref name="key"/> (spec 6.9), solo en el lider listo (la misma comprobacion que una lectura
+    /// linealizable). Sin <paramref name="after"/>, desde ahora. Con el, reanuda tras esa posicion si este log la contiene (por Log Matching el
+    /// historial del suscriptor es un prefijo de este); si no, Rewind al ultimo evento comprometido con indice &lt;= <paramref name="committedSeen"/>
+    /// (todo lo comprometido esta igual en este log) y repite desde ahi; y Lost si la ventana ya no cubre ese punto.
+    /// <paramref name="committedOnly"/>: solo eventos aplicados (un commit de retraso, nunca un Rewind).
+    /// </summary>
+    public Task<GrainSubscription> SubscribeAsync(TKey key, GrainPosition? after, long committedSeen, bool committedOnly)
+    {
+        var work = new SubscribeWork(this, key, after, committedSeen, committedOnly);
+        _executor.Post(work);
+        return work.Task;
+    }
+
+    void OnSubscribe(SubscribeWork work)
+    {
+        if (_faulted || _disposed)
+        {
+            work.TrySetResult(new GrainSubscription(_faulted ? FaultReply : DisposedReply));
+            return;
+        }
+
+        Admission refusal = _machine.Read(work.Key, 0, _clock(), out _, out _, out _);
+        if (refusal.Status != CallStatus.Ok)
+        {
+            work.TrySetResult(new GrainSubscription(new GrainReply(refusal.Status, 0, refusal.LeaderHint, refusal.RetryAfterMs, default)));
+            return;
+        }
+
+        var channel = Channel.CreateBounded<StreamItem>(new BoundedChannelOptions(_subscriberBuffer + 1)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        var subscription = new GrainSubscription(channel, _subscriberBuffer, work.CommittedOnly, s => _executor.Post(new UnsubscribeWork(this, work.Key, s)));
+        work.TrySetResult(subscription);
+
+        long commit = _node.CommitIndex;
+        PartitionState<TKey, TCodec> state = _machine.State;
+        _backlog.Clear();
+        if (work.After is { } after)
+        {
+            GrainPosition from = after;
+            bool consistent = after.Index == 0
+                || (_node.Log.TryTerm(after.Index, out long logTerm) ? logTerm == after.Term
+                    : state.TryGetEventTerm(work.Key, after.Index, out long windowTerm) && windowTerm == after.Term);
+            if (!consistent)
+            {
+                if (!state.TryRewindPoint(work.Key, Math.Min(work.CommittedSeen, after.Index), out from))
+                {
+                    subscription.End(new StreamItem(StreamItemKind.Lost, after, commit, default));
+                    return;
+                }
+
+                subscription.Push(new StreamItem(StreamItemKind.Rewind, from, commit, default));
+            }
+
+            if (!state.EventsAfter(work.Key, from.Index, from.Ordinal, _backlog))
+            {
+                subscription.End(new StreamItem(StreamItemKind.Lost, after, commit, default));
+                return;
+            }
+
+            if (!work.CommittedOnly) CollectUncommitted(work.Key, from);
+            foreach (StreamEvent e in _backlog)
+            {
+                if (!subscription.Push(new StreamItem(StreamItemKind.Event, e.Position, commit, e.Data)))
+                {
+                    _backlog.Clear();
+                    return;
+                }
+            }
+
+            _backlog.Clear();
+        }
+
+        if (_subscribers.Count == 0) _subscriptionTerm = _node.Term;
+        ref List<GrainSubscription>? list = ref CollectionsMarshal.GetValueRefOrAddDefault(_subscribers, work.Key, out _);
+        (list ??= new()).Add(subscription);
+    }
+
+    // Eventos de la clave en los entries aun sin comprometer de este lider, tras from (tentativos: al reanudar los ve igual que en vivo).
+    void CollectUncommitted(TKey key, GrainPosition from)
+    {
+        _node.Log.Slice(_node.CommitIndex + 1, int.MaxValue, _uncommitted);
+        foreach (RaftEntry entry in _uncommitted)
+        {
+            if (entry.Kind != RaftEntryKind.Normal) continue;
+            KeyEntry<TKey> keyEntry = KeyEntryCodec<TKey, TCodec>.Read(entry.Data);
+            if (!keyEntry.Key.Equals(key)) continue;
+            ReadOnlySpan<ReadOnlyMemory<byte>> events = keyEntry.Events.Span;
+            for (int i = 0; i < events.Length; i++)
+            {
+                var position = new GrainPosition(entry.Term, entry.Index, i);
+                if (entry.Index > from.Index || (entry.Index == from.Index && i > from.Ordinal)) _backlog.Add(new StreamEvent(position, events[i]));
+            }
+        }
+
+        _uncommitted.Clear();
+    }
+
+    void OnEventsProposed(TKey key, long term, long index, ReadOnlySpan<ReadOnlyMemory<byte>> events) => PushEvents(key, term, index, events, committed: false);
+
+    void OnEventsApplied(TKey key, long term, long index, ReadOnlySpan<ReadOnlyMemory<byte>> events) => PushEvents(key, term, index, events, committed: true);
+
+    void PushEvents(TKey key, long term, long index, ReadOnlySpan<ReadOnlyMemory<byte>> events, bool committed)
+    {
+        if (_subscribers.Count == 0 || !_subscribers.TryGetValue(key, out List<GrainSubscription>? list)) return;
+        long commit = _node.CommitIndex;
+        for (int s = list.Count - 1; s >= 0; s--)
+        {
+            GrainSubscription subscription = list[s];
+            if (subscription.CommittedOnly != committed) continue;
+            for (int i = 0; i < events.Length; i++)
+            {
+                if (!subscription.Push(new StreamItem(StreamItemKind.Event, new GrainPosition(term, index, i), commit, events[i])))
+                {
+                    list.RemoveAt(s);
+                    break;
+                }
+            }
+        }
+
+        if (list.Count == 0) _subscribers.Remove(key);
+    }
+
+    void OnUnsubscribe(TKey key, GrainSubscription subscription)
+    {
+        if (_subscribers.TryGetValue(key, out List<GrainSubscription>? list) && list.Remove(subscription) && list.Count == 0) _subscribers.Remove(key);
+    }
+
+    // Fin de todas las suscripciones (perdida del liderazgo o del termino, caida, cierre): el cliente reanuda en el lider indicado.
+    void EndSubscriptions(int leaderHint)
+    {
+        if (_subscribers.Count == 0) return;
+        foreach (List<GrainSubscription> list in _subscribers.Values)
+            foreach (GrainSubscription subscription in list)
+                subscription.End(new StreamItem(StreamItemKind.NotLeader, default, _node.CommitIndex, default, leaderHint));
+        _subscribers.Clear();
     }
 
     /// <summary>
@@ -671,6 +827,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         SyncEpoch();
         _leader = _node.Role == RaftRole.Leader ? _node.Id : _node.Leader;
         _recovering = _node.Recovering;
+        if (_subscribers.Count > 0 && (_node.Role != RaftRole.Leader || _node.Term != _subscriptionTerm)) EndSubscriptions(_node.Leader);
 
         // Handoff: tras publicar (lo retenido sale bajo el lease), la transferencia si ya esta todo asentado; su TimeoutNow sale ya.
         if (_handoff is not null)
@@ -776,7 +933,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         // false: el ticket se cerro (cambio de termino o rol) y ya publico NotLeader/Electing; su activacion ya no existe.
         long now = _clock();
-        if (_machine.Record(pending.Ticket, pending.Result, pending.Failed, now))
+        if (_machine.Record(pending.Ticket, pending.Result, pending.Failed, now, pending.Call!.Events))
         {
             Debug.Assert(pending.Epoch == _epoch);
             ref Activation activation = ref CollectionsMarshal.GetValueRefOrAddDefault(_activations, key, out _);
@@ -846,7 +1003,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         }
 
         pending.Epoch = _epoch;
-        pending.Call = new GrainCall<TKey, TState>(key, activation.State, pending.Clock, pending.Request.ClientId, pending.Request.Seq);
+        pending.Call = _publishesEvents
+            ? new EventGrainCall<TKey, TState>(key, activation.State, pending.Clock, pending.Request.ClientId, pending.Request.Seq)
+            : new GrainCall<TKey, TState>(key, activation.State, pending.Clock, pending.Request.ClientId, pending.Request.Seq);
         ThreadPool.UnsafeQueueUserWorkItem(pending, preferLocal: false);
     }
 
@@ -878,6 +1037,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         _faulted = true;
         _leader = 0;
+        EndSubscriptions(0);
         _handoff?.Complete(false);
         _handoff = null;
         foreach (Pending pending in _pending.Values)
@@ -908,6 +1068,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     {
         _disposed = true;
         _leader = 0;
+        EndSubscriptions(0);
         _handoff?.Complete(false);
         _handoff = null;
         foreach (Pending pending in _pending.Values)
@@ -1065,6 +1226,22 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     sealed class UnreachableWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, int leaderId) : IExecutorWork
     {
         public void Run() => owner.OnLeaderUnreachable(leaderId);
+    }
+
+    sealed class SubscribeWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, TKey key, GrainPosition? after, long committedSeen, bool committedOnly)
+        : TaskCompletionSource<GrainSubscription>(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork
+    {
+        public TKey Key => key;
+        public GrainPosition? After => after;
+        public long CommittedSeen => committedSeen;
+        public bool CommittedOnly => committedOnly;
+
+        public void Run() => owner.OnSubscribe(this);
+    }
+
+    sealed class UnsubscribeWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, TKey key, GrainSubscription subscription) : IExecutorWork
+    {
+        public void Run() => owner.OnUnsubscribe(key, subscription);
     }
 
     sealed class KeyReadWork(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, TKey key, int maxStalenessMs)

@@ -2,6 +2,7 @@ using System.Text;
 
 using FluentAssertions;
 
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Replication;
 
@@ -25,6 +26,139 @@ public class PartitionReplicaTest
         ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
 
     static long ValueOf(KeyRead read) => read.Found ? CounterCodec.Read(read.State.Span).Value : 0;
+
+    // Incrementa y publica un evento de un byte por cada valor dado (spec 6.9).
+    static GrainHandler<long, CounterState> Publishing(params byte[] events) => (call, args, token) =>
+    {
+        call.State.Value++;
+        call.State.Shadow = call.State.Value;
+        foreach (byte e in events) call.AddEvent(new[] { e });
+        return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+    };
+
+    static async Task<StreamItem> Next(GrainSubscription subscription) => await subscription.Items.ReadAsync().AsTask().WaitAsync(Wait);
+
+    static async Task<GrainSubscription> Subscribe(ReplicaTestCluster cluster, int id, GrainPosition? after = null, long committedSeen = 0, bool committedOnly = false)
+    {
+        GrainSubscription subscription = await cluster[id].SubscribeAsync(5, after, committedSeen, committedOnly).WaitAsync(Wait);
+        subscription.Refusal.Status.Should().Be(CallStatus.Ok);
+        return subscription;
+    }
+
+    [Fact]
+    public async Task SubscriberSeesTentativeEventsInOrder()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        (await cluster[leader % 3 + 1].SubscribeAsync(5, null, 0, false)).Refusal.Status.Should().Be(CallStatus.NotLeader);
+        using GrainSubscription subscription = await Subscribe(cluster, leader);
+
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: false, Publishing(1, 2));
+        await cluster.InvokeOnLeaderAsync(1, 5, 3, durable: false, Publishing(3));
+        StreamItem[] items = [await Next(subscription), await Next(subscription), await Next(subscription)];
+
+        items.Select(i => (i.Kind, i.Data.Span[0])).Should().Equal((StreamItemKind.Event, (byte)1), (StreamItemKind.Event, (byte)2), (StreamItemKind.Event, (byte)3));
+        items[0].Position.Index.Should().Be(items[1].Position.Index);
+        items.Select(i => i.Position.Ordinal).Should().Equal(0, 1, 0);
+        items[2].Position.Index.Should().BeGreaterThan(items[1].Position.Index);
+    }
+
+    // Un suscriptor tentativo recibe el evento al proponerse (su commit aun no llega); uno [Durable] solo una vez aplicado.
+    [Fact]
+    public async Task CommittedOnlySubscriberSeesEventsAfterCommit()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription tentative = await Subscribe(cluster, leader);
+        using GrainSubscription committed = await Subscribe(cluster, leader, committedOnly: true);
+
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: false, Publishing(7));
+        StreamItem early = await Next(tentative), late = await Next(committed);
+
+        early.Position.Should().Be(late.Position);
+        early.Committed.Should().BeLessThan(early.Position.Index, "pushed when proposed");
+        late.Committed.Should().BeGreaterThanOrEqualTo(late.Position.Index, "pushed once applied");
+    }
+
+    // Spec 6.9: el suscriptor vio un evento tentativo que el nuevo lider no tiene: Rewind al ultimo comprometido y luego lo nuevo.
+    [Fact]
+    public async Task ResumeAfterFailoverRewindsUncommittedEvents()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription old = await Subscribe(cluster, leader);
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, Publishing(1));
+        StreamItem first = await Next(old);
+
+        cluster.Cut(leader);
+        (await cluster[leader].InvokeAsync(new CallRequest<long>(1, 5, 3, 2, false), Publishing(2), default, default)).Status.Should().Be(CallStatus.Ok);
+        StreamItem lost = await Next(old);
+        lost.Data.Span[0].Should().Be(2);
+        lost.Committed.Should().BeGreaterThanOrEqualTo(first.Position.Index);
+
+        Eventually(() => cluster.Leader() is int id && id != 0 && id != leader);
+        await cluster.InvokeOnLeaderAsync(2, 5, 1, durable: true, Publishing(3));
+        using GrainSubscription resumed = await Subscribe(cluster, cluster.Leader(), lost.Position, lost.Committed);
+
+        StreamItem rewind = await Next(resumed), next = await Next(resumed);
+        (rewind.Kind, rewind.Position).Should().Be((StreamItemKind.Rewind, first.Position));
+        (next.Kind, next.Data.Span[0]).Should().Be((StreamItemKind.Event, (byte)3));
+        cluster.Mend(leader);
+    }
+
+    // Ventana de 2: reanudar desde el principio, o antes del ultimo tirado, es Lost (nunca un hueco callado); despues de el, sigue.
+    [Fact]
+    public async Task ResumeOutsideTheWindowIsLost()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions { EventWindow = 2 });
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription live = await Subscribe(cluster, leader);
+        for (byte e = 1; e <= 4; e++) await cluster.InvokeOnLeaderAsync(1, 5, e + 1, durable: true, Publishing(e));
+        var seen = new List<StreamItem>();
+        for (int i = 0; i < 4; i++) seen.Add(await Next(live));
+
+        using GrainSubscription fromStart = await Subscribe(cluster, leader, default(GrainPosition), seen[^1].Committed);
+        (await Next(fromStart)).Kind.Should().Be(StreamItemKind.Lost);
+        using GrainSubscription tooOld = await Subscribe(cluster, leader, seen[0].Position, seen[^1].Committed);
+        (await Next(tooOld)).Kind.Should().Be(StreamItemKind.Lost);
+
+        using GrainSubscription covered = await Subscribe(cluster, leader, seen[1].Position, seen[^1].Committed);
+        (await Next(covered)).Data.Span[0].Should().Be(3);
+        (await Next(covered)).Data.Span[0].Should().Be(4);
+    }
+
+    // Un suscriptor que no lee: tras SubscriberBuffer elementos su suscripcion acaba con Overflow (las escrituras no esperan por el) y
+    // reanuda sin perder nada desde lo ultimo recibido.
+    [Fact]
+    public async Task SlowSubscriberOverflowsAndResumes()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions { SubscriberBuffer = 2 });
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription slow = await Subscribe(cluster, leader);
+        for (byte e = 1; e <= 4; e++) await cluster.InvokeOnLeaderAsync(1, 5, e + 1, durable: true, Publishing(e));
+
+        StreamItem a = await Next(slow), b = await Next(slow), end = await Next(slow);
+        (a.Data.Span[0], b.Data.Span[0], end.Kind).Should().Be(((byte)1, (byte)2, StreamItemKind.Overflow));
+        (await slow.Items.WaitToReadAsync().AsTask().WaitAsync(Wait)).Should().BeFalse();
+
+        using GrainSubscription resumed = await Subscribe(cluster, leader, b.Position, b.Committed);
+        (await Next(resumed)).Data.Span[0].Should().Be(3);
+        (await Next(resumed)).Data.Span[0].Should().Be(4);
+    }
+
+    [Fact]
+    public async Task LeadershipLossEndsSubscriptions()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription subscription = await Subscribe(cluster, leader);
+        (await cluster[leader].HandOffAsync(default).WaitAsync(Wait)).Should().BeTrue();
+
+        StreamItem end = await Next(subscription);
+        end.Kind.Should().Be(StreamItemKind.NotLeader);
+        end.LeaderHint.Should().NotBe(leader);
+        (await subscription.Items.WaitToReadAsync().AsTask().WaitAsync(Wait)).Should().BeFalse();
+    }
 
     // [ReadOnly] (spec 6.12): una lectura linealizable solo la sirve el lider con lease y solo con lo comprometido, nunca con un [Durable]
     // ya ejecutado cuyo commit no llego.

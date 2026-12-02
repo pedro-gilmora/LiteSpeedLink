@@ -7,6 +7,9 @@ using SourceCrafter.LiteSpeedLink.Raft;
 
 namespace SourceCrafter.LiteSpeedLink.Replication;
 
+/// <summary>Eventos de un entry de la clave (spec 6.9): su termino e indice en el log; el ordinal es la posicion en <paramref name="events"/>.</summary>
+public delegate void EventsHook<TKey>(TKey key, long term, long index, ReadOnlySpan<ReadOnlyMemory<byte>> events);
+
 /// <summary>
 /// Maquina de una particion replicada sobre un <see cref="RaftNode"/>: admision con dedup y orden por (cliente, clave), un entry
 /// por clave y Flush, publicacion protegida por el lease y fencing de invocaciones. Determinista y no thread-safe, como RaftNode.
@@ -118,6 +121,12 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// maquina. Sin asignar, se serializa en linea en <see cref="Advance"/> (simulaciones y pruebas deterministas).
     /// </summary>
     public Action<SnapshotJob>? SnapshotOffload { get; init; }
+
+    /// <summary>Eventos de un entry recien propuesto por este lider (tentativos), con su termino e indice; solo entries con eventos.</summary>
+    public EventsHook<TKey>? EventsProposed { get; init; }
+
+    /// <summary>Eventos de un entry recien aplicado (comprometidos), con su termino e indice; solo entries con eventos.</summary>
+    public EventsHook<TKey>? EventsApplied { get; init; }
 
     /// <summary>Instala un snapshot de <see cref="SnapshotOffload"/>; se descarta si un snapshot del lider sustituyo el estado entre medias.</summary>
     public void CompleteSnapshot(SnapshotJob job)
@@ -402,6 +411,9 @@ public sealed class PartitionMachine<TKey, TCodec>
                     break;
                 }
 
+                // Solo con eventos (spec 6.9): los suscriptores del lider los ven ya, antes del commit (tentativos).
+                if (batch.Events.Count > 0) EventsProposed?.Invoke(key, Node.Term, Node.Log.LastIndex, CollectionsMarshal.AsSpan(batch.Events));
+
                 _staged.Remove(key);
                 batch.Reset();
                 _batchPool.Push(batch);
@@ -654,6 +666,7 @@ public sealed class PartitionMachine<TKey, TCodec>
     void ApplyCalls(in KeyEntry<TKey> entry, long term, long index)
     {
         State.Apply(in entry, term, index);
+        if (!entry.Events.IsEmpty) EventsApplied?.Invoke(entry.Key, term, index, entry.Events.Span);
 
         // Solo el lider listo tiene pares: todo lo de terminos anteriores ya estaba aplicado al pasar la lectura por lease.
         if (_pairs.Count == 0)

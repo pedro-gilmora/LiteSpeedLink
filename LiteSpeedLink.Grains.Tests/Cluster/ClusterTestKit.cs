@@ -144,7 +144,8 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
         for (int i = 0; i < Voters.Length; i++)
         {
             Stores[i] = new MemoryRaftStateStore();
-            Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, options ?? new PartitionOptions(), Stores[i], new Outbox(this, i + 1));
+            Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, options ?? new PartitionOptions(), Stores[i], new Outbox(this, i + 1),
+                publishesEvents: true);
             Replicas[i].Faulted += _ => Interlocked.Increment(ref _faults);
         }
 
@@ -166,6 +167,8 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
     public PartitionReplica<TKey, TCodec, CounterState, CounterCodec> this[int id] => Replicas[id - 1];
 
     public void Cut(int id) => Volatile.Write(ref _cut[id], 1);
+
+    public void Mend(int id) => Volatile.Write(ref _cut[id], 0);
 
     bool IsCut(int id) => Volatile.Read(ref _cut[id]) != 0;
 

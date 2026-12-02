@@ -9,4 +9,7 @@ public sealed class GrainUnitOptions
     public int Replicas { get; init; } = 3;
 
     public GrainDurability Durability { get; init; }
+
+    // Del generador: el grain deriva de Grain<TState, TEvent> (spec 6.9). Solo entonces cada llamada lleva su lista de eventos.
+    public bool PublishesEvents { get; init; }
 }
