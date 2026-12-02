@@ -4,6 +4,7 @@ using System.Text;
 
 using FluentAssertions;
 
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Replication;
 
 namespace LiteSpeedLink.Grains.Tests;
@@ -60,6 +61,100 @@ public class PartitionStateTest
             sb.Append(state.TryGetState(key, out ReadOnlyMemory<byte> s) ? $"state{key}={Convert.ToHexString(s.Span)};" : $"state{key}=-;");
         sb.Append($" keys={state.KeyCount} dedup={state.DedupCount}");
         return sb.ToString();
+    }
+
+    static byte[] Bytes(in KeyEntry<long> entry)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        KeyEntryCodec<long, LongCodec>.Write(writer, in entry);
+        return writer.WrittenSpan.ToArray();
+    }
+
+    static List<StreamEvent> After(PartitionState<long, LongCodec> state, long key, long index, int ordinal, out bool covered)
+    {
+        var into = new List<StreamEvent>();
+        covered = state.EventsAfter(key, index, ordinal, into);
+        return into;
+    }
+
+    // Spec 6.9: una unidad sin eventos no paga ni un byte; con eventos cambia la etiqueta y se anaden al final.
+    [Fact]
+    public void EntryWithoutEventsIsByteIdenticalToFormat1()
+    {
+        var plain = new KeyEntry<long>(5, 9, true, new byte[] { 1, 2 }, new[] { Call(1, 1) });
+        byte[] without = Bytes(plain);
+        byte[] with = Bytes(plain with { Events = new ReadOnlyMemory<byte>[] { new byte[] { 7 }, new byte[] { 8, 9 } } });
+
+        without[0].Should().Be(1);
+        with[0].Should().Be(2);
+        with.AsSpan(1, without.Length - 1).SequenceEqual(without.AsSpan(1)).Should().BeTrue();
+        with.AsSpan(without.Length).ToArray().Should().Equal(2, 1, 7, 2, 8, 9);
+    }
+
+    [Fact]
+    public void EventsRoundTripAndKeepOrdinals()
+    {
+        var entry = new KeyEntry<long>(5, 9, false, default, new[] { Call(1, 1) })
+            { Events = new ReadOnlyMemory<byte>[] { new byte[] { 7 }, Array.Empty<byte>(), new byte[] { 8, 9 } } };
+        KeyEntry<long> back = KeyEntryCodec<long, LongCodec>.Read(Bytes(entry));
+        back.Events.ToArray().Select(e => e.ToArray()).Should().BeEquivalentTo(new[] { new byte[] { 7 }, Array.Empty<byte>(), new byte[] { 8, 9 } },
+            o => o.WithStrictOrdering());
+
+        var state = new PartitionState<long, LongCodec>(Options);
+        state.Apply(in back, term: 3, index: 40);
+        After(state, 9, 0, 0, out bool covered).Select(e => e.Position).Should().Equal(
+            new GrainPosition(3, 40, 0), new GrainPosition(3, 40, 1), new GrainPosition(3, 40, 2));
+        covered.Should().BeTrue();
+        After(state, 9, 40, 0, out _).Select(e => e.Position.Ordinal).Should().Equal(1, 2);
+        After(state, 8, 0, 0, out covered).Should().BeEmpty();
+        covered.Should().BeTrue();
+        state.TryGetEventTerm(9, 40, out long term).Should().BeTrue();
+        term.Should().Be(3);
+    }
+
+    // Ventana de 3: tirado el mas viejo, reanudar antes de el es Lost; justo en el, o despues, sigue.
+    [Fact]
+    public void WindowKeepsTheLastEventWindowEventsPerKey()
+    {
+        var state = new PartitionState<long, LongCodec>(new PartitionOptions { EventWindow = 3 });
+        for (long index = 1; index <= 5; index++)
+            state.Apply(new KeyEntry<long>(index, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new[] { (byte)index } } },
+                term: 1, index: index);
+
+        After(state, 9, 1, 0, out bool covered).Should().BeEmpty();
+        covered.Should().BeFalse("event 2 was dropped");
+        After(state, 9, 2, 0, out covered).Select(e => e.Data.Span[0]).Should().Equal(3, 4, 5);
+        covered.Should().BeTrue();
+    }
+
+    [Fact]
+    public void SnapshotFormat3CarriesWindowsAndFormat2StillReads()
+    {
+        var options = new PartitionOptions { EventWindow = 2 };
+        var state = new PartitionState<long, LongCodec>(options);
+        state.Apply(Entry(1, 9, Call(1, 1)), term: 1, index: 1);
+        var plain = new ArrayBufferWriter<byte>();
+        state.WriteSnapshot(plain);
+        plain.WrittenSpan[0].Should().Be(2, "no events, the format before streams");
+
+        for (long index = 2; index <= 4; index++)
+            state.Apply(new KeyEntry<long>(index, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new[] { (byte)index } } },
+                term: 2, index: index);
+        var withEvents = new ArrayBufferWriter<byte>();
+        state.WriteSnapshot(withEvents);
+        withEvents.WrittenSpan[0].Should().Be(3);
+        var captured = new ArrayBufferWriter<byte>();
+        state.Capture().Write(captured);
+        captured.WrittenSpan.SequenceEqual(withEvents.WrittenSpan).Should().BeTrue();
+
+        var restored = PartitionState<long, LongCodec>.ReadSnapshot(withEvents.WrittenMemory, options);
+        After(restored, 9, 2, 0, out bool covered).Select(e => (e.Position, e.Data.Span[0])).Should().Equal(
+            (new GrainPosition(2, 3, 0), (byte)3), (new GrainPosition(2, 4, 0), (byte)4));
+        covered.Should().BeTrue();
+        After(restored, 9, 1, 0, out covered).Should().BeEmpty();
+        covered.Should().BeFalse("the dropped position survives the snapshot");
+
+        PartitionState<long, LongCodec>.ReadSnapshot(plain.WrittenMemory, options).TryGetEventTerm(9, 2, out _).Should().BeFalse();
     }
 
     [Fact]

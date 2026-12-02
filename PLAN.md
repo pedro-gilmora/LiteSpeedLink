@@ -1527,6 +1527,8 @@ Decision superada: el complemento ya no se apoya solo en puntos publicos; se enc
       - Medido: 6 rondas por build en orden alterno, medianas dentro de +-2 %, mismos bytes. Artefactos: `files/bench-snap/`.
     - **P3d. Streams con `Rewind`** (plan `docs/superpowers/plans/2026-12-02-lsl-grains-p3d-streams.md`; spec 6.9):
       - P3d.1: `Grain<TState>` (clase base) sustituye a `IGrainState<TState>`; `Grain<TState, TEvent>` con `Publish`. Medido con Docker y WSL parados (con ellos, un A/A da +-4 %): todas las filas dentro de +-2 % (Input_x100 -3,7 %), 20-80 B menos por llamada (los grains ya no crean un estado que se sobrescribe).
+      - P3d.2: codec de eventos generado: union de C# 15 como `[caso][caso]`, `[MemoryPackUnion]` abstracto o `closed` por `WriteValue` (`WritePackable` no compila con ellos). LSLGR032 (info) para casos valor. Un diagnostico que no es error ya no invalida la unidad.
+      - P3d.3: eventos en el entry (formato 2 del entry solo con eventos; sin ellos, los mismos bytes) y ventana replicada por clave (`EventWindow` 256, la posicion del ultimo tirado niega reanudaciones anteriores); snapshot formato 3 solo con ventanas. Medido: ninguna fila peor, mismos bytes.
 - Descartados, con motivo:
   - Membresia dinamica, directorio de grains y rebalanceo: descubrimiento dinamico, contra las reglas del proyecto.
   - Actualizaciones con versiones mixtas de contrato: exige negociar versiones, contra las reglas. Anadir operaciones ya es compatible (el id de operacion es un hash de su nombre); cambiar firmas no.

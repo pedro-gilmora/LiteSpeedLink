@@ -77,8 +77,8 @@ public sealed class PartitionTestCluster
     public Admission Admit(int id, ulong client, long key, long seq, long ack = 0, bool durable = false) =>
         this[id].Admit(new CallRequest<long>(client, key, seq, ack, durable), Now(id));
 
-    public bool Record(int id, long ticket, byte[]? state = null, byte[]? result = null, bool failed = false) =>
-        this[id].Record(ticket, state is not null, state, result, failed, Now(id));
+    public bool Record(int id, long ticket, byte[]? state = null, byte[]? result = null, bool failed = false, byte[][]? events = null) =>
+        this[id].Record(ticket, state is not null, state, result, failed, Now(id), events is null ? default : events.Select(e => (ReadOnlyMemory<byte>)e).ToArray());
 
     // Flush de la maquina y drenaje del nodo: el entry viaja y, con mayoria, se compromete y aplica.
     public void Flush(int id)

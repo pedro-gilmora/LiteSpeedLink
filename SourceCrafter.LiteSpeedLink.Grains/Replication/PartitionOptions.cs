@@ -24,4 +24,12 @@ public sealed class PartitionOptions
     // Resultados guardados por (cliente, clave) (durables y fallos sin ack): pasado el tope se tira el mas viejo, y su repeticion
     // responde Expired (spec §8). Igual en todas las replicas: se aplica en el log.
     public int MaxStoredOutcomes { get; init; } = 1024;
+
+    // Eventos comprometidos que cada clave recuerda para reanudar suscripciones (spec 6.9). Igual en todas las replicas: se aplica en el
+    // log. Una reanudacion anterior al mas viejo responde Lost.
+    public int EventWindow { get; init; } = 256;
+
+    // Elementos en cola por suscripcion antes de cortarla con Overflow (el cliente reanuda desde su ultima posicion): un suscriptor
+    // lento nunca frena la particion.
+    public int SubscriberBuffer { get; init; } = 1024;
 }

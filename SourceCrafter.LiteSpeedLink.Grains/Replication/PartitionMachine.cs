@@ -289,24 +289,27 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// Graba el resultado de una admision Execute. Devuelve false si el ticket ya se cerro: su termino de inicio dejo de ser el actual
     /// (ya publico NotLeader/Electing) o expiro.
     /// </summary>
-    public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now) =>
-        Record(ticket, hasState ? StateMode.Bytes : StateMode.None, newState, result, failed, now);
+    public bool Record(long ticket, bool hasState, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now,
+        ReadOnlySpan<ReadOnlyMemory<byte>> events = default) =>
+        Record(ticket, hasState ? StateMode.Bytes : StateMode.None, newState, result, failed, now, events);
 
     /// <summary>
     /// Como el Record explicito, pero el estado de la clave cambio y se serializa con la fuente en el Flush, una vez por clave y lote.
-    /// En una misma clave y lote, entre las dos formas gana la ultima llamada con estado.
+    /// En una misma clave y lote, entre las dos formas gana la ultima llamada con estado. <paramref name="events"/>: los publicados por la
+    /// llamada, en orden (tambien si fallo: sus mutaciones quedan, spec 6.1); van en el entry de la clave tras los de las llamadas previas.
     /// </summary>
-    public bool Record(long ticket, ReadOnlyMemory<byte> result, bool failed, long now)
+    public bool Record(long ticket, ReadOnlyMemory<byte> result, bool failed, long now, ReadOnlySpan<ReadOnlyMemory<byte>> events = default)
     {
         if (_stateSource is null)
         {
             throw new InvalidOperationException("This machine has no state source.");
         }
 
-        return Record(ticket, StateMode.Source, default, result, failed, now);
+        return Record(ticket, StateMode.Source, default, result, failed, now, events);
     }
 
-    bool Record(long ticket, StateMode mode, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now)
+    bool Record(long ticket, StateMode mode, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now,
+        ReadOnlySpan<ReadOnlyMemory<byte>> events)
     {
         SyncLeadership();
         if (!_tickets.TryGetValue(ticket, out Ticket t))
@@ -337,6 +340,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         batch!.Calls.Add(new CallRecord(t.ClientId, t.Seq, t.ClientAck, t.Durable, failed, t.Durable || failed ? result : default));
+        foreach (ReadOnlyMemory<byte> e in events) batch.Events.Add(e);
 
         ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, (t.ClientId, t.Key));
         pair.Tentative = t.Seq;
@@ -390,7 +394,8 @@ public sealed class PartitionMachine<TKey, TCodec>
                 }
 
                 _writer.ResetWrittenCount();
-                KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls));
+                KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
+                    CollectionsMarshal.AsSpan(batch.Events));
                 if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
                 {
                     _pushedBack = true;
@@ -433,7 +438,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             if (entry.Kind == RaftEntryKind.Normal)
             {
-                Apply(entry.Data);
+                Apply(entry.Data, entry.Term, entry.Index);
             }
 
             _applied = entry.Index;
@@ -632,12 +637,12 @@ public sealed class PartitionMachine<TKey, TCodec>
         _held.Clear();
     }
 
-    void Apply(ReadOnlyMemory<byte> data)
+    void Apply(ReadOnlyMemory<byte> data, long term, long index)
     {
         KeyEntry<TKey> entry = KeyEntryCodec<TKey, TCodec>.Read(data, ref _callScratch);
         try
         {
-            ApplyCalls(in entry);
+            ApplyCalls(in entry, term, index);
         }
         finally
         {
@@ -646,9 +651,9 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
     }
 
-    void ApplyCalls(in KeyEntry<TKey> entry)
+    void ApplyCalls(in KeyEntry<TKey> entry, long term, long index)
     {
-        State.Apply(in entry);
+        State.Apply(in entry, term, index);
 
         // Solo el lider listo tiene pares: todo lo de terminos anteriores ya estaba aplicado al pasar la lectura por lease.
         if (_pairs.Count == 0)
@@ -850,6 +855,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         public bool Serialize;
         public ReadOnlyMemory<byte> State;
         public readonly List<CallRecord> Calls = new();
+        public readonly List<ReadOnlyMemory<byte>> Events = new();
 
         public void Reset()
         {
@@ -857,6 +863,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             Serialize = false;
             State = default;
             Calls.Clear();
+            Events.Clear();
         }
     }
 }

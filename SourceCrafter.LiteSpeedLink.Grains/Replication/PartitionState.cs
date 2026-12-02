@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 
 namespace SourceCrafter.LiteSpeedLink.Replication;
 
@@ -8,14 +9,18 @@ public sealed class PartitionState<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
 {
-    // 2: DroppedThrough por registro (tope de resultados guardados).
+    // 2: DroppedThrough por registro (tope de resultados guardados). 3: ademas las ventanas de eventos (spec 6.9); sin eventos se sigue
+    // escribiendo 2, con los mismos bytes.
     const byte FormatTag = 2;
+    const byte FormatWithEvents = 3;
 
     readonly long _retentionMs;
     readonly long _sweepIntervalMs;
     readonly int _maxOutcomes;
+    readonly int _eventWindow;
     readonly Dictionary<TKey, ReadOnlyMemory<byte>> _states = new();
     readonly Dictionary<(ulong ClientId, TKey Key), DedupRecord> _dedup = new();
+    readonly Dictionary<TKey, EventWindow> _events = new();
 
     // Tiempo de entrada del ultimo barrido de expiracion; el siguiente toca cuando el log avanza otro intervalo.
     long _lastSweep;
@@ -26,6 +31,8 @@ public sealed class PartitionState<TKey, TCodec>
         _sweepIntervalMs = options.DedupRetentionMs / 4;
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxStoredOutcomes, 1);
         _maxOutcomes = options.MaxStoredOutcomes;
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.EventWindow, 1);
+        _eventWindow = options.EventWindow;
     }
 
     public int KeyCount => _states.Count;
@@ -35,11 +42,20 @@ public sealed class PartitionState<TKey, TCodec>
     // Marca de tiempo maxima de las entradas aplicadas; el lider la usa para rebasar sus sellos.
     public long LastTimestamp { get; private set; }
 
-    // Lanzar desde Apply es fatal para el nodo: el estado puede quedar aplicado a medias.
-    public void Apply(in KeyEntry<TKey> entry)
+    // Lanzar desde Apply es fatal para el nodo: el estado puede quedar aplicado a medias. Term e index son los del entry del log: la
+    // posicion de sus eventos.
+    public void Apply(in KeyEntry<TKey> entry, long term = 0, long index = 0)
     {
         if (entry.HasState) _states[entry.Key] = entry.State;
         if (entry.Timestamp > LastTimestamp) LastTimestamp = entry.Timestamp;
+
+        ReadOnlySpan<ReadOnlyMemory<byte>> events = entry.Events.Span;
+        if (!events.IsEmpty)
+        {
+            ref EventWindow? window = ref CollectionsMarshal.GetValueRefOrAddDefault(_events, entry.Key, out _);
+            window ??= new EventWindow();
+            for (int i = 0; i < events.Length; i++) window.Add(new StreamEvent(new GrainPosition(term, index, i), events[i]), _eventWindow);
+        }
 
         foreach (CallRecord call in entry.Calls.Span)
         {
@@ -123,6 +139,38 @@ public sealed class PartitionState<TKey, TCodec>
     public bool TryGetState(TKey key, out ReadOnlyMemory<byte> state) => _states.TryGetValue(key, out state);
 
     /// <summary>
+    /// Eventos comprometidos de la clave posteriores a (<paramref name="index"/>, <paramref name="ordinal"/>), en orden, a
+    /// <paramref name="into"/>. False si la ventana ya tiro alguno de ellos (el suscriptor perdio eventos: Lost, nunca un hueco callado).
+    /// </summary>
+    public bool EventsAfter(TKey key, long index, int ordinal, List<StreamEvent> into)
+    {
+        if (!_events.TryGetValue(key, out EventWindow? window)) return true;
+        if (window.HasDropped && Compare(window.DroppedThrough, index, ordinal) > 0) return false;
+
+        for (int i = 0; i < window.Count; i++)
+            if (Compare(window[i].Position, index, ordinal) > 0) into.Add(window[i]);
+        return true;
+    }
+
+    /// <summary>Termino del entry <paramref name="index"/> si la ventana de la clave guarda un evento suyo (para decidir un Rewind sin log).</summary>
+    public bool TryGetEventTerm(TKey key, long index, out long term)
+    {
+        if (_events.TryGetValue(key, out EventWindow? window))
+            for (int i = 0; i < window.Count; i++)
+                if (window[i].Position.Index == index)
+                {
+                    term = window[i].Position.Term;
+                    return true;
+                }
+
+        term = 0;
+        return false;
+    }
+
+    // Orden de posiciones dentro de un log: indice y ordinal (el termino no ordena).
+    static int Compare(GrainPosition p, long index, int ordinal) => p.Index != index ? p.Index.CompareTo(index) : p.Ordinal.CompareTo(ordinal);
+
+    /// <summary>
     /// El resultado guardado de <paramref name="seq"/> pudo tirarse por <see cref="PartitionOptions.MaxStoredOutcomes"/>: su repeticion
     /// sin resultado responde Expired (aunque fuera un input con Ok, que no guardaba nada; no se distinguen).
     /// </summary>
@@ -133,7 +181,7 @@ public sealed class PartitionState<TKey, TCodec>
     // compara byte a byte.
     public void WriteSnapshot(IBufferWriter<byte> writer)
     {
-        Varint.WriteByte(writer, FormatTag);
+        Varint.WriteByte(writer, _events.Count == 0 ? FormatTag : FormatWithEvents);
         Varint.Write(writer, (ulong)_lastSweep);
         Varint.Write(writer, (ulong)LastTimestamp);
 
@@ -160,10 +208,44 @@ public sealed class PartitionState<TKey, TCodec>
                 Varint.WriteBytes(writer, outcome.Result.Span);
             }
         }
+
+        if (_events.Count == 0) return;
+        Varint.Write(writer, (ulong)_events.Count);
+        foreach (var (key, window) in _events) WriteWindow(writer, key, window);
+    }
+
+    // [clave][0 | 1 termino indice ordinal de lo tirado][n]{[termino][indice][ordinal][bytes]}
+    internal static void WriteWindow(IBufferWriter<byte> writer, TKey key, EventWindow window)
+    {
+        TCodec.Write(writer, key);
+        Varint.WriteByte(writer, window.HasDropped ? (byte)1 : (byte)0);
+        if (window.HasDropped) WritePosition(writer, window.DroppedThrough);
+        Varint.Write(writer, (ulong)window.Count);
+        for (int i = 0; i < window.Count; i++)
+        {
+            WritePosition(writer, window[i].Position);
+            Varint.WriteBytes(writer, window[i].Data.Span);
+        }
+    }
+
+    static void WritePosition(IBufferWriter<byte> writer, GrainPosition p)
+    {
+        Varint.Write(writer, (ulong)p.Term);
+        Varint.Write(writer, (ulong)p.Index);
+        Varint.Write(writer, (ulong)p.Ordinal);
+    }
+
+    static GrainPosition ReadPosition(ref ReadOnlySpan<byte> source)
+    {
+        long term = (long)Varint.Read(ref source);
+        long index = (long)Varint.Read(ref source);
+        ulong ordinal = Varint.Read(ref source);
+        if (term < 0 || index < 0 || ordinal > int.MaxValue) throw new InvalidDataException("Posicion de evento invalida.");
+        return new GrainPosition(term, index, (int)ordinal);
     }
 
     /// <summary>
-    /// Copia de referencias del estado en este punto (O(claves + registros de dedup), sin copiar bytes: los estados y resultados son
+    /// Copia de referencias del estado en este punto (O(claves + registros de dedup + eventos), sin copiar bytes: los estados y resultados son
     /// memoria inmutable que viene del log). Se puede serializar en otro hilo mientras esta particion sigue aplicando.
     /// </summary>
     public PartitionSnapshotView<TKey, TCodec> Capture()
@@ -177,16 +259,23 @@ public sealed class PartitionState<TKey, TCodec>
         foreach (var (id, rec) in _dedup)
             dedup[i++] = new(id.ClientId, id.Key, rec.Applied, rec.LastTouched, rec.DroppedThrough, [.. rec.Outcomes]);
 
-        return new PartitionSnapshotView<TKey, TCodec>(_lastSweep, LastTimestamp, states, dedup);
+        var windows = new KeyValuePair<TKey, EventWindow>[_events.Count];
+        i = 0;
+        foreach (var (key, window) in _events) windows[i++] = new(key, window.Clone());
+
+        return new PartitionSnapshotView<TKey, TCodec>(_lastSweep, LastTimestamp, states, dedup, windows);
     }
 
     internal const byte SnapshotFormat = FormatTag;
+
+    internal const byte SnapshotFormatWithEvents = FormatWithEvents;
 
     public static PartitionState<TKey, TCodec> ReadSnapshot(ReadOnlyMemory<byte> data, PartitionOptions options)
     {
         var state = new PartitionState<TKey, TCodec>(options);
         ReadOnlySpan<byte> source = data.Span;
-        if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de snapshot desconocido.");
+        byte format = Varint.ReadByte(ref source);
+        if (format is not (FormatTag or FormatWithEvents)) throw new InvalidDataException("Formato de snapshot desconocido.");
         state._lastSweep = (long)Varint.Read(ref source);
         state.LastTimestamp = (long)Varint.Read(ref source);
 
@@ -220,6 +309,24 @@ public sealed class PartitionState<TKey, TCodec>
             state._dedup[(clientId, key)] = rec;
         }
 
+        int windowCount = format == FormatWithEvents ? Varint.ReadCount(ref source) : 0;
+        for (int i = 0; i < windowCount; i++)
+        {
+            TKey key = TCodec.Read(ref source);
+            byte droppedByte = Varint.ReadByte(ref source);
+            if (droppedByte > 1) throw new InvalidDataException("Byte de eventos tirados invalido en el snapshot.");
+            var window = new EventWindow();
+            if (droppedByte == 1) window.Drop(ReadPosition(ref source));
+            int eventCount = Varint.ReadCount(ref source);
+            for (int j = 0; j < eventCount; j++)
+            {
+                GrainPosition position = ReadPosition(ref source);
+                window.Add(new StreamEvent(position, Varint.ReadBytes(ref source).ToArray()), state._eventWindow);
+            }
+
+            state._events[key] = window;
+        }
+
         if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras el snapshot.");
         return state;
     }
@@ -232,6 +339,57 @@ public sealed class PartitionState<TKey, TCodec>
         // Mayor seq cuyo resultado se tiro por el tope (0 = ninguno).
         public long DroppedThrough { get; set; }
         public List<(long Seq, bool Failed, ReadOnlyMemory<byte> Result)> Outcomes { get; } = new();
+    }
+}
+
+/// <summary>Evento comprometido de una clave en su posicion del log (spec 6.9).</summary>
+public readonly record struct StreamEvent(GrainPosition Position, ReadOnlyMemory<byte> Data);
+
+/// <summary>
+/// Ultimos eventos comprometidos de una clave (como mucho <see cref="PartitionOptions.EventWindow"/>), en orden; recuerda la posicion del
+/// ultimo tirado para negar una reanudacion anterior. Anillo propio: crece hasta el tope y luego sobrescribe el mas viejo.
+/// </summary>
+public sealed class EventWindow
+{
+    StreamEvent[] _ring = [];
+    int _start;
+
+    public int Count { get; private set; }
+
+    public bool HasDropped { get; private set; }
+
+    public GrainPosition DroppedThrough { get; private set; }
+
+    public StreamEvent this[int i] => _ring[(_start + i) % _ring.Length];
+
+    public void Add(StreamEvent e, int capacity)
+    {
+        if (Count == capacity)
+        {
+            Drop(this[0].Position);
+            _ring[_start] = e;
+            _start = (_start + 1) % _ring.Length;
+            return;
+        }
+
+        if (Count == _ring.Length)
+        {
+            var grown = new StreamEvent[Math.Min(Math.Max(4, 2 * _ring.Length), capacity)];
+            for (int i = 0; i < Count; i++) grown[i] = this[i];
+            (_ring, _start) = (grown, 0);
+        }
+
+        _ring[(_start + Count) % _ring.Length] = e;
+        Count++;
+    }
+
+    internal void Drop(GrainPosition position) => (HasDropped, DroppedThrough) = (true, position);
+
+    internal EventWindow Clone()
+    {
+        var copy = new EventWindow { HasDropped = HasDropped, DroppedThrough = DroppedThrough, Count = Count, _ring = new StreamEvent[Count] };
+        for (int i = 0; i < Count; i++) copy._ring[i] = this[i];
+        return copy;
     }
 }
 
@@ -250,13 +408,15 @@ public sealed class PartitionSnapshotView<TKey, TCodec>
     readonly long _lastTimestamp;
     readonly KeyValuePair<TKey, ReadOnlyMemory<byte>>[] _states;
     readonly Dedup[] _dedup;
+    readonly KeyValuePair<TKey, EventWindow>[] _windows;
 
-    internal PartitionSnapshotView(long lastSweep, long lastTimestamp, KeyValuePair<TKey, ReadOnlyMemory<byte>>[] states, Dedup[] dedup)
-        => (_lastSweep, _lastTimestamp, _states, _dedup) = (lastSweep, lastTimestamp, states, dedup);
+    internal PartitionSnapshotView(long lastSweep, long lastTimestamp, KeyValuePair<TKey, ReadOnlyMemory<byte>>[] states, Dedup[] dedup,
+        KeyValuePair<TKey, EventWindow>[] windows)
+        => (_lastSweep, _lastTimestamp, _states, _dedup, _windows) = (lastSweep, lastTimestamp, states, dedup, windows);
 
     public void Write(IBufferWriter<byte> writer)
     {
-        Varint.WriteByte(writer, PartitionState<TKey, TCodec>.SnapshotFormat);
+        Varint.WriteByte(writer, _windows.Length == 0 ? PartitionState<TKey, TCodec>.SnapshotFormat : PartitionState<TKey, TCodec>.SnapshotFormatWithEvents);
         Varint.Write(writer, (ulong)_lastSweep);
         Varint.Write(writer, (ulong)_lastTimestamp);
 
@@ -283,5 +443,9 @@ public sealed class PartitionSnapshotView<TKey, TCodec>
                 Varint.WriteBytes(writer, outcome.Result.Span);
             }
         }
+
+        if (_windows.Length == 0) return;
+        Varint.Write(writer, (ulong)_windows.Length);
+        foreach (var (key, window) in _windows) PartitionState<TKey, TCodec>.WriteWindow(writer, key, window);
     }
 }

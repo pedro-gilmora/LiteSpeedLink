@@ -6,21 +6,28 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 // Flags en el byte de formato: bit 0 durable, bit 1 fallido. Result solo viaja si Durable || Failed.
 public readonly record struct CallRecord(ulong ClientId, long Seq, long ClientAck, bool Durable, bool Failed, ReadOnlyMemory<byte> Result);
 
-public readonly record struct KeyEntry<TKey>(long Timestamp, TKey Key, bool HasState, ReadOnlyMemory<byte> State, ReadOnlyMemory<CallRecord> Calls);
+public readonly record struct KeyEntry<TKey>(long Timestamp, TKey Key, bool HasState, ReadOnlyMemory<byte> State, ReadOnlyMemory<CallRecord> Calls)
+{
+    /// <summary>Eventos publicados por las llamadas del entry, en orden (spec 6.9); su numero es el ordinal de la posicion.</summary>
+    public ReadOnlyMemory<ReadOnlyMemory<byte>> Events { get; init; }
+}
 
 public static class KeyEntryCodec<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
 {
+    // 1: sin eventos (los bytes de siempre: una unidad sin eventos no paga nada). 2: con eventos tras las llamadas.
     const byte FormatTag = 1;
+    const byte FormatWithEvents = 2;
 
     public static void Write(IBufferWriter<byte> writer, in KeyEntry<TKey> entry)
-        => Write(writer, entry.Timestamp, entry.Key, entry.HasState, entry.State, entry.Calls.Span);
+        => Write(writer, entry.Timestamp, entry.Key, entry.HasState, entry.State, entry.Calls.Span, entry.Events.Span);
 
     // Sin KeyEntry: el lider escribe las llamadas del lote desde su lista, sin copiarlas a un array.
-    public static void Write(IBufferWriter<byte> writer, long timestamp, TKey key, bool hasState, ReadOnlyMemory<byte> state, ReadOnlySpan<CallRecord> calls)
+    public static void Write(IBufferWriter<byte> writer, long timestamp, TKey key, bool hasState, ReadOnlyMemory<byte> state, ReadOnlySpan<CallRecord> calls,
+        ReadOnlySpan<ReadOnlyMemory<byte>> events = default)
     {
-        Varint.WriteByte(writer, FormatTag);
+        Varint.WriteByte(writer, events.IsEmpty ? FormatTag : FormatWithEvents);
         Varint.Write(writer, (ulong)timestamp);
         TCodec.Write(writer, key);
         Varint.WriteByte(writer, hasState ? (byte)1 : (byte)0);
@@ -38,6 +45,10 @@ public static class KeyEntryCodec<TKey, TCodec>
             Varint.WriteByte(writer, (byte)((call.Durable ? 1 : 0) | (call.Failed ? 2 : 0)));
             if (call.Durable || call.Failed) Varint.WriteBytes(writer, call.Result.Span);
         }
+
+        if (events.IsEmpty) return;
+        Varint.Write(writer, (ulong)events.Length);
+        foreach (ReadOnlyMemory<byte> e in events) Varint.WriteBytes(writer, e.Span);
     }
 
     public static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data)
@@ -55,7 +66,8 @@ public static class KeyEntryCodec<TKey, TCodec>
     static KeyEntry<TKey> Read(ReadOnlyMemory<byte> data, ref CallRecord[]? scratch, bool exact)
     {
         ReadOnlySpan<byte> source = data.Span;
-        if (Varint.ReadByte(ref source) != FormatTag) throw new InvalidDataException("Formato de entrada desconocido.");
+        byte format = Varint.ReadByte(ref source);
+        if (format is not (FormatTag or FormatWithEvents)) throw new InvalidDataException("Formato de entrada desconocido.");
 
         long timestamp = (long)Varint.Read(ref source);
         TKey key = TCodec.Read(ref source);
@@ -87,8 +99,45 @@ public static class KeyEntryCodec<TKey, TCodec>
             calls[i] = new CallRecord(clientId, seq, clientAck, durable, failed, result);
         }
 
+        ReadOnlyMemory<ReadOnlyMemory<byte>> events = format == FormatWithEvents ? ReadEvents(data, ref source) : default;
         if (!source.IsEmpty) throw new InvalidDataException("Bytes sobrantes tras la entrada.");
-        return new KeyEntry<TKey>(timestamp, key, hasState, state, calls.AsMemory(0, count));
+        return new KeyEntry<TKey>(timestamp, key, hasState, state, calls.AsMemory(0, count)) { Events = events };
+    }
+
+    // Los eventos se retienen como un solo bloque (apuntado o copiado una vez, como Keep) y cada uno es un trozo: sin un array por evento.
+    static ReadOnlyMemory<ReadOnlyMemory<byte>> ReadEvents(ReadOnlyMemory<byte> data, ref ReadOnlySpan<byte> source)
+    {
+        int count = Varint.ReadCount(ref source);
+        if (count == 0) throw new InvalidDataException("Entrada con eventos sin eventos.");
+
+        int start = data.Length - source.Length;
+        ReadOnlySpan<byte> scan = source;
+        for (int i = 0; i < count; i++) Varint.ReadBytes(ref scan);
+        int length = source.Length - scan.Length;
+        ReadOnlyMemory<byte> block = KeepBlock(data, start, length);
+        source = scan;
+
+        var events = new ReadOnlyMemory<byte>[count];
+        ReadOnlySpan<byte> walk = block.Span;
+        for (int i = 0; i < count; i++)
+        {
+            ReadOnlySpan<byte> value = Varint.ReadBytes(ref walk);
+            int offset = block.Length - walk.Length - value.Length;
+            events[i] = block.Slice(offset, value.Length);
+        }
+
+        return events;
+    }
+
+    static ReadOnlyMemory<byte> KeepBlock(ReadOnlyMemory<byte> data, int start, int length)
+    {
+        if (MemoryMarshal.TryGetArray(data, out ArraySegment<byte> segment) && segment.Offset == 0 && segment.Count == segment.Array!.Length
+            && data.Length <= 2 * length + 64)
+        {
+            return data.Slice(start, length);
+        }
+
+        return data.Slice(start, length).ToArray();
     }
 
     // El estado y los resultados aplicados viven mas que el entry. Si el entry es un array propio (el del lider, o el de un seguidor que

@@ -165,6 +165,27 @@ public class PartitionMachineTest
         admission.RetryAfterMs.Should().Be(heartbeat);
     }
 
+    // Spec 6.9: los eventos de una llamada que fallo se quedan con sus mutaciones (spec 6.1), en el mismo entry, en todas las replicas;
+    // en orden de llamadas dentro del lote.
+    [Fact]
+    public void EventsOfAFailedHandlerAreKept()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: [1], events: [[0xA1]]).Should().BeTrue();
+        c.Record(l, c.Admit(l, 2, 1, 1).Ticket, state: [2], result: [0xEE], failed: true, events: [[0xB1], [0xB2]]).Should().BeTrue();
+        c.Flush(l);
+        c.Run(200);
+
+        foreach (var node in c.Raft.Nodes)
+        {
+            var events = new List<StreamEvent>();
+            c[node.Id].State.EventsAfter(1, 0, 0, events).Should().BeTrue();
+            events.Select(e => (e.Position.Ordinal, e.Data.Span[0])).Should().Equal((0, (byte)0xA1), (1, (byte)0xB1), (2, (byte)0xB2));
+            events.Select(e => e.Position.Index).Distinct().Should().ContainSingle();
+        }
+    }
+
     [Fact]
     public void FailedInputPublishesAfterCommit()
     {
