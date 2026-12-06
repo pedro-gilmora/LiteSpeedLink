@@ -48,7 +48,7 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
         if (File.Exists(_path)) Replay(File.ReadAllBytes(_path));
         Compact();
         _log = new RaftLogFiles(_path + ".log", logFlushMs, logSegmentBytes);
-        _file = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.None, bufferSize: 0);
+        _file = RetryShared(() => new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.None, bufferSize: 0));
     }
 
     // Flushes que han escrito datos (los commits sin nada staged no cuentan).
@@ -460,14 +460,39 @@ public sealed partial class FileRaftStateStore
     {
         if (OperatingSystem.IsWindows())
         {
-            if (!MoveFileExW(source, destination, MoveFileReplaceExisting | MoveFileWriteThrough))
-                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            RetryShared(() =>
+            {
+                if (!MoveFileExW(source, destination, MoveFileReplaceExisting | MoveFileWriteThrough))
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
+                return true;
+            });
             return;
         }
 
         File.Move(source, destination, overwrite: true);
         SyncDirectory(Path.GetDirectoryName(destination)!);
     }
+
+    // Windows: un antivirus, el indexador o una copia de seguridad abren un archivo recien escrito o cerrado unos milisegundos (uso compartido o
+    // acceso denegado). Se reintenta hasta ~1 s; despues el error sale (un permiso de verdad o un archivo de otro proceso).
+    // ponytail: espera fija y creciente con Thread.Sleep: solo al abrir el almacen y al rotar snapshots, nunca por llamada.
+    internal static T RetryShared<T>(Func<T> action)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return action();
+            }
+            catch (Exception ex) when (attempt < 20 && OperatingSystem.IsWindows() && IsTransientShare(ex))
+            {
+                Thread.Sleep(Math.Min(10 * attempt, 100));
+            }
+        }
+    }
+
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    static bool IsTransientShare(Exception ex) => (ex is Win32Exception w ? w.NativeErrorCode : ex is IOException or UnauthorizedAccessException ? ex.HResult & 0xFFFF : 0) is 5 or 32 or 33;
 
     internal static void SyncDirectory(string directory)
     {

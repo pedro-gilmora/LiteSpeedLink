@@ -1,8 +1,11 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 using FluentAssertions;
 
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Replication;
 
@@ -42,6 +45,191 @@ public class GrainRouterTest
     }
 
     static double Ms(long from, long to) => Stopwatch.GetElapsedTime(from, to).TotalMilliseconds;
+
+    [Fact]
+    public async Task SubscriptionResumesOnLeaderHintWithLastDeliveredEvent()
+    {
+        var connector = new StreamConnector();
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(1);
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(2);
+        connector.Sent.Should().Equal(
+            (Ranks[0], (GrainPosition?)null, 0L, (GrainPosition?)null),
+            (Ranks[1], new GrainPosition(2, 5, 0), 4L, new GrainPosition(2, 4, int.MaxValue)));
+    }
+
+    [Fact]
+    public async Task SubscriptionMovesOnWhenFormerLeaderHasNoHint()
+    {
+        var connector = new StreamConnector(withHint: false);
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(1);
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(2);
+        connector.Sent[1].Host.Should().Be(Ranks[1]);
+    }
+
+    [Fact]
+    public async Task SubscriptionResumesFromAdmissionBeforeItsFirstEvent()
+    {
+        var connector = new StreamConnector(disconnectBeforeEvent: true);
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(2);
+        connector.Sent[1].Host.Should().NotBe(Ranks[0]);
+        connector.Sent[1].After.Should().BeNull();
+        connector.Sent[1].Committed.Should().Be(4);
+        connector.Sent[1].Start.Should().Be(new GrainPosition(2, 4, int.MaxValue));
+    }
+
+    [Fact]
+    public async Task SubscriptionDoesNotCacheALeaderUntilAdmission()
+    {
+        var connector = new RedirectingStreamConnector();
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+        Task<bool> next = stream.MoveNextAsync().AsTask();
+        try
+        {
+            await connector.Redirected.Task.WaitAsync(limit.Token);
+            router.CachedLeader(0).Should().Be(-1);
+        }
+        finally
+        {
+            limit.Cancel();
+            try { await next; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task SubscriptionResumesAfterLocalBufferOverflow()
+    {
+        var connector = new StreamConnector(overflow: true);
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(1);
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(2);
+        connector.Sent[1].Should().Be((Ranks[0], new GrainPosition(2, 5, 0), 4L, new GrainPosition(2, 4, int.MaxValue)));
+    }
+
+    [Fact]
+    public async Task SubscriptionReportsLostWhenReplayWindowIsGone()
+    {
+        var connector = new StreamConnector(lost: true);
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        await FluentActions.Awaiting(() => stream.MoveNextAsync().AsTask()).Should().ThrowAsync<GrainStreamLostException>();
+    }
+
+    [Fact]
+    public async Task SubscriptionKeepsDeliveredCursorAfterRewindAndDisconnect()
+    {
+        var connector = new StreamConnector(rewind: true);
+        await using var router = new GrainRouter<long, LongCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), 7);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var stream = router.SubscribeAsync(5, 42, null, limit.Token).GetAsyncEnumerator(limit.Token);
+
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Kind.Should().Be(StreamItemKind.Rewind);
+        (await stream.MoveNextAsync()).Should().BeTrue();
+        stream.Current.Data.ToArray().Should().Equal(2);
+        connector.Sent[1].After.Should().Be(default(GrainPosition));
+        connector.Sent[1].Committed.Should().Be(4);
+    }
+
+    sealed class RedirectingStreamConnector : IGrainConnector<long>
+    {
+        public readonly TaskCompletionSource Redirected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<long> request, ReadOnlyMemory<byte> args, CancellationToken token)
+            => throw new NotSupportedException();
+
+        public ValueTask<GrainReply> ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token)
+            => throw new NotSupportedException();
+
+        public async IAsyncEnumerable<ReadOnlyMemory<byte>> SubscribeAsync(int hostIndex, long key, int op, GrainPosition? after,
+            long committed, GrainPosition? start, [EnumeratorCancellation] CancellationToken token)
+        {
+            if (hostIndex == Ranks[0])
+            {
+                var writer = new ArrayBufferWriter<byte>();
+                GrainWire.WriteResponse(writer, new GrainReply(CallStatus.NotLeader, 0, Ranks[1] + 1, 0, default));
+                yield return writer.WrittenMemory.ToArray();
+                yield break;
+            }
+
+            Redirected.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        }
+    }
+
+    sealed class StreamConnector(bool withHint = true, bool disconnectBeforeEvent = false, bool overflow = false,
+        bool lost = false, bool rewind = false) : IGrainConnector<long>
+    {
+        public readonly List<(int Host, GrainPosition? After, long Committed, GrainPosition? Start)> Sent = new();
+
+        public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<long> request, ReadOnlyMemory<byte> args, CancellationToken token)
+            => throw new NotSupportedException();
+
+        public ValueTask<GrainReply> ReadAsync(int hostIndex, long key, ReadOnlyMemory<byte> args, CancellationToken token)
+            => throw new NotSupportedException();
+
+        public async IAsyncEnumerable<ReadOnlyMemory<byte>> SubscribeAsync(int hostIndex, long key, int op, GrainPosition? after,
+            long committed, GrainPosition? start, [EnumeratorCancellation] CancellationToken token)
+        {
+            Sent.Add((hostIndex, after, committed, start));
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            var writer = new ArrayBufferWriter<byte>();
+            GrainWire.WriteResponse(writer, new GrainReply(CallStatus.Ok, 0, 0, 0, default));
+            GrainWire.WriteSubscribeStart(writer, start ?? new GrainPosition(2, 4, int.MaxValue), 4);
+            yield return writer.WrittenMemory.ToArray();
+
+            writer.Clear();
+            if (hostIndex == Ranks[0] && Sent.Count == 1)
+            {
+                if (disconnectBeforeEvent) throw new IOException("Connection lost after admission.");
+                GrainWire.WriteStreamItem(writer, new StreamItem(StreamItemKind.Event, new GrainPosition(2, 5, 0), 4, new byte[] { 1 }));
+                yield return writer.WrittenMemory.ToArray();
+                if (overflow) throw new GrainStreamBufferOverflowException(new IOException("Overflow."));
+                writer.Clear();
+                if (lost || rewind)
+                {
+                    GrainWire.WriteStreamItem(writer, new StreamItem(lost ? StreamItemKind.Lost : StreamItemKind.Rewind, default, 6, default));
+                    yield return writer.WrittenMemory.ToArray();
+                    if (rewind) throw new IOException("Connection lost after rewind.");
+                    yield break;
+                }
+                GrainWire.WriteStreamItem(writer, new StreamItem(StreamItemKind.NotLeader, default, 4, default, withHint ? Ranks[1] + 1 : 0));
+            }
+            else
+            {
+                GrainWire.WriteStreamItem(writer, new StreamItem(StreamItemKind.Event, new GrainPosition(3, 6, 0), 5, new byte[] { 2 }));
+            }
+            yield return writer.WrittenMemory.ToArray();
+        }
+    }
 
     [Fact]
     public async Task RoutesToCachedLeaderAfterNotLeaderHint()
@@ -536,6 +724,164 @@ public class GrainRouterTest
         Decode(await router.CallAsync(1, true, Encode(3), default)).Should().Be(3);
         ScriptedConnector.Sent last = connector.Snapshot()[^1];
         (last.Key, last.Seq, last.Ack).Should().Be((1L, 3L, 2L));
+    }
+
+    // Clave caliente con cola larga (llamadas acumuladas tras una sin respuesta, como durante una eleccion): la cola del router y el
+    // buffer de la sesion sueltan su cabeza en O(1) por respuesta. Desplazar la lista en cada respuesta hacia el vaciado cuadratico,
+    // con el cerrojo del router (el de todas las claves) tomado.
+    [Fact]
+    public async Task ALongBacklogOnOneKeyDrainsInLinearTime()
+    {
+        const int calls = 100_000;
+        var gate = new TaskCompletionSource<GrainReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connector = new ScriptedConnector((_, request, _, _) =>
+            request.Seq == 1 ? new ValueTask<GrainReply>(gate.Task) : Ok(request.Seq, request.Seq));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { MaxInFlightPerKey = 1, LeaderCheckMs = 0 });
+
+        var pending = new Task<ReadOnlyMemory<byte>>[calls];
+        for (int i = 0; i < calls; i++) pending[i] = router.CallAsync(1, false, Encode(i + 1), default).AsTask();
+        router.Buffered(1).Should().Be(calls);
+
+        long start = Stopwatch.GetTimestamp();
+        gate.SetResult(new GrainReply(CallStatus.Ok, 1, 0, 0, Encode(1)));
+        await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(60));
+        Stopwatch.GetElapsedTime(start).Should().BeLessThan(TimeSpan.FromSeconds(2));
+
+        connector.Snapshot().Select(s => s.Seq).Should().Equal(Enumerable.Range(1, calls).Select(i => (long)i));
+        Decode(await pending[^1]).Should().Be(calls);
+        router.Buffered(1).Should().Be(0);
+    }
+
+    // Lider colgado (acepta y no responde): pasado LeaderCheckMs la peticion atascada va tambien a un seguidor. Mientras los seguidores
+    // nombran al lider no se repite nada; cuando nombran a otro, la particion entera (las dos claves) pasa a el sin esperar AttemptTimeoutMs.
+    [Fact]
+    public async Task HungLeaderIsLeftOnceAFollowerNamesAnother()
+    {
+        int leader = Ranks[0], next = Ranks[2], asked = 0;
+        var connector = new ScriptedConnector((host, request, _, token) =>
+        {
+            if (host == leader) return request.Seq == 1 ? Ok(1, 1) : Hang(token);
+            // Los seguidores nombran al lider colgado hasta su eleccion (tras dos consultas); despues gana next.
+            if (Interlocked.Increment(ref asked) <= 2) return Reply(CallStatus.NotLeader, hint: leader + 1);
+            return host == next ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: next + 1);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        foreach (long key in new long[] { 1, 2 }) await router.CallAsync(key, false, Encode(1), default);
+        Task<ReadOnlyMemory<byte>>[] stuck = [.. new long[] { 1, 2 }.Select(key => router.CallAsync(key, false, Encode(2), default).AsTask())];
+        foreach (ReadOnlyMemory<byte> result in await Task.WhenAll(stuck).WaitAsync(TimeSpan.FromSeconds(5))) Decode(result).Should().Be(2);
+
+        router.CachedLeader(0).Should().Be(next);
+        // Al lider colgado, cada seq 2 una sola vez: las consultas que aun lo nombraban no lo repitieron.
+        connector.Snapshot().Where(s => s.Host == leader && s.Seq == 2).Select(s => s.Key).Should().BeEquivalentTo(new long[] { 1, 2 });
+    }
+
+    // Seguidor ya en eleccion (dejo de oir al lider): la particion olvida al lider colgado y sus claves esperan como en Electing.
+    [Fact]
+    public async Task HungLeaderIsLeftOnceAFollowerIsElecting()
+    {
+        int leader = Ranks[0], asked = 0;
+        var connector = new ScriptedConnector((host, request, _, token) =>
+            host == leader ? (request.Seq == 1 ? Ok(1, 1) : Hang(token))
+            : Interlocked.Increment(ref asked) == 1 ? Reply(CallStatus.Electing, retryAfterMs: 20)
+            : Ok(request.Seq, request.Seq));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        Decode(await router.CallAsync(1, false, Encode(2), default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(2);
+
+        router.CachedLeader(0).Should().NotBe(leader);
+        connector.Snapshot().Count(s => s.Host == leader && s.Seq == 2).Should().Be(1);
+    }
+
+    // Mientras dura la eleccion la clave sondea las replicas (cada Electing sin pista pasa a la siguiente): el lider apartado por la consulta
+    // queda sospechoso y no se vuelve a probar, o se quedaria colgada en el hasta AttemptTimeoutMs.
+    [Fact]
+    public async Task HungLeaderIsNotProbedWhileItsPartitionElects()
+    {
+        int leader = Ranks[0], next = Ranks[1], asked = 0;
+        var connector = new ScriptedConnector((host, request, _, token) =>
+            host == leader ? (request.Seq == 1 ? Ok(1, 1) : Hang(token))
+            : Interlocked.Increment(ref asked) <= 3 ? Reply(CallStatus.Electing, retryAfterMs: 20)
+            : host == next ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: next + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        Decode(await router.CallAsync(1, false, Encode(2), default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(2);
+
+        router.CachedLeader(0).Should().Be(next);
+        connector.Snapshot().Count(s => s.Host == leader && s.Seq == 2).Should().Be(1);
+    }
+
+    // Lider lento pero vivo: los seguidores lo siguen nombrando, asi que la llamada lo espera sin repetirse ni moverse.
+    [Fact]
+    public async Task SlowLeaderIsKeptWhileFollowersNameIt()
+    {
+        int leader = Ranks[0];
+        var connector = new ScriptedConnector((host, request, _, _) =>
+            host != leader ? Reply(CallStatus.NotLeader, hint: leader + 1)
+            : request.Seq == 1 ? Ok(1, 1)
+            : Later(400, new GrainReply(CallStatus.Ok, 2, 0, 0, Encode(2))));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        await router.CallAsync(1, false, Encode(1), default);
+        Decode(await router.CallAsync(1, false, Encode(2), default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(2);
+
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Count(s => s.Host != leader).Should().BeGreaterThanOrEqualTo(2, "the stalled call was checked with the followers");
+        sent.Count(s => s.Host == leader && s.Seq == 2).Should().Be(1);
+        router.CachedLeader(0).Should().Be(leader);
+    }
+
+    static async ValueTask<GrainReply> Later(int delayMs, GrainReply reply)
+    {
+        await Task.Delay(delayMs);
+        return reply;
+    }
+
+    // Lectura linealizable con el lider colgado: pasado LeaderCheckMs va tambien a un seguidor; si nombra a otro, la lectura sigue alli
+    // sin esperar AttemptTimeoutMs.
+    [Fact]
+    public async Task HungLeaderReadMovesOnceAFollowerNamesAnother()
+    {
+        int hung = Ranks[0], next = Ranks[2];
+        var connector = new ScriptedConnector((_, _, _, _) => throw new UnreachableException(),
+            (host, token) => host == hung ? Hang(token) : host == next ? Ok(0, 5) : Reply(CallStatus.NotLeader, hint: next + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        Decode(await router.ReadAsync(1, 0, default, default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(5);
+        router.CachedLeader(0).Should().Be(next);
+        connector.Snapshot().Count(s => s.Host == hung).Should().Be(1);
+    }
+
+    // Lectura linealizable con un lider lento que los seguidores siguen nombrando: se le espera, sin ir a otro.
+    [Fact]
+    public async Task SlowLeaderReadIsKeptWhileFollowersNameIt()
+    {
+        int leader = Ranks[0];
+        var connector = new ScriptedConnector((_, _, _, _) => throw new UnreachableException(),
+            (host, _) => host == leader ? Later(400, new GrainReply(CallStatus.Ok, 0, 0, 0, Encode(5))) : Reply(CallStatus.NotLeader, hint: leader + 1));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        Decode(await router.ReadAsync(1, 0, default, default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(5);
+        ScriptedConnector.Sent[] sent = connector.Snapshot();
+        sent.Count(s => s.Host != leader).Should().BeGreaterThanOrEqualTo(1, "the stalled read was checked with a follower");
+        sent.Count(s => s.Host == leader).Should().Be(1);
+        router.CachedLeader(0).Should().Be(leader);
+    }
+
+    // Lectura con antiguedad acotada: cualquier replica sirve, asi que una colgada se cubre con otra tras LeaderCheckMs (sin efectos: leer
+    // dos veces no cambia nada). Su respuesta no dice nada del lider.
+    [Fact]
+    public async Task StaleReadIsHedgedToAnotherReplica()
+    {
+        int hung = Ranks[0];
+        var connector = new ScriptedConnector((_, _, _, _) => throw new UnreachableException(),
+            (host, token) => host == hung ? Hang(token) : Ok(0, host));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { AttemptTimeoutMs = 30_000, LeaderCheckMs = 50 });
+
+        Decode(await router.ReadAsync(1, 1000, default, default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().NotBe(hung);
+        router.CachedLeader(0).Should().Be(-1);
     }
 
     // Lectura linealizable: un host colgado vence AttemptTimeoutMs y la lectura sigue en otra replica; el que responde Ok es el lider.

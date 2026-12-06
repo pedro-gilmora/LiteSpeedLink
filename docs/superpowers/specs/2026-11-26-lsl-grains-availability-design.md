@@ -70,7 +70,10 @@ Anti-goals (failure even if it "works")
   stable hash of the key's bytes, never `GetHashCode`.
 - **Host list**: JSON with a configuration epoch and an optional zone per host:
   `"Grains": { "Epoch": 7, "Hosts": [ { "Address": "10.0.0.1:5000", "Zone": "a" }, ... ] }`.
-- **Replica set of a partition**: the top `R` hosts by **rendezvous hashing** of `(partition, host)`, distinct zones first. `R` is
+  P4 adds `Founders` (the first hosts, default all), `MaxHosts` (default the list) and `Removed` per host. The list only grows, and a
+  removed host keeps its position. The founders, their zones and `MaxHosts` never change: together they are the cluster's genesis.
+  Frames and calls carry a fingerprint of the genesis where they carried the epoch. Another fingerprint means another cluster, and
+  its frames are dropped. Another epoch with the same fingerprint is served, so a new list can be applied host by host.- **Replica set of a partition**: the top `R` hosts by **rendezvous hashing** of `(partition, host)`, distinct zones first. `R` is
   compile-time (default 3). Hosts compute the same sets independently from the same list, with no discovery.
 - **Each partition is a Raft group** over its replica set. The **leader** is the grain owner for every key of the partition. One
   Raft log per partition carries the entries of all its keys, so replication batches across keys.
@@ -89,8 +92,8 @@ Anti-goals (failure even if it "works")
 >   initializer, which saved 20-80 B per call.
 > - The generated client raises a `<Unit>Failover` event of `Action<GrainFailover>`, with
 >   `GrainFailover(Partition, From, To, Replayed)` (host indices, -1 if unknown).
-> - Not shipped yet: `IGrainContext` (clock, random, request id), the `KeyedActivations<...>`/`IGrainPolicy` closed types and
->   `[ReadOnly]`; `Deduplicated`/`RewoundTo` are not in `GrainFailover`.
+> - `[ReadOnly]` is implemented as described in 6.12. Not shipped yet: `IGrainContext` (clock, random, request id) and the
+>   `KeyedActivations<...>`/`IGrainPolicy` closed types; `Deduplicated`/`RewoundTo` are not in `GrainFailover`.
 
 ```csharp
 public interface IPlayer : IServiceUnit
@@ -231,7 +234,9 @@ These are standard Raft leader leases with CheckQuorum:
   a read served by a follower never leaves a gap in the mutation sequence.
 - **Contiguous frontiers.** The leader applies a client's requests for a key in sequence order:
   - An early arrival waits for the gap up to `GapWaitMs`; then it is answered `Retry` and the client replays its whole buffer
-    for the key (6.6).
+    for the key (6.6). A partition parks at most `MaxParked` calls (1024 by default, across all clients): past that, an early
+    arrival is answered `Pending` (the client resends it after a heartbeat), so a client that opens gaps on purpose cannot fill the
+    partition. Parked calls are indexed by (client, key, seq) and kept in arrival order, so neither admission nor expiry scans them all.
   - Gaps are rare because requests travel in order over one TCP connection; only reconnects and replay reorder them, and replay
     is sent in order.
 
@@ -351,6 +356,52 @@ As implemented (P3a):
     This is rollback-netcode semantics.
 - Events marked as coming from committed entries only (an attribute option) are never rewound, at a delay of one commit.
 
+**P3d implementation in progress:**
+
+- An event-publishing grain derives from `Grain<TState, TEvent>` and calls `Publish` during a handler. The events and state are
+  included in the same log entry, including when the handler fails. Outside the handler `Publish` throws. One event type per
+  grain can represent multiple cases using a C# union or a MemoryPack union.
+- A subscription returns `IAsyncEnumerable<GrainEvent<TEvent>>`, takes a grain key and an optional cancellation token, and its
+  implementation returns `Subscription()`. The generated host serves it without executing that body. `[Durable]` on the
+  subscription limits delivery to committed events; otherwise a `GrainEvent` with `IsRewind` tells the consumer to discard events
+  after its `Position` before applying subsequent events.
+- The client resumes from its last delivered position and retains the greatest committed index received with an event or the initial
+  admission. Once the host admits the
+  subscription, the initial frontier also survives a reconnect before the first event; a disconnect before admission cannot preserve
+  that frontier. If the required history has left the window, enumeration throws `GrainStreamLostException`: read the state and
+  start a new subscription. The client never silently skips the missing history.
+- The leader caps live subscriptions and rejects invalid subscription requests. A bounded per-subscriber queue overflows rather than
+  blocking writes; the router resumes from the last delivered event. The transport also caps queued stream bytes and signals overflow
+  for resumption. Server-side replay overflow, transport overflow and failover are covered by TCP/mTLS integration tests; the
+  subscriber simulation invariant remains to be verified.
+
+```csharp
+[MemoryPackable]
+public sealed partial record RoomSaid(string Text);
+
+[MemoryPackable]
+public sealed partial class RoomState { public int Count { get; set; } }
+
+[Grain(Replicas = 3, Partitions = 1, Id = 6901)]
+public interface IRoom : IServiceUnit
+{
+    ValueTask Say([GrainKey] long room, string text);
+    [Durable] IAsyncEnumerable<GrainEvent<RoomSaid>> Watch([GrainKey] long room, CancellationToken token = default);
+}
+
+public sealed class RoomGrain : Grain<RoomState, RoomSaid>, IRoom
+{
+    public ValueTask Say(long room, string text)
+    {
+        State.Count++;
+        Publish(new RoomSaid(text));
+        return default;
+    }
+
+    public IAsyncEnumerable<GrainEvent<RoomSaid>> Watch(long room, CancellationToken token = default) => Subscription();
+}
+```
+
 ### 6.10 Witness for `R = 2`
 
 - A witness host (`"Witness": true`) votes in elections but stores no data.
@@ -367,6 +418,40 @@ As implemented (P3a):
 - `ctx.Clock` is the timestamp the leader stamps into the entry. `ctx.Random` is seeded from `(key, entry index)`.
 - In `Replication = Log` units, the generator flags `DateTime.Now`, `Random.Shared`, `Guid.NewGuid`, `Stopwatch` and I/O calls in
   handler bodies. This is syntactic and catches the common cases, not all of them.
+
+**As implemented (P3e):**
+
+- `[Grain(Replication = GrainReplication.Log)]` goes on the contract, next to `Durability`; the default is `State`, whose entries are
+  unchanged byte for byte. A Log entry (formats 3 and 4, the latter with events) carries no state: each call record adds its operation id,
+  its clock as a delta to the entry's timestamp, and its args.
+- Replicas apply a Log entry by queuing its calls per key. The state is materialized only when needed: an activation, a read or a
+  snapshot. The unit's compiled operation table replays the pending calls in order, from the last materialized state. A snapshot first
+  materializes everything, so it never carries pending calls. No batch serializes state, and the leader's live activation is never
+  serialized.
+- `Grain<TState>.Clock` is the stamp of the call's admission. It never goes below an earlier call of the partition and is recorded with
+  the call. `Grain<TState>.Random` is seeded from the call's client id and seq, so a replay sees the same values. Both are also available
+  in `State` units.
+- A replay runs each handler synchronously. If its failure doesn't match the recorded one, or it doesn't complete at once, the call
+  counts as a divergence in `GrainsNode.LogDivergences`; the partition keeps going.
+- Generator: LSLGR034 (error) for an `async` write operation of a Log unit; LSLGR035 (error) for Log on a unit that isn't replicated;
+  LSLGR033 (warning) for the common non-deterministic calls in a write operation's own body: `DateTime.Now/UtcNow/Today`,
+  `DateTimeOffset.Now/UtcNow`, `Environment.TickCount(64)`, `Random.Shared`, `new Random()`, `Guid.NewGuid`, `Task.Delay`,
+  `Stopwatch`, `File`, `Directory`, `FileStream`, `HttpClient`, `Socket` and `Console`. A helper method that uses them isn't seen.
+- Proof:
+  - The grain simulation runs every fifth seed in Log mode. The replay recomputes each call's failure and must match the recorded one,
+    its operation, its args and non-decreasing clocks.
+  - A generated end-to-end test kills the leader. The new leader then returns what the dead leader computed with `Clock` and `Random`,
+    with no divergence. It fails if the replay uses another clock.
+  - Native AOT (win-x64): the smoke test built with `-p:SmokeReplication=Log` fails the leader over, so the new leader replays every call,
+    including a failed one that keeps its mutations; 0 IL3050 and 0 divergences.
+- Cost (`ReplicatedComparisonBenchmarks --probe`, 3 hosts with mutual TLS, an 8-byte counter state; median of 15 rounds x 3 interleaved
+  pairs; allocations are for the whole process, so all 3 hosts count): Log is within noise of State (+0.1% to +3.4%; reruns move
+  +-10%), with +143 to +188 B per single call and +65 to +83 B per call in batches of 100. Log saves no time here, because the state is
+  as small as the args; it pays off when the state is much larger than the args. The replay first reused nothing: a call object and a
+  `Task` per replayed call, each key's pending list regrown after every snapshot, and the generated handler serializing the result and
+  events that a replay discards (+1340 B per `[Durable]` call). Now it reuses one call object per key, skips `AsTask` for
+  completed handlers, keeps up to 64 pending lists per partition, and `GrainCall.Replaying` makes the generated code skip that
+  serialization.
 
 ### 6.12 Read-only operations
 
@@ -411,13 +496,27 @@ As implemented (P3a):
 
 ## 8. Limits (stated, not hidden)
 
+- **Untrusted input from authenticated clients and peers** (hardening, 2026-12-05): a null key (a string or class key whose MemoryPack
+  length is -1) is rejected at the replica's entry points, before the executor, so it fails only that request; inside, it would fault
+  the replica, and repeating it marked the partition dead on the host. A snapshot chunk's declared total size is not allocated up
+  front: the partial buffer grows with the bytes that arrive (doubling, capped by the declared size), so a peer cannot make a host
+  reserve gigabytes with a few bytes. Parked calls are capped per partition (`MaxParked`). `PostgresGrainStorage` keys are
+  capped at 2 KB (`MaxKeyBytes`): the key is in the primary key, and a statement that fails would fail its whole write batch. A
+  persistent grain whose write or clear fails for any reason (not only an etag conflict) is evicted, and the next call rereads the
+  store.
+
+- **Subscriptions**: `EventWindow` retains 256 committed events per key by default, not a byte limit. `SubscriberBuffer` holds 1024
+  items per subscription by default, and `MaxSubscriptions` admits at most 10,000 live subscriptions per host by default. Falling
+  behind the window ends the stream with `GrainStreamLostException`. The client transport's `MaxStreamBufferBytes` accounts for
+  queued arrays plus 32 bytes per response, not the item currently being consumed or transport buffers.
 - **Majority of a partition's replicas lost** (2 of 3), for example a whole zone when replicas aren't spread across zones: the
   partition is unavailable until enough of them return.
 - **`Durability = LocalLog` (default since P3b, 14)**: every replica's Raft log and snapshots are on its host's disk, written before
-  any message that depends on them leaves the host, and fsynced every `LocalLogFlushMs` (100 ms). A process crash or restart, of one
+  any message that depends on them leaves the host, with an fsync scheduled every `LocalLogFlushMs` (100 ms). Timer scheduling and
+  disk latency can delay the fsync, so this interval is not a strict upper bound on the loss window. A process crash or restart, of one
   host or of the whole cluster, loses nothing: a restarted replica is a voter with its data at once. **Loss window:** a power loss
-  (or OS crash) on one host loses up to its last `LocalLogFlushMs` of log; acknowledged writes are lost only if a majority of a
-  partition's replicas lose that window together (two hosts of one partition within ~100 ms). `LocalLogSync` closes the window: it
+  (or OS crash) can lose the log written since the last completed fsync; acknowledged writes are lost if a majority of a
+  partition's replicas lose the relevant data together. `LocalLogSync` closes the window: it
   fsyncs before any message leaves (measured ~+1.1 ms per fsync, two in the path of a `[Durable]` call: leader and follower).
 - **`Durability = Memory`** state is lost if a majority of a partition's replicas lose memory before repair. For example, 2 of 3
   crash before the first restarted one has caught up. A restarted replica keeps its persisted Raft hard state and rejoins as a
@@ -428,12 +527,14 @@ As implemented (P3a):
     discards its earlier match on the first reply of a new incarnation (incarnation fence). The learner leaves `Recovering` once
     the leader has echoed that incarnation and its log reaches that leader's commit index of the current term.
   - A partition with a majority of replicas in `Recovering` is unavailable even if one follower with full data survived: no
-    leader can be elected. Recovery needs an operator reset (P4/G3).
+    leader can be elected. Recovery needs an operator restore from the external snapshots (P4d, section 8).
 - **Whole-cluster restart** keeps the state with `LocalLog` (partitions found on disk elect leaders at start, without waiting for a
-  call) and loses it with `Memory`. G3 (an external snapshot store) is the alternative.
-- **Restarted host and planned stops**: a `LocalLog` host votes as soon as it starts, but its peers' connections to it come back
-  only after their reconnect (up to `ConnectTimeoutMs` when a connect started while it was down). A rolling restart should wait for
-  the restarted host's replicas to follow a leader before stopping the next host; otherwise a handoff to it can wait that long.
+  call) and loses it with `Memory`. G3 (P4d: external snapshots and an operator restore) is the alternative.
+- **Restarted host and planned stops**: a `LocalLog` host votes as soon as it starts, and its peers reconnect on their next send to
+  it. A connect to a host that is still down fails at once (also on Windows, where host links disable SYN retransmission: otherwise a
+  refused connect retries for ~2 s and held the peer's send queue for the whole `ConnectTimeoutMs`, so a leader just handed to the
+  restarted host waited that long for the third host's acknowledgements). A rolling restart should still wait for the restarted
+  host's replicas to follow a leader before stopping the next host.
 - **Idle keys**: eviction drops the live object on the leader after `ActivationIdleMs` (default 15 min, like Orleans'
   `CollectionAge`) without calls, once nothing of the key is left to commit (no running, queued or unserialized call, nothing staged
   or proposed but unapplied). The serialized state stays in the partition, so nothing is lost: the next call rebuilds the activation
@@ -457,7 +558,69 @@ As implemented (P3a):
   synchronization is not required.
 - **External side effects**: exactly-once only through idempotency keys or the outbox (6.5).
 - **Host-list changes** need Raft membership change per affected partition: joint consensus or single-server changes, plus learner
-  catch-up. That is phase P4. Until then, changing the list is an orchestrated rolling operation.
+  catch-up. That is phase P4: P4a (the Raft core), P4b (the runtime), P4c (ranges and automatic adjustment) and P4d (G3) are done.
+  - P4a, as implemented: single-server changes with learners. `RaftEntryKind.Config` carries the full configuration (voters,
+    learners, topology epoch). It takes effect when it is appended and is rolled back if truncated. Every snapshot starts with the
+    configuration at its index. Only voters count toward commit, CheckQuorum, lease and votes. A leader proposes a change only with
+    the previous one committed, an entry of its own term committed, and at least 3 voters left. It promotes a learner only if it is
+    caught up, active and not `Recovering`. A leader that removes itself steps down once the change commits.
+  - P4a proof: unit tests and the Raft simulation with 5 nodes and random chained changes. 3000 seeds are safe and 300 recover
+    after healing. Four mutations are caught.
+  - P4b, as implemented:
+    - Bootstrap: a partition's initial configuration is its placement over the founders, removed ones included. Every process
+      computes the same one at any epoch. A host refuses to start if the genesis or a replicated unit's `Partitions`/`Replicas`
+      differs from its first start (`StatePath.genesis`).
+    - Target: placement of `Replicas` over the active hosts. On each tick, a partition's leader takes one step toward it, once the
+      previous change has committed: it adds a missing host as a learner, then promotes it (only when caught up), then removes surplus
+      voters, then surplus learners. A leader that must leave first hands off leadership to a voter that stays. A leader whose list
+      is older than the configuration's epoch changes nothing.
+    - Hosts: once the list is no longer the genesis list, founders create all their partitions at start, and a message from any
+      listed host creates a replica (passive until a leader adds it). A host whose store is new in a changed cluster starts its
+      empty replicas as `Recovering`, so a host that lost its disk cannot vote twice. A removed member keeps receiving appends until
+      it acknowledges a round after the removal committed. Its host then frees the replica and drops that partition's messages for
+      `4 x ElectionTimeoutMaxMs`.
+    - API: `GrainsNode.ApplyTopology` and `GrainsClient.ApplyTopology` take the new list; the caller decides how to expose them
+      (authenticated and authorized). A removed host can stop once `GrainsNode.LiveReplicas` reaches 0.
+    - Proof: 3 to 5 hosts, then a founder is removed, under load in memory, with no write lost or duplicated. Over TCP with mutual
+      TLS, a host is added and another removed and stopped, and each `[Durable]` add returns exactly the previous count + 1.
+  - Not covered yet: every host and client must take new lists from a single authoritative, versioned source. Two different lists
+    with the same epoch are not detected; only certificate identity protects node ids. Removing hosts below `Replicas` leaves partitions with fewer replicas than requested; at least 3 voters
+    remain. A founder that loses its disk while the list is still the genesis list rejoins as a voter with term 0 unless `ExistingCluster` is set (below).
+  - P4c, as implemented:
+    - Ranges: `[Grain(MaxReplicas = N)]` / `GrainUnitOptions.MaxReplicas` (odd, at least `Replicas`, at most `MaxHosts`; LSLGR036),
+      `GrainsOptions.MinHosts` and `HostDownMs` (outside the genesis fingerprint).
+    - Automatic adjustment: the target is the active hosts by rank minus those down, unless fewer than `max(Replicas, MinHosts)`
+      would remain; then the largest odd count between `Replicas` and `MaxReplicas`. Every step still goes through the single-server
+      change rules, so the adjustment never shrinks a configuration to dodge a lost quorum.
+    - Availability is per host: any well-formed frame refreshes it, and a host pings the active hosts it has not sent anything to in
+      `HostDownMs / 4`. A host is down after `HostDownMs` of silence. Per-partition silence oscillated (a host that left the
+      configuration stopped being heard and looked available again); the ping lets a host that comes back be heard even if it
+      shares no partition. Pinging the hosts it has not heard from instead was wrong: a host that heard another's pings never answered
+      them, so without a shared partition it stayed down for the other.
+    - Extra replicas are voters, not read learners: a learner does not count toward the quorum and does not replace a host that is
+      down. Replicas do not grow with load: more voters make writes slower and the single leader still takes all writes.
+    - Sources: `IGrainTopologyProvider` (an explicit list, no discovery), `GrainsTopologyFile` (polls the `"Grains"` section; 1 MB
+      cap; malformed or unchanged content is ignored) and `FollowAsync` on nodes and clients (lists that do not follow the current
+      one are counted in `RejectedTopologies`).
+    - Per-replica availability: the leader also excludes a member that has acknowledged no round for `HostDownMs` even though its host
+      is heard (a replica in a fault loop, a learner that never catches up). The exclusion lasts `8 x HostDownMs`; then the member may
+      come back as a learner, and if it is still silent it is excluded again (a learner does not count toward the quorum).
+  - P4d (G3), as implemented:
+    - Export: with `GrainsSetup.Snapshots` (an `IGrainStorage`), every `SnapshotExportMs` a host uploads the latest snapshot of each
+      partition it leads. It never replaces a stored snapshot of the same cluster with an equal or higher index, and it writes with
+      the etag it read (CAS), so a deposed leader cannot move the store back. Uploads run off the partition executors.
+    - Restore: an operator restore (`RestoreSnapshots = true`) runs before the node starts, only on an empty `StatePath`, and
+      validates every record first (version, index and term, readable configuration, same genesis, members within the host list).
+      Each partition the host is a member of starts from the snapshot, with term = the snapshot's last term and no vote, as a voter
+      (also with `Memory`).
+    - Procedure: stop the whole cluster, empty `StatePath` on every host, start every host with the restore before any of them
+      serves (an empty majority would elect a leader without the state), then remove the flag. Writes committed after the last
+      uploaded snapshot are lost; clients must restart. Each export round asks every led partition for a snapshot of what it has
+      applied, so a committed write reaches the store within `2 x SnapshotExportMs`. A restore requires `ExistingCluster`.
+  - `ExistingCluster` (like etcd's `initial-cluster-state=existing`): set after the first start. A host without state then comes back
+    as a learner even with the genesis list, which closes the P2/P3 risk of a founder that lost its disk; and a host emptied by mistake
+    and started without a restore cannot form a majority with other empty hosts. Restored hosts vote also in partitions that had no
+    snapshot (empty everywhere).
 - Rebalancing by load, geo-replication and cross-partition transactions are not covered.
 
 ## 9. Phases
@@ -526,7 +689,7 @@ The user delegated these technical decisions ("take the best technical decisions
      unaffected.
    - Raft hard state is persisted from P2 regardless (6.4).
    - Shipped in P3b (user, 2026-11-30): both fsync policies, per unit at compile time. `LocalLog` (default) writes at the barrier
-     and fsyncs every `LocalLogFlushMs` (100 ms, my recommendation, accepted); `LocalLogSync` fsyncs at the barrier. See 8 and 14.
+     and schedules fsync every `LocalLogFlushMs` (100 ms, my recommendation, accepted); `LocalLogSync` fsyncs at the barrier. See 8 and 14.
 3. **Raft core: written in-house.**
    - It is required for deterministic simulation, Native AOT and having no runtime dependency.
    - Scope is limited to the standard algorithm, implemented as a pure state machine with the paper's invariants as tests.
@@ -662,6 +825,24 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   - `Failed` surfaces as `GrainCallException` (UTF-8 message); `Expired` as `GrainResultExpiredException`.
   - An attempt timeout (`AttemptTimeoutMs`, swept by the router's timer: it fires between 1x and 1.25x) replays only its key,
     which avoids that host until its next answer; the cached leader and the other keys stay (it may be a slow handler).
+  - A hung leader (a half-open host: it accepts and never answers, which TCP keepalive does not see) is checked with a follower:
+    an attempt to the cached leader without an answer for `LeaderCheckMs` (250 ms; 0 disables it) is also sent, as is, to the
+    next non-suspect follower (rotating), at most once per partition and `LeaderCheckMs`. If the follower still names that
+    leader (Raft hears it: a slow handler) or answers `Retry`, nothing changes. If it names another host, is electing, or
+    admits the request itself (only a leader answers `Ok`/`Failed`/`Expired`/`Pending`), the partition moves to that host (or
+    to "leader unknown"), its keys replay there and the silent leader becomes suspect for `SuspectMs`, so the keys that probe
+    the replicas while the partition elects do not go back to it. A failover after a hang therefore follows Raft's election
+    (~1.5-2 s with the default Raft) instead of `AttemptTimeoutMs`. Reads do the same with their own request: after
+    `LeaderCheckMs` the read also goes to another replica (a read has no effects); a bounded-staleness read takes any replica's
+    `Ok`/`Failed`, a linearizable one applies the same verdict. Subscriptions are covered by the client's silence watch below.
+  - Silence watch (`GrainsOptions.HostSilenceMs`, 1000 ms; 0 disables it), in `GrainsClient` for every router and placed call: per
+    host it keeps the last request sent, the last answer (milliseconds, written only when they change) and the open
+    subscriptions. A host with something pending (a request after its last answer, or a subscription) and nothing from it for
+    `HostSilenceMs` gets the no-op probe (`Deliver` with no frames); if that is not answered within another `HostSilenceMs`, its
+    connection is replaced by a new one and the old one is disposed, which fails everything pending on it, and the host is lost
+    as after a connection loss (suspect, partitions moved, reconnection probing). Subscriptions reopen on another replica,
+    replicated calls replay (exactly once), placed calls in flight fail with `IOException` (they may have run). An idle
+    connection is never probed, and with traffic any answer counts as a sign of life.
   - A connection loss (a connector exception) marks that host's partitions for full replay, tries the next replica and makes
     the host **suspect** for `SuspectMs` (2000 ms, the default `ElectionTimeoutMaxMs`: followers stop naming a dead leader by
     the time their election timer fires, so a stale hint cannot outlive the window) or until it answers. A suspect host is not
@@ -684,21 +865,29 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   the first changed index; nothing for an append that matches) and `Restored(snapshot)`. A replica of a `LocalLog` unit stages them
   into the host store; the pump's existing barrier commits the hard state and then the staged log records before any message
   leaves. `LocalLogSync` (or an installed snapshot) fsyncs in that commit; otherwise a timer fsyncs a dirty log every
-  `LocalLogFlushMs`.
+  `LocalLogFlushMs`, subject to timer scheduling and disk latency.
 - **Files:** next to the hard-state file, the directory `StatePath + ".log"` holds segments `wal-{n:D8}.log` (64 MB, rolled with an
   fsync of the full one) of frames `[len][crc payload][crc header][payload]`, one per commit, and snapshot files
-  `snap-{unit}-{partition}-{index}.bin` (temp file, fsync, durable rename). Records: `Entries(unit, partition, from, entries)` and
-  `Snapshot(unit, partition, index, term, length, crc)`, each with a `Reset` flag when it does not depend on anything earlier of its
-  partition.
+  `snap-{unit}-{partition}-{index}.bin` (temp file, fsync, durable rename). Records: `Entries(unit, partition, from, entries)`,
+  `Snapshot(unit, partition, index, term, length, crc)` and `InlineSnapshot(unit, partition, index, term, data)`, each with a `Reset`
+  flag when it does not depend on anything earlier of its partition.
+- **Head segment (2026-12-05):** created with its full size (`SetLength`) and opened twice: one handle writes, the other only fsyncs.
+  On Windows a synchronous handle serializes its I/O, and a write that extends the file waits for the metadata flush: with one handle
+  and a growing file, every interval fsync (20-130 ms on a laptop SSD under load) stopped the commit, and so every call on the host
+  (p99.9 x100 2-5 ms, maxima 140-270 ms). A roll trims the unused tail and fsyncs before the next segment exists, so only the last
+  segment can end in something that is not a frame; a clean close trims it too.
 - **Snapshots:** a snapshot the log contains (a compaction, or a matching install) is not written: the segments already hold its
   entries. Only one that replaces the log is written in the commit, before the follower answers. Persisting every compaction cost
   2-3 fsyncs per `SnapshotEveryEntries` per replica inside the pump (`Durable_x100` +50%, 3.9 ms tails).
-- **Compaction (copy-forward):** the store keeps a mirror of every partition's log (entry references, no data copied). With more
-  than 4 segments, every partition whose last `Reset` record is in the oldest segment is re-emitted into the head segment as a
-  `Reset` snapshot record (writing its in-memory snapshot first if it is newer than the one on disk) plus its live entries, with an
-  fsync; then the oldest segment is deleted. Superseded snapshot files are deleted after the fsync of the record that replaces them.
+- **Compaction (copy-forward):** the store keeps a mirror of every partition's log. With more than 4 segments, every partition whose
+  last `Reset` record is in the oldest segment is re-emitted into the head segment as a `Reset` snapshot record plus its live entries,
+  with one fsync; then the oldest segment is deleted. A snapshot of up to 16 KB (and a quarter of a segment for all of them) goes
+  inside the frame as `InlineSnapshot`; a larger one is written to its file first if it is newer than the one on disk. Superseded
+  snapshot files are deleted after the fsync of the record that replaces them. Before 2026-12-05 every snapshot went to its file with
+  its own fsync, inside the commit: 91 active partitions = 260 ms with the host confirming nothing, once per ~4 rolls.
 - **Open:** segments in order; a frame that fails its checks ends the replay. A failed frame followed by a valid one, or in a
-  segment other than the last, is corruption and fails the open; otherwise the torn tail is truncated. Records before a
+  segment other than the last, is corruption and fails the open; otherwise the torn tail (or the preallocated zeros, checked without
+  scanning for frames) is truncated. Records before a
   partition's first `Reset` are skipped (a partition with skipped records and no `Reset` fails the open), a snapshot file that is
   missing or does not match its record fails the open, and unreferenced snapshot files are deleted.
 - **Replicas:** a replica starts, and is rebuilt after a fault, from a copy of what its host's log holds (written plus staged), so

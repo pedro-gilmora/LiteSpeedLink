@@ -6,6 +6,14 @@ public sealed class GrainRouterOptions
     // del host: esa solo con perdida de conexion). El timer barre los plazos cada AttemptTimeoutMs / 4: vence entre 1x y 1,25x.
     public int AttemptTimeoutMs { get; init; } = 4000;
 
+    // Host medio abierto (acepta y no responde: proceso colgado, red sin RST; el keepalive TCP no lo ve): un intento al lider cacheado sin
+    // respuesta en este plazo se consulta tambien con un seguidor (la misma peticion: el dedup la hace segura), como mucho una vez por
+    // particion y plazo, rotando entre los seguidores. Si aun nombra a ese lider (Raft lo oye: un handler lento), no se hace nada; si nombra
+    // a otro, esta eligiendo o la admite el mismo, la particion pasa ya a el y sus claves se repiten alli, sin esperar AttemptTimeoutMs.
+    // Asi el failover tras un cuelgue sigue a la eleccion de Raft (1-2 s con el Raft por defecto) en vez de AttemptTimeoutMs. Las lecturas
+    // hacen lo mismo con su propia peticion. 0 lo desactiva.
+    public int LeaderCheckMs { get; init; } = 250;
+
     public int MaxInFlightPerKey { get; init; } = 16;
 
     // PartitionOptions.DedupRetentionMs de los hosts: el router confirma por debajo de ella (spec §6.6).

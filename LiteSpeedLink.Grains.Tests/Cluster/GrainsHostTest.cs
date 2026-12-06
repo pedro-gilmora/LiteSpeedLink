@@ -351,6 +351,26 @@ public class GrainsHostTest
         gate.TrySetResult();
     }
 
+    // P4c: la disponibilidad de un host se juzga por host. Sin particiones en comun el ping lo mantiene oido; uno que no arranca deja de
+    // oirse tras HostDownMs, y al arrancar se oye de nuevo.
+    [Fact]
+    public async Task HostsHearEachOtherWithoutSharedPartitions()
+    {
+        var network = new InMemoryNetwork();
+        var topology = new GrainTopology(1, [new("a", null), new("b", null), new("c", null)]) { HostDownMs = 200 };
+        var options = new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs };
+        await using var a = new GrainsHost(topology, 0, options, Raft, new MemoryRaftStateStore(), network.Transport(0));
+        await using var b = new GrainsHost(topology, 1, options, Raft, new MemoryRaftStateStore(), network.Transport(1));
+        a.Start();
+        b.Start();
+        Eventually(() => a.HostDown(2));
+        a.HostDown(1).Should().BeFalse("its pings keep it heard");
+        b.HostDown(0).Should().BeFalse();
+
+        await using var c = new GrainsHost(topology, 2, options, Raft, new MemoryRaftStateStore(), network.Transport(2));
+        c.Start();
+        Eventually(() => !a.HostDown(2));
+    }
     [Fact]
     public async Task IncarnationTakenOncePerHostRun()
     {

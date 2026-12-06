@@ -2,6 +2,7 @@ using System.Buffers;
 
 using FluentAssertions;
 
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
@@ -89,6 +90,105 @@ public class WireTest
         clientAck.Should().Be(12_000);
         source.Length.Should().Be(1);
         source[0].Should().Be(0xAB);
+    }
+
+    [Fact]
+    public void SubscribeCursorRoundTripsAndRejectsMalformedInput()
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        GrainWire.WriteSubscribeCursor(writer, new GrainPosition(3, 42, 2), 39);
+        ReadOnlySpan<byte> source = writer.WrittenSpan;
+        GrainWire.ReadSubscribeCursor(ref source, out GrainPosition? position, out long committed);
+        position.Should().Be(new GrainPosition(3, 42, 2));
+        committed.Should().Be(39);
+        source.IsEmpty.Should().BeTrue();
+
+        writer.Clear();
+        GrainWire.WriteSubscribeCursor(writer, null, 0);
+        source = writer.WrittenSpan;
+        GrainWire.ReadSubscribeCursor(ref source, out position, out committed);
+        position.Should().BeNull();
+        committed.Should().Be(0);
+
+        Action unknownFlags = () => ReadCursor([4]);
+        unknownFlags.Should().Throw<InvalidDataException>();
+        Action truncated = () => ReadCursor([1, 3, 42]);
+        truncated.Should().Throw<InvalidDataException>();
+        Action trailing = () => ReadCursor([0, 0, 1]);
+        trailing.Should().Throw<InvalidDataException>();
+        Action invalidPosition = () => ReadCursor([1, 0, 42, 0, 0]);
+        invalidPosition.Should().Throw<InvalidDataException>();
+
+        static void ReadCursor(byte[] bytes)
+        {
+            ReadOnlySpan<byte> input = bytes;
+            GrainWire.ReadSubscribeCursor(ref input, out _, out _);
+        }
+    }
+
+    [Fact]
+    public void SubscribeFrontierAndAdmissionRoundTrip()
+    {
+        var start = new GrainPosition(3, 42, int.MaxValue);
+        var writer = new ArrayBufferWriter<byte>();
+        GrainWire.WriteSubscribeCursor(writer, null, 39, start);
+        ReadOnlySpan<byte> source = writer.WrittenSpan;
+        GrainWire.ReadSubscribeCursor(ref source, out GrainPosition? after, out long committed, out GrainPosition? decodedStart);
+        after.Should().BeNull();
+        committed.Should().Be(39);
+        decodedStart.Should().Be(start);
+        source.IsEmpty.Should().BeTrue();
+
+        writer.Clear();
+        GrainWire.WriteSubscribeStart(writer, start, 39);
+        source = writer.WrittenSpan;
+        GrainWire.ReadSubscribeStart(ref source, out GrainPosition decoded, out committed);
+        decoded.Should().Be(start);
+        committed.Should().Be(39);
+
+        Action invalidStart = () => GrainWire.WriteSubscribeStart(new ArrayBufferWriter<byte>(), new GrainPosition(3, 42, 0), 39);
+        invalidStart.Should().Throw<ArgumentOutOfRangeException>();
+        Action truncated = () => ReadStart([3, 42]);
+        truncated.Should().Throw<InvalidDataException>();
+        Action trailing = () => ReadStart([3, 42, 39, 0]);
+        trailing.Should().Throw<InvalidDataException>();
+
+        static void ReadStart(byte[] bytes)
+        {
+            ReadOnlySpan<byte> input = bytes;
+            GrainWire.ReadSubscribeStart(ref input, out _, out _);
+        }
+    }
+
+    [Fact]
+    public void StreamItemsRoundTripAndRejectInvalidData()
+    {
+        StreamItem[] items =
+        [
+            new(StreamItemKind.Event, new GrainPosition(3, 42, 2), 39, new byte[] { 10, 20 }),
+            new(StreamItemKind.Rewind, new GrainPosition(2, 20, 1), 39, default),
+            new(StreamItemKind.NotLeader, default, 39, default, 3),
+            new(StreamItemKind.Lost, default, 39, default),
+            new(StreamItemKind.Overflow, default, 39, default),
+        ];
+        foreach (StreamItem item in items)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            GrainWire.WriteStreamItem(writer, item);
+            StreamItem decoded = GrainWire.ReadStreamItem(writer.WrittenMemory);
+            decoded.Kind.Should().Be(item.Kind);
+            decoded.Position.Should().Be(item.Position);
+            decoded.Committed.Should().Be(item.Committed);
+            decoded.LeaderHint.Should().Be(item.LeaderHint);
+            decoded.Data.ToArray().Should().Equal(item.Data.ToArray());
+        }
+
+        Action unknownKind = () => GrainWire.ReadStreamItem(new byte[] { 255 });
+        unknownKind.Should().Throw<InvalidDataException>();
+        Action truncated = () => GrainWire.ReadStreamItem(new byte[] { 0, 1 });
+        truncated.Should().Throw<InvalidDataException>();
+        Action extra = () => GrainWire.ReadStreamItem(new byte[] { 2, 0, 0, 0, 0, 1 });
+        extra.Should().Throw<InvalidDataException>();
     }
 
     [Fact]
@@ -272,7 +372,7 @@ public class WireTest
     public void UnknownEntryKindThrows()
     {
         var writer = new ArrayBufferWriter<byte>();
-        RaftWire.WriteBatch(writer, [new RaftEnvelope(0, 0, new RaftMessage { Entries = [new RaftEntry(1, 1, (RaftEntryKind)2, default)] })]);
+        RaftWire.WriteBatch(writer, [new RaftEnvelope(0, 0, new RaftMessage { Entries = [new RaftEntry(1, 1, (RaftEntryKind)3, default)] })]);
 
         Action unknownKind = () => RaftWire.ReadBatch(writer.WrittenMemory, new List<RaftEnvelope>());
         unknownKind.Should().Throw<InvalidDataException>();

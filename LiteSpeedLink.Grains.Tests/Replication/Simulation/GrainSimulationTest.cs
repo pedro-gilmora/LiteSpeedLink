@@ -37,6 +37,11 @@ public class GrainSimulationTest(ITestOutputHelper output)
         results.Sum(r => r.FailedCalls).Should().BePositive();
         results.Sum(r => r.DurableReplies).Should().BePositive();
         results.Sum(r => r.SnapshotsInstalled).Should().BePositive();
+        results.Sum(r => r.SubEvents).Should().BePositive("subscribers receive events");
+        results.Sum(r => r.SubRewinds).Should().BePositive("tentative subscribers are rewound after failover");
+        results.Sum(r => r.SubOverflows).Should().BePositive("small subscriber buffers overflow and resume");
+        results.Sum(r => r.SubLosts).Should().BePositive("a resume beyond a small event window is Lost, never a silent gap");
+        results.Sum(r => r.LogReplays).Should().BePositive("Log units materialize their state by replaying the logged calls");
     }
 
     [Theory]
@@ -66,7 +71,7 @@ public class GrainSimulationTest(ITestOutputHelper output)
     {
         var watch = Stopwatch.StartNew();
         var results = new GrainSimulationResult[seeds];
-        Parallel.For(0, seeds, k => results[k] = new GrainSimulation(settings(k + 1)).Run());
+        SeedRunner.For(seeds, k => results[k] = new GrainSimulation(settings(k + 1)).Run());
         output.WriteLine(
             $"{seeds} seeds in {watch.Elapsed.TotalSeconds:F1} s: events {results.Sum(r => r.Events)}, calls {results.Sum(r => r.Calls)}, "
             + $"entries {results.Sum(r => r.Entries)}, replays {results.Sum(r => r.Replays)}, confirms {results.Sum(r => r.Confirms)}, "
@@ -77,7 +82,9 @@ public class GrainSimulationTest(ITestOutputHelper output)
             + $"{results.Sum(r => r.SnapshotsInstalled)}, min calls per seed {results.Min(r => r.Calls)}; stated limit "
             + $"{results.Sum(r => r.StatedLimit)} in {results.Count(r => r.StatedLimit > 0)} seeds (expired result "
             + $"{results.Sum(r => r.ExpiredResults)}), first: "
-            + $"{results.FirstOrDefault(r => r.StatedLimitEvidence is not null)?.StatedLimitEvidence ?? "none"}");
+            + $"{results.FirstOrDefault(r => r.StatedLimitEvidence is not null)?.StatedLimitEvidence ?? "none"}; subscriptions: events "
+            + $"{results.Sum(r => r.SubEvents)}, rewinds {results.Sum(r => r.SubRewinds)}, lost {results.Sum(r => r.SubLosts)}, overflows "
+            + $"{results.Sum(r => r.SubOverflows)}, (re)subscriptions {results.Sum(r => r.SubResumes)}; log replays {results.Sum(r => r.LogReplays)}");
         return results;
     }
 }

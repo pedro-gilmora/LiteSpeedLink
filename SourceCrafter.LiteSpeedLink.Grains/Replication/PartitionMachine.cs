@@ -43,8 +43,10 @@ public sealed class PartitionMachine<TKey, TCodec>
     // [Durable] y fallidos grabados que esperan su entry aplicado.
     readonly Dictionary<(ulong ClientId, TKey Key, long Seq), long> _awaiting = new();
 
-    // ponytail: busqueda lineal de aparcados; los huecos son raros (spec 6.5), indice por par si pesa.
+    // Aparcados en orden de llegada (ParkedAt crece: reloj monotono, y nunca se reordenan), como mucho PartitionOptions.MaxParked, y su
+    // indice por (cliente, clave, seq): la admision y la liberacion no recorren la particion.
     readonly List<long> _parked = new();
+    readonly Dictionary<(ulong ClientId, TKey Key, long Seq), long> _parkedIndex = new();
     readonly Dictionary<TKey, Batch> _staged = new();
     readonly List<TKey> _stagedOrder = new();
 
@@ -95,7 +97,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         _options = options;
         _stateSource = stateSource;
         State = node.Log.Snapshot is { } snapshot
-            ? PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, options)
+            ? PartitionState<TKey, TCodec>.ReadSnapshot(RaftConfig.SnapshotBody(snapshot.Data), options)
             : new PartitionState<TKey, TCodec>(options);
         _compactedIndex = _applied = node.Log.Snapshot?.LastIndex ?? 0;
         _lastSnapshotBytes = node.Log.Snapshot?.Data.Length ?? 0;
@@ -121,6 +123,15 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// maquina. Sin asignar, se serializa en linea en <see cref="Advance"/> (simulaciones y pruebas deterministas).
     /// </summary>
     public Action<SnapshotJob>? SnapshotOffload { get; init; }
+
+    /// <summary>Reaplicador de una unidad Log (spec 6.1): el estado se materializa con el desde las llamadas grabadas. null en unidades State.</summary>
+    public LogReplayer<TKey>? Replayer
+    {
+        get => _replayer;
+        init => State.Replayer = _replayer = value;
+    }
+
+    readonly LogReplayer<TKey>? _replayer;
 
     /// <summary>Eventos de un entry recien propuesto por este lider (tentativos), con su termino e indice; solo entries con eventos.</summary>
     public EventsHook<TKey>? EventsProposed { get; init; }
@@ -154,9 +165,11 @@ public sealed class PartitionMachine<TKey, TCodec>
     {
         readonly PartitionSnapshotView<TKey, TCodec> _view;
         readonly long _sizeHint;
+        readonly byte[] _header;
 
-        internal SnapshotJob(PartitionSnapshotView<TKey, TCodec> view, long index, long generation, long sizeHint) =>
-            (_view, Index, Generation, _sizeHint) = (view, index, generation, sizeHint);
+        // header: la configuracion Raft en index (RaftNode.SnapshotHeader), tomada en el hilo de la maquina al capturar.
+        internal SnapshotJob(PartitionSnapshotView<TKey, TCodec> view, long index, long generation, long sizeHint, byte[] header) =>
+            (_view, Index, Generation, _sizeHint, _header) = (view, index, generation, sizeHint, header);
 
         public long Index { get; }
 
@@ -171,6 +184,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             try
             {
                 var writer = new ArrayBufferWriter<byte>(InitialCapacity(_sizeHint));
+                writer.Write(_header);
                 _view.Write(writer);
                 Data = writer.WrittenMemory;
             }
@@ -278,19 +292,28 @@ public sealed class PartitionMachine<TKey, TCodec>
             return Reject(CallStatus.Pending, committed, 0, raft.HeartbeatIntervalMs);
         }
 
+        // Tope de aparcados de la particion: una llamada con hueco espera fuera (Pending, el cliente la reenvia tras un latido). Un par recien
+        // creado para ella no queda huerfano.
+        if (request.Seq != next && _parked.Count >= _options.MaxParked)
+        {
+            if (!exists) _pairs.Remove((request.ClientId, request.Key));
+            return Reject(CallStatus.Pending, committed, 0, raft.HeartbeatIntervalMs);
+        }
+
         long ticket = ++_nextTicket;
         long term = Node.Term;
         long stamp = Stamp(now);
         if (request.Seq == next)
         {
             pair.Executing = ticket;
-            _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Executing, 0));
+            _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Executing, 0, stamp));
             return new Admission(AdmissionKind.Execute, ticket, term, stamp, CallStatus.Ok, default, committed, 0, 0);
         }
 
         pair.Parked++;
-        _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Parked, now));
+        _tickets.Add(ticket, new Ticket(request.ClientId, request.Key, request.Seq, request.ClientAck, request.Durable, term, TicketPhase.Parked, now, 0));
         _parked.Add(ticket);
+        _parkedIndex.Add((request.ClientId, request.Key, request.Seq), ticket);
         return new Admission(AdmissionKind.Parked, ticket, term, stamp, CallStatus.Ok, default, committed, 0, 0);
     }
 
@@ -317,8 +340,16 @@ public sealed class PartitionMachine<TKey, TCodec>
         return Record(ticket, StateMode.Source, default, result, failed, now, events);
     }
 
+    /// <summary>
+    /// Graba una llamada de una unidad Log (spec 6.1): sin estado; el entry lleva su operacion, el reloj de su admision y sus args, y cada replica
+    /// la reaplica con <see cref="Replayer"/>. <paramref name="args"/> debe seguir valido hasta el Flush.
+    /// </summary>
+    public bool RecordLog(long ticket, int op, ReadOnlyMemory<byte> args, ReadOnlyMemory<byte> result, bool failed, long now,
+        ReadOnlySpan<ReadOnlyMemory<byte>> events = default) =>
+        Record(ticket, StateMode.None, default, result, failed, now, events, (op, args));
+
     bool Record(long ticket, StateMode mode, ReadOnlyMemory<byte> newState, ReadOnlyMemory<byte> result, bool failed, long now,
-        ReadOnlySpan<ReadOnlyMemory<byte>> events)
+        ReadOnlySpan<ReadOnlyMemory<byte>> events, (int Op, ReadOnlyMemory<byte> Args)? log = null)
     {
         SyncLeadership();
         if (!_tickets.TryGetValue(ticket, out Ticket t))
@@ -348,7 +379,15 @@ public sealed class PartitionMachine<TKey, TCodec>
             batch.State = newState;
         }
 
-        batch!.Calls.Add(new CallRecord(t.ClientId, t.Seq, t.ClientAck, t.Durable, failed, t.Durable || failed ? result : default));
+        var record = new CallRecord(t.ClientId, t.Seq, t.ClientAck, t.Durable, failed, t.Durable || failed ? result : default);
+        if (log is { } call)
+        {
+            if (batch!.HasState) throw new InvalidOperationException("A Log unit records no state.");
+            batch.Log = true;
+            record = record with { Op = call.Op, Clock = t.Clock, Args = call.Args };
+        }
+
+        batch!.Calls.Add(record);
         foreach (ReadOnlyMemory<byte> e in events) batch.Events.Add(e);
 
         ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, (t.ClientId, t.Key));
@@ -404,8 +443,9 @@ public sealed class PartitionMachine<TKey, TCodec>
 
                 _writer.ResetWrittenCount();
                 KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
-                    CollectionsMarshal.AsSpan(batch.Events));
-                if (!Node.Propose(_writer.WrittenSpan.ToArray(), now, send: false))
+                    CollectionsMarshal.AsSpan(batch.Events), batch.Log);
+                // El log copia los bytes a sus bloques: el writer se reutiliza en la siguiente clave.
+                if (!Node.Propose(_writer.WrittenMemory, now, send: false))
                 {
                     _pushedBack = true;
                     break;
@@ -431,6 +471,11 @@ public sealed class PartitionMachine<TKey, TCodec>
         Node.Replicate(now);
     }
 
+    bool _snapshotRequested;
+
+    /// <summary>P4d: snapshot en el siguiente <see cref="Advance"/> aunque no se llegue a los umbrales, si hay algo aplicado desde el ultimo.</summary>
+    public void RequestSnapshot() => _snapshotRequested = true;
+
     // Pasos 3-5 del drenaje de RaftNode; el llamador ya hizo los pasos 1-2 (estado duro y mensajes).
     public void Advance(long now)
     {
@@ -438,6 +483,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         if (Node.TakeSnapshotToInstall() is { } snapshot)
         {
             State = PartitionState<TKey, TCodec>.ReadSnapshot(snapshot.Data, _options);
+            State.Replayer = _replayer;
             _compactedIndex = _applied = snapshot.LastIndex;
             _bytesSinceSnapshot = 0;
             _lastSnapshotBytes = snapshot.Data.Length;
@@ -459,21 +505,23 @@ public sealed class PartitionMachine<TKey, TCodec>
 
         _committed.Clear();
 
-        if (!_snapshotInFlight
-            && (_applied - _compactedIndex >= _options.SnapshotEveryEntries || _bytesSinceSnapshot >= _options.SnapshotMinBytes)
-            && _bytesSinceSnapshot >= _lastSnapshotBytes && _applied > _compactedIndex)
+        if (!_snapshotInFlight && _applied > _compactedIndex
+            && (_snapshotRequested || (_applied - _compactedIndex >= _options.SnapshotEveryEntries || _bytesSinceSnapshot >= _options.SnapshotMinBytes)
+                && _bytesSinceSnapshot >= _lastSnapshotBytes))
         {
+            _snapshotRequested = false;
             _bytesSinceSnapshot = 0;
             if (SnapshotOffload is { } offload && _lastSnapshotBytes >= _options.AsyncSnapshotMinBytes)
             {
                 // Fuera de este hilo: lo aplicado sigue; CompleteSnapshot lo instala despues (spec 6.2).
                 _snapshotInFlight = true;
-                offload(new SnapshotJob(State.Capture(), _applied, _stateGeneration, _lastSnapshotBytes));
+                offload(new SnapshotJob(State.Capture(), _applied, _stateGeneration, _lastSnapshotBytes, Node.SnapshotHeader(_applied)));
             }
             else
             {
                 // En linea y sin capturar (capturar copia los resultados guardados de cada registro de dedup).
                 var writer = new ArrayBufferWriter<byte>(SnapshotJob.InitialCapacity(_lastSnapshotBytes));
+                Node.WriteSnapshotHeader(writer, _applied);
                 State.WriteSnapshot(writer);
                 Node.Compact(_applied, writer.WrittenMemory);
                 _compactedIndex = _applied;
@@ -495,21 +543,9 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     /// <summary>
     /// Primer instante en que <see cref="Advance"/> tiene trabajo propio sin mensajes ni llamadas: el vencimiento del aparcado mas viejo
-    /// (<see cref="PartitionOptions.GapWaitMs"/>); <see cref="long.MaxValue"/> sin aparcados.
+    /// (<see cref="PartitionOptions.GapWaitMs"/>); <see cref="long.MaxValue"/> sin aparcados. El primero es el mas viejo (orden de llegada).
     /// </summary>
-    public long NextDeadline
-    {
-        get
-        {
-            long next = long.MaxValue;
-            foreach (long id in _parked)
-            {
-                next = Math.Min(next, _tickets[id].ParkedAt + _options.GapWaitMs);
-            }
-
-            return next;
-        }
-    }
+    public long NextDeadline => _parked.Count == 0 ? long.MaxValue : _tickets[_parked[0]].ParkedAt + _options.GapWaitMs;
 
     /// <summary>
     /// Handoff planificado en curso (spec 6.8). Se acaba al perder el liderazgo (Fence), si la transferencia del nodo aborta (sigue de lider
@@ -559,6 +595,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         _parked.Clear();
+        _parkedIndex.Clear();
         ContinueHandoff(now);
     }
 
@@ -704,17 +741,26 @@ public sealed class PartitionMachine<TKey, TCodec>
         {
             long id = _parked[i];
             Ticket t = _tickets[id];
+
+            // En orden de llegada: desde el primero sin vencer, ninguno vence.
+            if (now - t.ParkedAt < _options.GapWaitMs)
+            {
+                for (; i < _parked.Count; i++) _parked[keep++] = _parked[i];
+                break;
+            }
+
             var pairId = (t.ClientId, t.Key);
             ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, pairId);
 
             // Con el predecesor ejecutandose el hueco se esta llenando: no se expira.
-            if (now - t.ParkedAt < _options.GapWaitMs || pair.Executing != 0)
+            if (pair.Executing != 0)
             {
                 _parked[keep++] = id;
                 continue;
             }
 
             _tickets.Remove(id);
+            _parkedIndex.Remove((t.ClientId, t.Key, t.Seq));
             pair.Parked--;
             if (pair.Executing == 0 && pair.Parked == 0 && pair.Uncommitted == 0)
             {
@@ -729,38 +775,22 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     void Release(ulong clientId, TKey key, long seq, ref Pair pair, long now)
     {
-        for (int i = 0; i < _parked.Count; i++)
+        if (!_parkedIndex.Remove((clientId, key, seq), out long id))
         {
-            long id = _parked[i];
-            Ticket t = _tickets[id];
-            if (t.Seq != seq || t.ClientId != clientId || !t.Key.Equals(key))
-            {
-                continue;
-            }
-
-            _parked.RemoveAt(i);
-            pair.Parked--;
-            pair.Executing = id;
-            _tickets[id] = t with { Phase = TicketPhase.Executing };
-            _released.Add(new Admission(
-                AdmissionKind.Execute, id, t.StartTerm, Stamp(now), CallStatus.Ok, default, State.Watermark(clientId, key), 0, 0));
             return;
         }
+
+        _parked.Remove(id);
+        Ticket t = _tickets[id];
+        pair.Parked--;
+        pair.Executing = id;
+        long stamp = Stamp(now);
+        _tickets[id] = t with { Phase = TicketPhase.Executing, Clock = stamp };
+        _released.Add(new Admission(
+            AdmissionKind.Execute, id, t.StartTerm, stamp, CallStatus.Ok, default, State.Watermark(clientId, key), 0, 0));
     }
 
-    bool IsParked(ulong clientId, TKey key, long seq)
-    {
-        foreach (long id in _parked)
-        {
-            Ticket t = _tickets[id];
-            if (t.Seq == seq && t.ClientId == clientId && t.Key.Equals(key))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    bool IsParked(ulong clientId, TKey key, long seq) => _parkedIndex.ContainsKey((clientId, key, seq));
 
     // Lectura por lease del termino: la primera vez lo comprometido es todo el log, asi que las fronteras tentativas parten de las
     // comprometidas y el tiempo de entrada continua el del log (LastTimestamp), no el origen del reloj de este nodo.
@@ -835,6 +865,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         _pairs.Clear();
         _awaiting.Clear();
         _parked.Clear();
+        _parkedIndex.Clear();
         _staged.Clear();
         _stagedOrder.Clear();
         _pushedBack = false;
@@ -850,7 +881,8 @@ public sealed class PartitionMachine<TKey, TCodec>
 
     enum StateMode : byte { None, Bytes, Source }
 
-    readonly record struct Ticket(ulong ClientId, TKey Key, long Seq, long ClientAck, bool Durable, long StartTerm, TicketPhase Phase, long ParkedAt);
+    // Clock: sello de la admision Execute (Admission.Timestamp), el reloj que ve el handler y que una unidad Log graba con la llamada.
+    readonly record struct Ticket(ulong ClientId, TKey Key, long Seq, long ClientAck, bool Durable, long StartTerm, TicketPhase Phase, long ParkedAt, long Clock);
 
     struct Pair
     {
@@ -870,9 +902,13 @@ public sealed class PartitionMachine<TKey, TCodec>
         public readonly List<CallRecord> Calls = new();
         public readonly List<ReadOnlyMemory<byte>> Events = new();
 
+        // Unidad Log: llamadas con operacion, reloj y args, sin estado.
+        public bool Log;
+
         public void Reset()
         {
             HasState = false;
+            Log = false;
             Serialize = false;
             State = default;
             Calls.Clear();

@@ -54,6 +54,9 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
     long _messagesSent;
     long _sendFailures;
 
+    // P4c: aviso de cada trama enviada a un par (el host sabe a quien no ha escrito y le hace ping).
+    public Action<int>? Sent { get; init; }
+
     public OutboundPump(IRaftStateStore store, IRaftTransport transport, int selfIndex, int hostCount, Action<Exception> onFault, RaftMessagePool? messages = null)
     {
         ArgumentNullException.ThrowIfNull(store);
@@ -266,6 +269,7 @@ public sealed class OutboundPump : IReplicaOutbox, IThreadPoolWorkItem
         Memory<byte> written = MemoryMarshal.AsMemory(_items.WrittenMemory);
         prefix[..size].CopyTo(written.Span[(CountReserve - size)..]);
         ReadOnlyMemory<byte> frame = written[(CountReserve - size)..length];
+        Sent?.Invoke(peer);
         try
         {
             await _transport.SendAsync(peer, frame, CancellationToken.None).ConfigureAwait(false);

@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using SourceCrafter.LiteSpeedLink.Generation;
 
 namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
@@ -53,12 +54,18 @@ internal sealed class GrainModel
     private static readonly DiagnosticDescriptor BadReplication = new("LSLGR008", "Invalid grain replication",
         "Grain unit '{0}' has Replicas = {1} and Partitions = {2}: Replicas must be 1, 3 or 5 and Partitions between 1 and 65536.", Category, DiagnosticSeverity.Error, true);
 
+    private static readonly DiagnosticDescriptor BadMaxReplicas = new("LSLGR036", "Invalid MaxReplicas",
+        "Grain unit '{0}' has MaxReplicas = {1}: it must be 0 or an odd number >= Replicas ({2}), and only on a replicated unit.", Category, DiagnosticSeverity.Error, true);
+
     private static readonly DiagnosticDescriptor InputReturns = new("LSLGR009", "Replicated input returns a value",
         "Operation '{1}' of replicated grain unit '{0}' returns a value but is not [Durable]: a replicated input returns no value (ValueTask, Task or void).",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicatedStream = new("LSLGR010", "Replicated stream operation",
-        "Operation '{1}' of replicated grain unit '{0}' streams its result; replicated streams are not supported yet.", Category, DiagnosticSeverity.Error, true);
+        "Operation '{1}' of replicated grain unit '{0}' must stream GrainEvent<TEvent> matching the grain's event type.", Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor StreamShape = new("LSLGR031", "Invalid replicated stream parameters",
+        "Stream operation '{1}' of replicated grain unit '{0}' accepts only its key and an optional CancellationToken.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor MissingState = new("LSLGR011", "Replicated grain without Grain<TState>",
         "Replicated grain '{0}' must derive from Grain<TState> (or Grain<TState, TEvent>).", Category, DiagnosticSeverity.Error, true);
@@ -78,6 +85,17 @@ internal sealed class GrainModel
         "Event union '{1}' of grain unit '{0}' has value-type case '{2}': a union stores its case as object, so each publish boxes it. Prefer a record class.",
         Category, DiagnosticSeverity.Info, true);
 
+    private static readonly DiagnosticDescriptor NonDeterministicCall = new("LSLGR033", "Non-deterministic call in a Log-mode grain",
+        "Grain unit '{0}' is Replication = Log, and operation '{1}' uses '{2}': a replica that replays the call gets another value. Use the grain's Clock or Random, and keep I/O out of Log handlers.",
+        Category, DiagnosticSeverity.Warning, true);
+
+    private static readonly DiagnosticDescriptor AsyncLogOperation = new("LSLGR034", "Asynchronous operation in a Log-mode grain",
+        "Operation '{1}' of grain unit '{0}' is async, but the unit is Replication = Log: every replica replays its calls synchronously.",
+        Category, DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor LogNotReplicated = new("LSLGR035", "Replication = Log on a non-replicated unit",
+        "Grain unit '{0}' sets Replication = Log, but it is not replicated (Replicas = 3 or 5 on the contract's [Grain]).", Category, DiagnosticSeverity.Error, true);
+
     private static readonly DiagnosticDescriptor ReplicatedInterleave = new("LSLGR013", "Reentrant or [Interleave] on a replicated unit",
         "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
 
@@ -95,7 +113,7 @@ internal sealed class GrainModel
         "Grain unit '{0}' is replicated or placed across hosts ([GrainCluster]) and needs a reference to SourceCrafter.LiteSpeedLink.Grains.Network.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicationOnClass = new("LSLGR018", "Replication declared on the grain class",
-        "Grain '{0}' sets Replicas, Partitions, Id or Durability on its class; declare them on the contract's [Grain], which is what the generated client sees.",
+        "Grain '{0}' sets Replicas, MaxReplicas, Partitions, Id, Durability or Replication on its class; declare them on the contract's [Grain], which is what the generated client sees.",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ClientRule = new("LSLGR019", "Client of an invalid grain contract",
@@ -160,6 +178,8 @@ internal sealed class GrainModel
 
     public int Replicas { get; private set; } = 1;
 
+    public int MaxReplicas { get; private set; }
+
     public int Partitions { get; private set; } = 1024;
 
     public bool IsReplicated => Replicas != 1;
@@ -191,6 +211,9 @@ internal sealed class GrainModel
         _ => $"(global::SourceCrafter.LiteSpeedLink.GrainDurability)({Durability})",
     };
 
+    /// <summary><c>[Grain(Replication)]</c> del contrato: valor de <c>GrainReplication</c> (0 = State, 1 = Log).</summary>
+    public int Replication { get; private set; }
+
     /// <summary>Operaciones replicadas o colocadas; <c>Index</c> solo nombra sus miembros generados (el cable lleva el id de operacion de LSL).</summary>
     public List<ReplicatedOp> Operations { get; } = [];
 
@@ -202,6 +225,8 @@ internal sealed class GrainModel
     public string? EventFullName { get; private set; }
 
     public ITypeSymbol? EventType { get; private set; }
+
+    public ITypeSymbol? StreamEventType { get; private set; }
 
     /// <summary>Clave del <c>IGrainStorage</c> de un grain persistente (<c>[Grain(Storage)]</c>, solo <c>Replicas = 1</c>), o null.</summary>
     public string? Storage { get; private set; }
@@ -217,7 +242,8 @@ internal sealed class GrainModel
     public List<Diagnostic> Diagnostics { get; } = [];
 
     // Solo los errores invalidan la unidad: un aviso (LSLGR032) no debe dejarla sin generar.
-    public bool IsValid => !Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
+    // Sin clave (ninguna operacion) no hay nada que enrutar ni tabla que tipar: no se emite nada para la unidad (antes, "GrainTable<, ...>").
+    public bool IsValid => KeyType is not null && !Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
 
     /// <summary>Campo de la tabla: lleva el nombre del miembro del contenedor, unico aunque dos contratos se llamen igual.</summary>
     public string Field { get; }
@@ -260,7 +286,7 @@ internal sealed class GrainModel
         if (model.IsPlaced && contractGrain is null)
             model.Diagnostics.Add(Diagnostic.Create(PlacedClassOnly, unitLocation, name, container.Symbol!.Name));
 
-        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "Partitions" or "Id" or "Durability") == true)
+        if (classGrain?.NamedArguments.Any(a => a.Key is "Replicas" or "MaxReplicas" or "Partitions" or "Id" or "Durability" or "Replication") == true)
             model.Diagnostics.Add(Diagnostic.Create(ReplicationOnClass, unitLocation, name));
 
         if (model.IdleTimeoutMs <= 0 || model.TurnTimeoutMs <= 0)
@@ -281,7 +307,10 @@ internal sealed class GrainModel
                 model.Diagnostics.Add(Diagnostic.Create(ReplicatedInterleave, unitLocation, name));
 
             model.ReadState(service.Implementation.Symbol, unitLocation);
+            if (model.Replication == 1) model.ReadDeterminism(service.Implementation.Symbol, compilation);
         }
+        else if (model.Replication == 1)
+            model.Diagnostics.Add(Diagnostic.Create(LogNotReplicated, unitLocation, name));
 
         // Storage: el de la clase si lo pone; si no, el del contrato.
         model.Storage = StorageOf(classGrain) ?? StorageOf(contractGrain);
@@ -426,9 +455,11 @@ internal sealed class GrainModel
             switch (arg.Key)
             {
                 case "Replicas" when arg.Value.Value is int replicas: Replicas = replicas; break;
+                case "MaxReplicas" when arg.Value.Value is int maxReplicas: MaxReplicas = maxReplicas; break;
                 case "Partitions" when arg.Value.Value is int partitions: Partitions = partitions; break;
                 case "Id" when arg.Value.Value is int id: ExplicitId = id; break;
                 case "Durability" when arg.Value.Value is int durability: Durability = durability; break;
+                case "Replication" when arg.Value.Value is int replication: Replication = replication; break;
             }
         }
     }
@@ -442,6 +473,9 @@ internal sealed class GrainModel
 
         if (replicated && (Replicas is not (3 or 5) || Partitions is <= 0 or > 65536))
             Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
+        if (MaxReplicas != 0 && (!replicated || MaxReplicas < Replicas || MaxReplicas % 2 == 0))
+            Diagnostics.Add(Diagnostic.Create(BadMaxReplicas, unitLocation, name, MaxReplicas, Replicas));
+
         // Colocada: Partitions reparte las claves entre los hosts (Replicas = 1 ya es valido).
         else if (IsPlaced && Partitions is <= 0 or > 65536)
             Diagnostics.Add(Diagnostic.Create(BadReplication, unitLocation, name, Replicas, Partitions));
@@ -516,9 +550,25 @@ internal sealed class GrainModel
 
         if (stream)
         {
-            Diagnostics.Add(IsPlaced
-                ? Diagnostic.Create(PlacedShape, location, UnitName, method.Name, "a streamed result")
-                : Diagnostic.Create(ReplicatedStream, location, UnitName, method.Name));
+            if (IsPlaced)
+                Diagnostics.Add(Diagnostic.Create(PlacedShape, location, UnitName, method.Name, "a streamed result"));
+            else if (method.ReturnType is not INamedTypeSymbol returnType
+                || returnType.OriginalDefinition.ToDisplayString() != "System.Collections.Generic.IAsyncEnumerable<T>"
+                || returnType.TypeArguments[0] is not INamedTypeSymbol eventType
+                || eventType.OriginalDefinition.ToDisplayString() != "SourceCrafter.LiteSpeedLink.GrainEvent<TEvent>"
+                || StreamEventType is not null && !SymbolEqualityComparer.Default.Equals(StreamEventType, eventType.TypeArguments[0]))
+                Diagnostics.Add(Diagnostic.Create(ReplicatedStream, location, UnitName, method.Name));
+            else if (readOnly || method.Parameters.Any(p => !SymbolEqualityComparer.Default.Equals(p, key) && p.Type.ToDisplayString() != CancellationToken)
+                || method.Parameters.Count(p => p.Type.ToDisplayString() == CancellationToken) > 1
+                || method.Parameters.Any(p => p.RefKind is not RefKind.None || HasProcessors(p.GetAttributes()))
+                || HasProcessors(method.GetReturnTypeAttributes()) || NotReplicable(method) is not null)
+                Diagnostics.Add(Diagnostic.Create(StreamShape, location, UnitName, method.Name));
+            else
+            {
+                StreamEventType = eventType.TypeArguments[0];
+                Operations.Add(new(method, Operations.Count, durable, key, [key],
+                    method.Parameters.FirstOrDefault(p => p.Type.ToDisplayString() == CancellationToken), null, false, StreamEvent: StreamEventType));
+            }
             return;
         }
 
@@ -588,6 +638,10 @@ internal sealed class GrainModel
             return;
         }
 
+        foreach (var op in Operations.Where(op => op.StreamEvent is not null))
+            if (!SymbolEqualityComparer.Default.Equals(EventType, op.StreamEvent))
+                Diagnostics.Add(Diagnostic.Create(ReplicatedStream, op.Method.Locations.FirstOrDefault() ?? unitLocation, UnitName, op.Method.Name));
+
         StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
         if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)
@@ -600,6 +654,58 @@ internal sealed class GrainModel
         Disposal = impl!.AllInterfaces.Any(i => i.ToDisplayString() == "System.IAsyncDisposable") ? 2
             : impl.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable") ? 1
             : 0;
+    }
+
+    // Spec 6.11: llamadas cuyo valor cambia entre la ejecucion en el lider y su reaplicacion. Sintactico y solo en el cuerpo de la operacion:
+    // cubre los casos comunes, no todos (un metodo auxiliar que los use no se ve).
+    private static readonly HashSet<string> NonDeterministicMembers =
+    [
+        "System.DateTime.Now", "System.DateTime.UtcNow", "System.DateTime.Today", "System.DateTimeOffset.Now", "System.DateTimeOffset.UtcNow",
+        "System.Environment.TickCount", "System.Environment.TickCount64", "System.Random.Shared", "System.Guid.NewGuid", "System.Threading.Tasks.Task.Delay",
+    ];
+
+    private static readonly HashSet<string> NonDeterministicTypes =
+    [
+        "System.Diagnostics.Stopwatch", "System.IO.File", "System.IO.Directory", "System.IO.FileStream", "System.Net.Http.HttpClient",
+        "System.Net.Sockets.Socket", "System.Console",
+    ];
+
+    /// <summary>Unidad Log (spec 6.1, 6.11): cada operacion de escritura de la clase es sincrona (LSLGR034) y sin llamadas no deterministas comunes (LSLGR033).</summary>
+    private void ReadDeterminism(ITypeSymbol? impl, Compilation compilation)
+    {
+        if (impl is null) return;
+        foreach (var op in Operations.Where(op => op.ReadStalenessMs < 0 && op.StreamEvent is null))
+        {
+            if (impl.FindImplementationForInterfaceMember(op.Method) is not IMethodSymbol method) continue;
+            if (method.IsAsync)
+                Diagnostics.Add(Diagnostic.Create(AsyncLogOperation, method.Locations.FirstOrDefault(), UnitName, op.Method.Name));
+
+            var reported = new HashSet<string>();
+            foreach (var reference in method.DeclaringSyntaxReferences)
+            {
+                var body = reference.GetSyntax();
+                var semantic = compilation.GetSemanticModel(body.SyntaxTree);
+                foreach (var node in body.DescendantNodes())
+                {
+                    if (node is not (MemberAccessExpressionSyntax or BaseObjectCreationExpressionSyntax)) continue;
+                    if (semantic.GetSymbolInfo(node).Symbol is not { } symbol || NonDeterministic(symbol) is not { } what || !reported.Add(what)) continue;
+                    Diagnostics.Add(Diagnostic.Create(NonDeterministicCall, node.GetLocation(), UnitName, op.Method.Name, what));
+                }
+            }
+        }
+    }
+
+    private static string? NonDeterministic(ISymbol symbol)
+    {
+        var type = symbol.ContainingType?.ToDisplayString();
+        if (type is null) return null;
+        if (symbol is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor)
+            return type == "System.Random" && constructor.Parameters.Length == 0 ? "new Random()"
+                : NonDeterministicTypes.Contains(type) ? "new " + symbol.ContainingType!.Name + "(...)"
+                : null;
+
+        var member = type + "." + symbol.Name;
+        return NonDeterministicMembers.Contains(member) || NonDeterministicTypes.Contains(type) ? member : null;
     }
 
     /// <summary>Resultado (null si no devuelve), si se espera, y si es un stream (IAsyncEnumerable/IEnumerable, como LSL).</summary>
@@ -696,4 +802,5 @@ internal sealed record ReplicatedOp(
     ITypeSymbol? Result,
     bool Awaitable,
     // MaxStalenessMs de una lectura [ReadOnly] (>= 0); -1 si no es lectura.
-    int ReadStalenessMs = -1);
+    int ReadStalenessMs = -1,
+    ITypeSymbol? StreamEvent = null);

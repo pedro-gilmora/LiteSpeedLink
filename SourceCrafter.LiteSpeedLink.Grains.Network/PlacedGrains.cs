@@ -73,6 +73,10 @@ public static class PlacedReply
 /// siguientes van al siguiente host.</item>
 /// <item>Conexion perdida sin llamada en vuelo (<c>StreamConnection.ConnectionLost</c> de LSL): el host queda sospechoso al momento, y la
 /// siguiente llamada va directa al siguiente host sin gastar el plazo de connect en el caido.</item>
+/// <item>Sin respuesta en <see cref="GrainsOptions.PlacedCallTimeoutMs"/> (host medio abierto o lento): <see cref="TimeoutException"/>
+/// (quizas se ejecuto: no se repite) y el host queda sospechoso; las siguientes van al siguiente por rango. Un host que tampoco responde a
+/// la sonda de la vigilancia de silencio (<see cref="GrainsOptions.HostSilenceMs"/>) pierde su conexion antes: la llamada en vuelo falla
+/// con <see cref="IOException"/>.</item>
 /// <item>Vencida la sospecha, una sola llamada vuelve a probar el host (las demas siguen en el siguiente hasta que responda).</item>
 /// </list>
 /// Por llamada: el cuerpo va en un buffer del pool escrito en la trama de LSL y la respuesta se lee del buffer del transporte (sin los
@@ -85,8 +89,12 @@ public sealed class PlacedRouter<TKey, TCodec>
     readonly GrainsClient _client;
     readonly int _unit;
     readonly int _partitions;
-    // Rango de todos los hosts por particion, perezoso: dos hilos que lo calculen a la vez escriben el mismo valor.
-    readonly int[]?[] _ranks;
+    // Rango de los hosts activos por particion y la topologia con que se calculo, perezoso: dos hilos que lo calculen a la vez escriben el
+    // mismo valor. P4: con otra lista (GrainsClient.ApplyTopology) se recalcula; el dueno de algunas claves cambia y su estado sigue en el
+    // almacen, protegido por los etags.
+    readonly Ranked?[] _ranks;
+
+    sealed record Ranked(GrainTopology Topology, int[] Ranks);
 
     internal PlacedRouter(GrainsClient client, int unit, int partitions)
     {
@@ -94,7 +102,7 @@ public sealed class PlacedRouter<TKey, TCodec>
         _client = client;
         _unit = unit;
         _partitions = partitions;
-        _ranks = new int[]?[partitions];
+        _ranks = new Ranked?[partitions];
     }
 
     /// <summary>Diagnostico: el dueno de la clave (rango 0), sin contar sospechas.</summary>
@@ -103,11 +111,12 @@ public sealed class PlacedRouter<TKey, TCodec>
 
     int[] Ranks(int partition)
     {
-        if (Volatile.Read(ref _ranks[partition]) is { } ranks) return ranks;
+        GrainTopology topology = _client.Topology;
+        if (Volatile.Read(ref _ranks[partition]) is { } cached && ReferenceEquals(cached.Topology, topology)) return cached.Ranks;
 
-        ranks = new int[_client.Topology.Count];
-        Placement.Replicas(_client.Topology, _unit, partition, ranks);
-        Volatile.Write(ref _ranks[partition], ranks);
+        var ranks = new int[topology.ActiveCount];
+        Placement.Replicas(topology, _unit, partition, ranks, PlacementScope.Active);
+        Volatile.Write(ref _ranks[partition], new Ranked(topology, ranks));
         return ranks;
     }
 
@@ -115,14 +124,22 @@ public sealed class PlacedRouter<TKey, TCodec>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<TOut> CallAsync<TOut>(TKey key, byte[] body, int length, RawReader<TOut> read, CancellationToken token)
     {
+        // Plazo de toda la llamada (GrainsOptions.PlacedCallTimeoutMs); el token del llamador lo cancela tambien, sin CTS enlazado.
+        int timeoutMs = _client.PlacedCallTimeoutMs;
+        CancellationTokenSource? deadline = timeoutMs < 0 ? null : CallDeadline.Rent(timeoutMs);
+        CancellationTokenRegistration caller = deadline is not null && token.CanBeCanceled
+            ? token.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), deadline)
+            : default;
+        CancellationToken callToken = deadline?.Token ?? token;
+        int host = -1;
         try
         {
             int[] ranks = Ranks(Placement.Partition<TKey, TCodec>(key, _partitions));
-            var request = new PlacedRequest(_client.Epoch, _unit, body, length);
+            var request = new PlacedRequest(_client.ClusterId, _unit, body, length);
 
             for (int attempt = 1; ; attempt++)
             {
-                int host = _client.Target(ranks);
+                host = _client.Target(ranks);
                 GrainsPeerLink link = _client.Link(host);
                 PlacedReplyLease reply;
                 bool sending = false;
@@ -133,20 +150,30 @@ public sealed class PlacedRouter<TKey, TCodec>
                     // handshake, que puede llegar como IOException, igual que una conexion perdida en vuelo, se ve antes de enviar la llamada.
                     if (!_client.IsOpen(host))
                     {
-                        await link.GrainsPeer.DeliverAsync(request.Epoch, [], token).ConfigureAwait(false);
+                        _client.Sent(host);
+                        await link.GrainsPeer.DeliverAsync(request.Epoch, [], callToken).ConfigureAwait(false);
                         _client.Opened(host);
                     }
 
                     sending = true;
+                    _client.Sent(host);
                     reply = await link.Connection
-                        .GetRawAsync(GrainsPeerLink.InvokeOpId, request, PlacedRequest.Write, PlacedReplyLease.Read, token).ConfigureAwait(false);
+                        .GetRawAsync(GrainsPeerLink.InvokeOpId, request, PlacedRequest.Write, PlacedReplyLease.Read, callToken).ConfigureAwait(false);
                 }
-                catch (Exception e) when ((sending ? NotSent(e) : e is IOException || NotSent(e)) && !token.IsCancellationRequested)
+                catch (Exception e) when ((sending ? NotSent(e) : e is IOException or ObjectDisposedException || NotSent(e)) && !callToken.IsCancellationRequested
+                    && !_client.IsClosing)
                 {
-                    // La llamada no salio (o no se proceso): puede ir a otro host.
+                    // La llamada no salio (o no se proceso): puede ir a otro host. ObjectDisposedException antes de enviar: la vigilancia de
+                    // silencio sustituyo la conexion que esta llamada ya habia tomado.
                     _client.Suspect(host);
                     if (attempt < ranks.Length && _client.AnyAvailable(ranks)) continue;
                     throw;
+                }
+                catch (ObjectDisposedException e) when (!_client.IsClosing)
+                {
+                    // Conexion sustituida por la vigilancia de silencio con la llamada quizas enviada: como una perdida en vuelo.
+                    _client.Suspect(host);
+                    throw new IOException($"The connection to grains host {host} was closed; the call may have run.", e);
                 }
                 catch (IOException)
                 {
@@ -159,8 +186,16 @@ public sealed class PlacedRouter<TKey, TCodec>
                 return reply.Decode(read);
             }
         }
+        catch (OperationCanceledException) when (deadline is { IsCancellationRequested: true } && !token.IsCancellationRequested)
+        {
+            // Host medio abierto (colgado, red sin RST) o lento: quizas se ejecuto, no se repite; las siguientes van al siguiente por rango.
+            if (host >= 0) _client.Suspect(host);
+            throw new TimeoutException($"The placed grain call to host {host} did not answer within {timeoutMs} ms; it may have run.");
+        }
         finally
         {
+            caller.Dispose();
+            if (deadline is not null) CallDeadline.Return(deadline);
             ArrayPool<byte>.Shared.Return(body);
         }
     }
@@ -232,6 +267,40 @@ public static class PlacedCallSite
     public static PlacedCallSite<TKey, TCodec> Of<TKey, TCodec, TConnection>(PlacedRouter<TKey, TCodec> router, TKey key, TConnection connection)
         where TCodec : struct, IKeyCodec<TKey>
         => new(router, key);
+}
+
+// Plazo de una llamada colocada: un CTS con CancelAfter por llamada costaria el CTS y su timer; uno que no llego a cancelarse se
+// reinicia (TryReset, que conserva el timer) y vuelve a la cola. ponytail: tope aproximado de 1024 en la cola; techo: rafagas mayores
+// asignan los que falten; mejora: tope por nucleo.
+static class CallDeadline
+{
+    const int Max = 1024;
+    static readonly System.Collections.Concurrent.ConcurrentQueue<CancellationTokenSource> s_pool = new();
+    static int s_pooled;
+
+    public static CancellationTokenSource Rent(int timeoutMs)
+    {
+        if (s_pool.TryDequeue(out CancellationTokenSource? deadline)) Interlocked.Decrement(ref s_pooled);
+        else deadline = new CancellationTokenSource();
+        deadline.CancelAfter(timeoutMs);
+        return deadline;
+    }
+
+    public static void Return(CancellationTokenSource deadline)
+    {
+        if (deadline.TryReset())
+        {
+            if (Interlocked.Increment(ref s_pooled) <= Max)
+            {
+                s_pool.Enqueue(deadline);
+                return;
+            }
+
+            Interlocked.Decrement(ref s_pooled);
+        }
+
+        deadline.Dispose();
+    }
 }
 
 // Peticion de IGrainsPeer.Invoke escrita en la trama con el formato de MemoryPack de (long, int, byte[]): sin el array del cuerpo.

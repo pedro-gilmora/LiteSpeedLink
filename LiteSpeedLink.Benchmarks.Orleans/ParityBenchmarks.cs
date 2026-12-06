@@ -50,6 +50,11 @@ public abstract class ParityBenchmarks
 
     protected abstract ValueTask<long> OrleansAdd(int key);
 
+    // Una llamada suelta por clave, para la sonda de latencia por llamada (--probe-latency).
+    internal ValueTask<long> LslCall(long key) => LslAdd(key);
+
+    internal ValueTask<long> OrleansCall(int key) => OrleansAdd(key);
+
     /// <summary>Ambos sistemas (<c>--check</c>).</summary>
     public async Task CheckAsync()
     {
@@ -481,6 +486,10 @@ public sealed class LslParityCluster : IAsyncDisposable
     {
         Epoch = 1,
         Self = self,
+        // PLACED_TIMEOUT_MS: A/B del plazo de las llamadas colocadas (-1 sin plazo); por defecto el de GrainsOptions.
+        PlacedCallTimeoutMs = int.TryParse(Environment.GetEnvironmentVariable("PLACED_TIMEOUT_MS"), out int timeoutMs) ? timeoutMs : new GrainsOptions().PlacedCallTimeoutMs,
+        // HOST_SILENCE_MS: A/B de la vigilancia de silencio del cliente (0 la desactiva); por defecto la de GrainsOptions.
+        HostSilenceMs = int.TryParse(Environment.GetEnvironmentVariable("HOST_SILENCE_MS"), out int silenceMs) ? silenceMs : new GrainsOptions().HostSilenceMs,
         Hosts = [.. Enumerable.Range(0, ParityCerts.HostCount).Select(i => new GrainsHostEntry { Address = $"{ParityCerts.Ip(i)}:{_ports[i]}" })],
     };
 

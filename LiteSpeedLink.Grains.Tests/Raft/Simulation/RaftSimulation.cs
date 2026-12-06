@@ -9,12 +9,15 @@ namespace LiteSpeedLink.Grains.Tests;
 // Las semillas multiplo de 4 usan temporizacion de peor caso para el lease (ver _worstCase).
 public sealed record RaftSimulationSettings(
     int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, double PDrop = 0.05, double PDup = 0.02,
-    int MaxClockOffsetMs = 1_000_000);
+    int MaxClockOffsetMs = 1_000_000, int Pool = 0);
+
+// Pool > Voters (P4a): Pool nodos; los Voters primeros forman la configuracion de arranque y el resto arranca pasivo. Entre los fallos,
+// el lider hace cambios de membresia de un servidor al azar (anadir aprendiz, promover, quitar, tambien a si mismo).
 
 // Failure: primera violacion de invariante (con semilla, paso y tiempo real). LivenessFailure solo si hubo curacion.
 public sealed record RaftSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, int Leaders, long Committed, int Restarts, int SnapshotsInstalled,
-    int Unreachable = 0, int TimeoutNow = 0, int DurableRestarts = 0);
+    int Unreachable = 0, int TimeoutNow = 0, int DurableRestarts = 0, int ConfigChanges = 0);
 
 /// <summary>
 /// Capa de aplicacion sobre <see cref="RaftSimulation"/> (P2b: particion y clientes). Sustituye la carga de P2a, los pasos 3-5 del
@@ -69,6 +72,8 @@ public sealed class RaftSimulation
     readonly bool _worstCase;
     readonly int _n, _quorum, _faultBudget;
     readonly int[] _voters;
+    readonly bool _membership;
+    int _configChanges;
     readonly PriorityQueue<SimEvent, long> _queue = new();
     long _sequence, _now, _step;
     ulong _trace = 14695981039346656037UL;
@@ -112,6 +117,8 @@ public sealed class RaftSimulation
 
     // Comprometidos por un lider pero aun sin mayoria de votantes no Recovering que los tengan.
     readonly Dictionary<long, (long Term, long Id, long By)> _pending = new();
+    // Votantes de la configuracion del lider que comprometio cada pendiente: la mayoria que debe tenerlo.
+    readonly Dictionary<long, IReadOnlyList<int>> _pendingVoters = new();
     readonly List<long> _canonical = new();
     long _maxCommittedIndex, _maxCommitTerm, _maxLeaderTerm;
 
@@ -123,14 +130,15 @@ public sealed class RaftSimulation
     {
         _s = settings;
         _app = app;
-        _n = settings.Voters;
+        _membership = settings.Pool > settings.Voters;
+        _n = _membership ? settings.Pool : settings.Voters;
         _quorum = _n / 2 + 1;
         _faultBudget = _n - _quorum;
         _rng = new Random(settings.Seed);
         _worstCase = settings.Seed % 4 == 0;
         // Semillas impares: trozos de 2 KB, asi un snapshot viaja en decenas de trozos y los fallos caen a mitad de un envio.
         _options = new RaftOptions { MaxAppendBytes = settings.Seed % 2 == 1 ? 2048 : 1024 * 1024 };
-        _voters = new int[_n];
+        _voters = new int[settings.Voters];
         _nodes = new RaftNode?[_n];
         _persisted = new HardState[_n];
         _durable = settings.Seed % 3 == 2;
@@ -156,7 +164,7 @@ public sealed class RaftSimulation
         _candidates = new int[_n];
         for (int i = 0; i < _n; i++)
         {
-            _voters[i] = i + 1;
+            if (i < _voters.Length) _voters[i] = i + 1;
             _rate[i] = _worstCase
                 ? 1 + (_rng.Next(2) == 0 ? -1 : 1) * _options.MaxDrift
                 : 1 + (_rng.NextDouble() * 2 - 1) * _options.MaxDrift;
@@ -253,7 +261,8 @@ public sealed class RaftSimulation
 
         string? liveness = _failure is null && _firstSeqAfterHeal > 0 ? _app is null ? CheckLiveness() : _app.Liveness() : null;
         return new RaftSimulationResult(
-            _failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable, _timeoutNow, _durableRestarts);
+            _failure, liveness, _trace, _step, _leaders.Count, _maxCommittedIndex, _restarts, _installs, _unreachable, _timeoutNow, _durableRestarts,
+            _configChanges);
     }
 
     void Process(SimEvent ev)
@@ -450,8 +459,11 @@ public sealed class RaftSimulation
 
     void InjectFault()
     {
-        switch (_rng.Next(4))
+        switch (_rng.Next(_membership ? 6 : 4))
         {
+            case 4 or 5:
+                Reconfigure();
+                break;
             case 0:
                 Partition();
                 break;
@@ -492,6 +504,60 @@ public sealed class RaftSimulation
         if (_rng.NextDouble() < 0.3 && _nodes[target] is not null && !_paused[target])
         {
             Pause(target);
+        }
+    }
+
+    // Cambio de membresia de un servidor al azar en el lider del mayor termino: anadir aprendiz, promoverlo (a veces aun atrasado), quitar un
+    // aprendiz o un votante (a veces el propio lider). A veces sube el epoch. El nodo decide si lo admite.
+    void Reconfigure()
+    {
+        int leader = -1;
+        for (int i = 0; i < _n; i++)
+        {
+            if (_nodes[i] is { Role: RaftRole.Leader } node && !_paused[i] && (leader < 0 || node.Term > _nodes[leader]!.Term))
+            {
+                leader = i;
+            }
+        }
+
+        // Hasta 3 intentos seguidos sobre la configuracion vigente (aun sin comprometer): el nodo debe rechazar los que sobran.
+        for (int attempt = _rng.Next(1, 4); attempt > 0 && leader >= 0 && _nodes[leader] is { Role: RaftRole.Leader }; attempt--)
+        {
+            ReconfigureOnce(leader);
+        }
+    }
+
+    void ReconfigureOnce(int leader)
+    {
+        var current = _nodes[leader]!.Config;
+        var voters = current.Voters.ToList();
+        var learners = current.Learners.ToList();
+        var outside = Enumerable.Range(1, _n).Where(id => !current.IsMember(id)).ToList();
+        switch (_rng.Next(4))
+        {
+            case 0 when outside.Count > 0:
+                learners.Add(outside[_rng.Next(outside.Count)]);
+                break;
+            case 1 when learners.Count > 0:
+                int promoted = learners[_rng.Next(learners.Count)];
+                learners.Remove(promoted);
+                voters.Add(promoted);
+                break;
+            case 2 when learners.Count > 0:
+                learners.RemoveAt(_rng.Next(learners.Count));
+                break;
+            case 3 when voters.Count > 3:
+                voters.RemoveAt(_rng.Next(voters.Count));
+                break;
+            default:
+                return;
+        }
+
+        var next = new RaftConfig(current.Epoch + (_rng.Next(4) == 0 ? 1 : 0), voters, learners);
+        if (_nodes[leader]!.ProposeConfig(next, Local(leader)))
+        {
+            _configChanges++;
+            AfterInput(leader);
         }
     }
 
@@ -599,7 +665,25 @@ public sealed class RaftSimulation
             return;
         }
 
-        if (!node.Recovering)
+        if (!node.Recovering && !CanLose(i))
+        {
+            return;
+        }
+
+        NotifyUnreachable(i, 0.7);
+        _nodes[i] = null;
+        _logs?[i].Discard();
+        _late?[i].Clear();
+        if (_fsyncScheduled is not null) _fsyncScheduled[i] = false;
+        _held[i].Clear();
+        Schedule(_now + _rng.Next(100, 3001), Kind.Restart, i, ++_crashEpoch[i]);
+    }
+
+    // Presupuesto de fallos. Con membresia: tras perder el nodo i, toda configuracion que use un nodo vivo fuera de Recovering conserva una
+    // mayoria de votantes vivos y fuera de Recovering (conservador: incluye configuraciones viejas de nodos ya quitados).
+    bool CanLose(int i)
+    {
+        if (!_membership)
         {
             int down = 0;
             foreach (var other in _nodes)
@@ -610,19 +694,25 @@ public sealed class RaftSimulation
                 }
             }
 
-            if (down + 1 > _faultBudget)
+            return down + 1 <= _faultBudget;
+        }
+
+        foreach (var holder in _nodes)
+        {
+            if (holder is null || holder.Recovering)
             {
-                return;
+                continue;
+            }
+
+            var voters = holder.Config.Voters;
+            int up = voters.Count(id => id != i + 1 && _nodes[id - 1] is { Recovering: false });
+            if (up < voters.Count / 2 + 1)
+            {
+                return false;
             }
         }
 
-        NotifyUnreachable(i, 0.7);
-        _nodes[i] = null;
-        _logs?[i].Discard();
-        _late?[i].Clear();
-        if (_fsyncScheduled is not null) _fsyncScheduled[i] = false;
-        _held[i].Clear();
-        Schedule(_now + _rng.Next(100, 3001), Kind.Restart, i, ++_crashEpoch[i]);
+        return true;
     }
 
     // Reinicio con perdida de memoria: estado duro persistido, encarnacion nueva y el log guardado (LocalLog) o vacio (Memory).
@@ -645,7 +735,7 @@ public sealed class RaftSimulation
         // La maquina de estados arranca del snapshot guardado; sin app, lo hace la simulacion.
         if (_app is null && log.Snapshot is { } snapshot)
         {
-            Install(i, snapshot);
+            Install(i, snapshot with { Data = RaftConfig.SnapshotBody(snapshot.Data) });
         }
 
         _app?.Created(i, node);
@@ -771,10 +861,18 @@ public sealed class RaftSimulation
     public void AfterInput(int i)
     {
         var node = _nodes[i]!;
+        bool elected = node.Role == RaftRole.Leader && (_lastRole[i] != RaftRole.Leader || _lastTerm[i] != node.Term);
         CheckNode(i, node);
         if (_failure is null)
         {
             Drain(i, node);
+        }
+
+        // Un cambio pedido justo al ganar, antes de comprometer un entry de su termino: el nodo debe rechazarlo (si no, dos lideres
+        // seguidos pueden comprometer cambios que juntan mayorias disjuntas).
+        if (_membership && elected && _failure is null && _now < _s.FaultsUntilMs && _rng.NextDouble() < 0.3)
+        {
+            ReconfigureOnce(i);
         }
 
         Mix((long)node.Role);
@@ -859,7 +957,7 @@ public sealed class RaftSimulation
         // Compactacion periodica con las identidades aplicadas como datos del snapshot.
         if (node.AppliedIndex - _lastCompacted[i] >= CompactEvery)
         {
-            node.Compact(node.AppliedIndex, MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(applied)).ToArray());
+            node.Compact(node.AppliedIndex, (byte[])[.. node.SnapshotHeader(node.AppliedIndex), .. MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(applied))]);
             _lastCompacted[i] = node.AppliedIndex;
         }
     }
@@ -1051,14 +1149,15 @@ public sealed class RaftSimulation
             if (_logs is not null && node.Log.TryTerm(commit, out long tipTerm))
             {
                 int held = 0;
-                foreach (var disk in _logs)
+                var voters = node.Config.Voters;
+                foreach (int id in voters)
                 {
-                    if (disk is not null && disk.Holds(commit, tipTerm)) held++;
+                    if (_logs[id - 1] is { } disk && disk.Holds(commit, tipTerm)) held++;
                 }
 
-                if (held < _quorum)
+                if (held < voters.Count / 2 + 1)
                 {
-                    Fail($"durability: leader {node.Id} committed ({commit}, term {tipTerm}) held on disk by {held} of {_n}");
+                    Fail($"durability: leader {node.Id} committed ({commit}, term {tipTerm}) held on disk by {held} of {voters.Count} voters");
                     return;
                 }
             }
@@ -1089,13 +1188,15 @@ public sealed class RaftSimulation
             return;
         }
 
-        if (MajorityHolds(index, term))
+        var voters = leader.Config.Voters;
+        if (MajorityHolds(index, term, voters))
         {
             Record(index, (term, id, leader.Term));
         }
         else
         {
             _pending.Add(index, (term, id, leader.Term));
+            _pendingVoters[index] = voters;
         }
     }
 
@@ -1111,11 +1212,13 @@ public sealed class RaftSimulation
         }
     }
 
-    bool MajorityHolds(long index, long term)
+    // Mayoria de los votantes de la configuracion con que el lider lo comprometio (sin membresia, todos los nodos).
+    bool MajorityHolds(long index, long term, IReadOnlyList<int> voters)
     {
         int count = 0;
-        foreach (var node in _nodes)
+        foreach (int id in voters)
         {
+            var node = _nodes[id - 1];
             if (node is null || node.Recovering)
             {
                 continue;
@@ -1127,7 +1230,7 @@ public sealed class RaftSimulation
             }
         }
 
-        return count >= _quorum;
+        return count >= voters.Count / 2 + 1;
     }
 
     void CheckGlobal()
@@ -1137,7 +1240,7 @@ public sealed class RaftSimulation
             _done.Clear();
             foreach (var (index, entry) in _pending)
             {
-                if (MajorityHolds(index, entry.Term))
+                if (MajorityHolds(index, entry.Term, _pendingVoters[index]))
                 {
                     _done.Add(index);
                 }
@@ -1146,6 +1249,7 @@ public sealed class RaftSimulation
             foreach (long index in _done)
             {
                 _pending.Remove(index, out var entry);
+                _pendingVoters.Remove(index);
                 Record(index, entry);
             }
         }
@@ -1192,8 +1296,15 @@ public sealed class RaftSimulation
 
     string? CheckLiveness()
     {
+        // Con membresia solo deben avanzar los miembros de la configuracion del lider final.
+        RaftConfig? final = _membership ? _nodes.Where(n => n is { Role: RaftRole.Leader }).MaxBy(n => n!.Term)?.Config : null;
         for (int i = 0; i < _n; i++)
         {
+            if (final is not null && !final.IsMember(i + 1))
+            {
+                continue;
+            }
+
             long max = 0;
             foreach (long id in _applied[i])
             {
@@ -1233,7 +1344,17 @@ public sealed class RaftSimulation
 
     long Identity(RaftEntry entry) =>
         _app is not null ? _app.Identity(entry)
-        : entry.Kind == RaftEntryKind.Noop ? -entry.Term : BinaryPrimitives.ReadInt64LittleEndian(entry.Data.Span);
+        : entry.Kind == RaftEntryKind.Noop ? -entry.Term
+        // Config: negativa y por debajo de los Noop; el termino y los bytes de la configuracion la distinguen.
+        : entry.Kind == RaftEntryKind.Config ? -(1L << 40) - entry.Term * 1_000_003 - (long)(Fnv(entry.Data.Span) % 1_000_003)
+        : BinaryPrimitives.ReadInt64LittleEndian(entry.Data.Span);
+
+    static ulong Fnv(ReadOnlySpan<byte> data)
+    {
+        ulong hash = 14695981039346656037UL;
+        foreach (byte b in data) hash = (hash ^ b) * 1099511628211UL;
+        return hash;
+    }
 
     // Reloj local monotono: offset + rate * tiempo real.
     public long Local(int i) => _offset[i] + (long)Math.Floor(_rate[i] * _now);

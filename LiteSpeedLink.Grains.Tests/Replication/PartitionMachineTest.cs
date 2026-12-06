@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 using FluentAssertions;
 
 using SourceCrafter.LiteSpeedLink.Raft;
@@ -484,6 +486,38 @@ public class PartitionMachineTest
         state.ToArray().Should().Equal(2);
     }
 
+    // P3e (spec 6.1): una unidad Log replica las llamadas (operacion, reloj de la admision, args) y cada replica materializa el mismo estado,
+    // tambien una reiniciada que se pone al dia.
+    [Fact]
+    public void LogCallsReplicateAndMaterializeOnEveryReplica()
+    {
+        LogReplayer<long> fold = (key, state, found, calls) =>
+        {
+            long value = found ? BinaryPrimitives.ReadInt64LittleEndian(state.Span) : key;
+            foreach (LoggedCall call in calls) value = value * 31 + call.Op * 7 + call.Args.Span[0] + call.Clock;
+            var bytes = new byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
+            return bytes;
+        };
+        var c = new PartitionTestCluster(replayer: fold);
+        int l = c.WaitForReadyLeader();
+        Admission first = c.Admit(l, 1, 4, 1);
+        c[l].RecordLog(first.Ticket, op: 2, args: new byte[] { 5 }, result: default, failed: false, c.Now(l)).Should().BeTrue();
+        Admission second = c.Admit(l, 1, 4, 2, ack: 1);
+        c[l].RecordLog(second.Ticket, op: 3, args: new byte[] { 6 }, result: default, failed: false, c.Now(l)).Should().BeTrue();
+        c.Flush(l);
+        c.Run(300);
+
+        long expected = (4 * 31 + 2 * 7 + 5 + first.Timestamp) * 31 + 3 * 7 + 6 + second.Timestamp;
+        second.Timestamp.Should().BeGreaterThanOrEqualTo(first.Timestamp);
+        foreach (PartitionMachine<long, LongCodec> machine in c.Machines)
+        {
+            machine.State.Watermark(1, 4).Should().Be(2);
+            machine.State.TryGetState(4, out ReadOnlyMemory<byte> state).Should().BeTrue();
+            BinaryPrimitives.ReadInt64LittleEndian(state.Span).Should().Be(expected);
+        }
+    }
+
     [Fact]
     public void GapTimesOutWithRetry()
     {
@@ -500,6 +534,24 @@ public class PartitionMachineTest
         retry.Status.Should().Be(CallStatus.Retry);
         retry.Watermark.Should().Be(0);
         c.Record(l, parked.Ticket, state: [3]).Should().BeFalse();
+    }
+
+    // Aparcar tiene tope por particion (MaxParked): un cliente que manda seqs con hueco a proposito no llena la particion de aparcados, que
+    // se recorrian en cada admision y en cada Advance. Pasado el tope responde Pending, como un duplicado (el cliente lo reenvia tras un
+    // latido). Un aparcado que expira deja sitio y su seq se puede aparcar otra vez.
+    [Fact]
+    public void ParkingIsBoundedPerPartition()
+    {
+        var c = new PartitionTestCluster(new PartitionOptions { MaxParked = 2 });
+        int l = c.WaitForReadyLeader();
+        c.Admit(l, 1, 1, 3).Kind.Should().Be(AdmissionKind.Parked);
+        c.Admit(l, 2, 1, 5).Kind.Should().Be(AdmissionKind.Parked);
+        AssertPending(c.Admit(l, 3, 1, 2), c.Raft.Options.HeartbeatIntervalMs);
+        c.Admit(l, 3, 1, 1).Kind.Should().Be(AdmissionKind.Execute, "a call in order is never refused by the cap");
+
+        c.Run(c.Options.GapWaitMs + RaftTestCluster.TickMs);
+        c.Admit(l, 1, 1, 3).Kind.Should().Be(AdmissionKind.Parked);
+        c.Admit(l, 2, 1, 5).Kind.Should().Be(AdmissionKind.Parked);
     }
 
     [Fact]

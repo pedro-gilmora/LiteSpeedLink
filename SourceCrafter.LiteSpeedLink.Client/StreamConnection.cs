@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
@@ -22,6 +23,22 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
     private readonly bool _coalesce;
     private readonly Func<long, int>? _maxMessageSize;
     private readonly ClientContinuations _continuations;
+    private int _maxStreamBufferBytes;
+
+    /// <summary>
+    /// Limite aproximado de bytes en cola por stream; 0 desactiva el limite. Al excederlo se cancela el productor y, tras entregar
+    /// lo ya recibido, el enumerador lanza <see cref="StreamBufferOverflowException"/>. No incluye el item en curso ni el transporte.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public int MaxStreamBufferBytes
+    {
+        get => _maxStreamBufferBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxStreamBufferBytes = value;
+        }
+    }
 
     /// <param name="coalesceStreams">Por defecto: el lector agrupa los items de stream de cada lectura en una sola entrega (sin espera ni cambio de cable).</param>
     /// <param name="maxMessageSize">Limite por operacion (<c>[MaxMessageSize]</c>) que emite el cliente generado; null = <see cref="Framing.DefaultMaxMessageSize"/>.</param>
@@ -109,7 +126,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
         }
 
         var channel = new MultiplexedChannel(PipeReader.Create(stream), PipeWriter.Create(stream), name, _coalesce, _maxMessageSize,
-            _reconnect ??= GetChannelAsync, _continuations, _lost ??= OnLost);
+            _reconnect ??= GetChannelAsync, _continuations, _lost ??= OnLost, _maxStreamBufferBytes);
         Volatile.Write(ref _channel, channel);
 
         // La anterior ya no admite llamadas y lo pendiente en ella ya fallo o se reintento aqui.
@@ -214,3 +231,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             yield return item;
     }
 }
+
+/// <summary>El consumidor de un stream acotado no leyo antes de que su cola alcanzara el limite.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class StreamBufferOverflowException() : IOException("The stream's client buffer limit was exceeded.");

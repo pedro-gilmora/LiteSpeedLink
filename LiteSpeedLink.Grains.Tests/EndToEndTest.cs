@@ -173,14 +173,15 @@ public sealed class EndToEndTest
         var slow = link.Counter.SlowAsync(20, 800).AsTask();
         Assert.True(SpinWait.SpinUntil(() => Counter.Inside(20), TimeSpan.FromSeconds(5)));
 
+        // StopAsync es el apagado ordenado: al volver, la llamada en curso termino y la instancia se libero, antes de que la app libere sus
+        // servicios (un grain puede estar usando uno de ellos).
         await app.StopAsync();
+        Assert.Equal(new[] { "slow-end:20", "dispose" }, Counter.Events.ToArray());
         app.Dispose();
 
         // La llamada en curso puede fallar en el cliente al cerrarse la conexion; aqui solo importa el orden en el host.
         await Task.WhenAny(slow, Task.Delay(2000));
         _ = slow.Exception;
-
-        Assert.Equal(new[] { "slow-end:20", "dispose" }, Counter.Events.ToArray());
     }
 }
 

@@ -22,8 +22,12 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// </summary>
 public sealed class GrainsClient : IAsyncDisposable
 {
-    readonly GrainTopology _topology;
-    readonly GrainsPeerLink[] _links;
+    GrainTopology _topology;
+    // Por indice de host hasta la capacidad (MaxHosts); null en los que la lista aun no tiene (P4: ApplyTopology los abre).
+    readonly GrainsPeerLink?[] _links;
+    readonly ClusterCredentials _credentials;
+    readonly long _cluster;
+    readonly object _topologyGate = new();
     // Llamadas colocadas: fin de la sospecha de cada host (0 = no sospechoso), compartido por todos sus routers.
     readonly long[] _suspectUntil;
     // Llamadas colocadas: conexion con el host abierta por una sonda y no perdida desde entonces (ver PlacedRouter).
@@ -35,19 +39,67 @@ public sealed class GrainsClient : IAsyncDisposable
     readonly CancellationTokenSource _closing = new();
     int _suspectMs = 2000;
 
-    sealed record RouterHooks(Action<int> Lost, Action<int> Reachable);
+    // Vigilancia de silencio (GrainsOptions.HostSilenceMs), por host: ultima peticion enviada y ultima respuesta (ms de TickCount64; solo se
+    // escriben si cambian, asi que una rafaga no ensucia la linea en cada llamada), suscripciones abiertas, desde cuando tiene algo pendiente
+    // (lo fija el barrido; 0 = nada) y sonda de silencio en curso.
+    readonly long[] _lastSent, _lastHeard, _busySince;
+    readonly int[] _subscriptions, _watching;
+    readonly HostMark[] _marks;
+    Timer? _watchdog;
 
-    GrainsClient(GrainTopology topology, GrainsPeerLink[] links)
+    sealed record RouterHooks(Action<int> Lost, Action<int> Reachable, Action<GrainTopology> Topology);
+
+    GrainsClient(GrainTopology topology, ClusterCredentials credentials)
     {
         _topology = topology;
-        _links = links;
-        _suspectUntil = new long[links.Length];
-        _open = new bool[links.Length];
-        _probing = new int[links.Length];
-        for (int i = 0; i < links.Length; i++)
+        _credentials = credentials;
+        _cluster = (long)topology.Genesis;
+        _links = new GrainsPeerLink?[topology.Capacity];
+        _suspectUntil = new long[topology.Capacity];
+        _open = new bool[topology.Capacity];
+        _probing = new int[topology.Capacity];
+        _lastSent = new long[topology.Capacity];
+        _lastHeard = new long[topology.Capacity];
+        _busySince = new long[topology.Capacity];
+        _subscriptions = new int[topology.Capacity];
+        _watching = new int[topology.Capacity];
+        _marks = new HostMark[topology.Capacity];
+        for (int i = 0; i < _marks.Length; i++) _marks[i] = new HostMark(this, i);
+        OpenLinks(topology);
+    }
+
+    void OpenLinks(GrainTopology topology)
+    {
+        for (int i = 0; i < topology.Count; i++)
         {
-            int host = i;
-            links[i].Connection.ConnectionLost += _ => Lost(host);
+            if (_links[i] is null) Volatile.Write(ref _links[i], NewLink(topology, i));
+        }
+    }
+
+    GrainsPeerLink NewLink(GrainTopology topology, int host)
+    {
+        GrainsPeerLink link = GrainsPeerLink.Connect(topology.Hosts[host].Address, _credentials);
+        link.Connection.ConnectionLost += _ => Lost(host);
+        return link;
+    }
+
+    /// <summary>
+    /// P4: lista de hosts nueva (la misma que los hosts aplican con <see cref="GrainsNode.ApplyTopology"/>). Debe seguir a la vigente; si no,
+    /// lanza y nada cambia. Abre los hosts nuevos y los routers recalculan donde buscar cada particion; claves, seqs y lo pendiente de
+    /// repetir no cambian. Thread-safe.
+    /// </summary>
+    public void ApplyTopology(GrainsOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        GrainTopology next = options.ToTopology();
+        lock (_topologyGate)
+        {
+            GrainTopology current = _topology;
+            if (next.Epoch == current.Epoch && next.Count == current.Count) return;
+            next.EnsureFollows(current);
+            OpenLinks(next);
+            Volatile.Write(ref _topology, next);
+            foreach (KeyValuePair<object, RouterHooks> router in _routers) router.Value.Topology(next);
         }
     }
 
@@ -79,7 +131,7 @@ public sealed class GrainsClient : IAsyncDisposable
                 attempt.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, until - Environment.TickCount64)));
                 try
                 {
-                    await _links[host].GrainsPeer.DeliverAsync(_topology.Epoch, [], attempt.Token).ConfigureAwait(false);
+                    await Link(host).GrainsPeer.DeliverAsync(_cluster, [], attempt.Token).ConfigureAwait(false);
                     Opened(host);
                     foreach (KeyValuePair<object, RouterHooks> router in _routers) router.Value.Reachable(host);
                     return;
@@ -109,7 +161,41 @@ public sealed class GrainsClient : IAsyncDisposable
     /// </summary>
     public event Action<int>? HostLost;
 
-    public long Epoch => _topology.Epoch;
+    long _rejectedTopologies;
+
+    /// <summary>P4c: listas de <see cref="FollowAsync"/> descartadas por no seguir a la vigente o por no ser validas.</summary>
+    public long RejectedTopologies => Interlocked.Read(ref _rejectedTopologies);
+
+    /// <summary>
+    /// P4c: aplica cada lista de <paramref name="provider"/> (<see cref="ApplyTopology"/>) hasta <paramref name="token"/>. Una lista que no
+    /// sigue a la vigente o no es valida se cuenta en <see cref="RejectedTopologies"/> y no cambia nada; la siguiente se vuelve a probar.
+    /// </summary>
+    public async Task FollowAsync(IGrainTopologyProvider provider, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        try
+        {
+            await foreach (GrainsOptions options in provider.WatchAsync(token).WithCancellation(token).ConfigureAwait(false))
+            {
+                try
+                {
+                    ApplyTopology(options);
+                }
+                catch (ArgumentException)
+                {
+                    Interlocked.Increment(ref _rejectedTopologies);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+    }
+
+    public long Epoch => Volatile.Read(ref _topology).Epoch;
+
+    // Huella de genesis: va en el campo epoch de cada llamada (un host de otro cluster la rechaza).
+    internal long ClusterId => _cluster;
 
     /// <summary>
     /// Llamadas colocadas (<c>[GrainCluster]</c>): tras un fallo de conexion el host no se elige este tiempo (o hasta que responda); al
@@ -125,7 +211,7 @@ public sealed class GrainsClient : IAsyncDisposable
         }
     }
 
-    internal GrainTopology Topology => _topology;
+    internal GrainTopology Topology => Volatile.Read(ref _topology);
 
     public static GrainsClient Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa)
     {
@@ -145,12 +231,131 @@ public sealed class GrainsClient : IAsyncDisposable
 
     static GrainsClient Create(GrainsOptions options, ClusterCredentials credentials)
     {
+        if (options.PlacedCallTimeoutMs < -1)
+            throw new ArgumentException($"Grains.PlacedCallTimeoutMs must be -1 (no limit), 0 (no wait) or positive (was {options.PlacedCallTimeoutMs}).");
+        if (options.HostSilenceMs < 0) throw new ArgumentException($"Grains.HostSilenceMs must be 0 (off) or positive (was {options.HostSilenceMs}).");
         PeerWire.Ensure();
-        GrainTopology topology = options.ToTopology();
-        var links = new GrainsPeerLink[topology.Count];
-        for (int i = 0; i < links.Length; i++) links[i] = GrainsPeerLink.Connect(topology.Hosts[i].Address, credentials);
+        var client = new GrainsClient(options.ToTopology(), credentials) { PlacedCallTimeoutMs = options.PlacedCallTimeoutMs, HostSilenceMs = options.HostSilenceMs };
+        if (client.HostSilenceMs > 0)
+        {
+            int period = Math.Max(client.HostSilenceMs / 2, 1);
+            client._watchdog = new Timer(static s => ((GrainsClient)s!).Watch(), client, period, period);
+        }
 
-        return new GrainsClient(topology, links);
+        return client;
+    }
+
+    /// <summary><see cref="GrainsOptions.PlacedCallTimeoutMs"/> de la creacion.</summary>
+    internal int PlacedCallTimeoutMs { get; private init; } = -1;
+
+    /// <summary><see cref="GrainsOptions.HostSilenceMs"/> de la creacion.</summary>
+    internal int HostSilenceMs { get; private init; }
+
+    // Por peticion y por respuesta: lectura antes de escribir; TickCount64 avanza cada 1-16 ms, asi que en una rafaga casi nunca se escribe.
+    internal void Sent(int host)
+    {
+        long now = Environment.TickCount64;
+        if (Volatile.Read(ref _lastSent[host]) != now) Volatile.Write(ref _lastSent[host], now);
+    }
+
+    internal void Heard(int host)
+    {
+        long now = Environment.TickCount64;
+        if (Volatile.Read(ref _lastHeard[host]) != now) Volatile.Write(ref _lastHeard[host], now);
+    }
+
+    // Estado de los mapeos del conector (uno por host, sin asignar por llamada).
+    internal HostMark Mark(int host) => _marks[host];
+
+    internal void Subscribed(int host, int delta) => Interlocked.Add(ref _subscriptions[host], delta);
+
+    internal sealed class HostMark(GrainsClient client, int host)
+    {
+        public void Heard() => client.Heard(host);
+    }
+
+    // Barrido cada HostSilenceMs / 2: un host con algo pendiente (peticion enviada despues de su ultima respuesta, o suscripciones abiertas)
+    // y sin nada suyo desde hace HostSilenceMs recibe la sonda. "Pendiente desde" lo fija el barrido, asi que vence entre 1x y 1,5x.
+    // ponytail: una peticion enviada en el mismo milisegundo que la ultima respuesta no cuenta como pendiente hasta el siguiente envio;
+    // la cubren los plazos de la llamada (AttemptTimeoutMs, PlacedCallTimeoutMs).
+    void Watch()
+    {
+        if (_closing.IsCancellationRequested) return;
+        long now = Environment.TickCount64;
+        for (int host = 0; host < _links.Length; host++)
+        {
+            if (Volatile.Read(ref _links[host]) is null) continue;
+            long heard = Volatile.Read(ref _lastHeard[host]);
+            if (Volatile.Read(ref _lastSent[host]) <= heard && Volatile.Read(ref _subscriptions[host]) <= 0)
+            {
+                _busySince[host] = 0;
+                continue;
+            }
+
+            if (_busySince[host] == 0) _busySince[host] = now;
+            if (now - Math.Max(heard, _busySince[host]) < HostSilenceMs || Volatile.Read(ref _probing[host]) != 0
+                || Interlocked.Exchange(ref _watching[host], 1) != 0) continue;
+            _ = CheckSilentAsync(host);
+        }
+    }
+
+    // Sonda sin efectos con plazo HostSilenceMs: si responde, el host esta vivo (un handler lento); si no, se cierra su conexion. Un fallo de
+    // la propia conexion ya lo avisa el transporte (ConnectionLost).
+    async Task CheckSilentAsync(int host)
+    {
+        try
+        {
+            GrainsPeerLink link = Link(host);
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+            attempt.CancelAfter(HostSilenceMs);
+            try
+            {
+                await link.GrainsPeer.DeliverAsync(_cluster, [], attempt.Token).ConfigureAwait(false);
+                Heard(host);
+                return;
+            }
+            catch (OperationCanceledException) when (!_closing.IsCancellationRequested)
+            {
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            Drop(host, link);
+        }
+        finally
+        {
+            Volatile.Write(ref _watching[host], 0);
+        }
+    }
+
+    // Host en silencio: su conexion se sustituye por una nueva (la siguiente llamada reconecta) y la vieja se libera, lo que falla todo lo
+    // pendiente en ella; el host queda perdido como tras un corte (Lost). Liberar la propia conexion no lanza ConnectionLost.
+    void Drop(int host, GrainsPeerLink link)
+    {
+        lock (_topologyGate)
+        {
+            if (_closing.IsCancellationRequested || !ReferenceEquals(_links[host], link)) return;
+            Volatile.Write(ref _links[host], NewLink(_topology, host));
+        }
+
+        // Lo pendiente en la conexion vieja falla al liberarla: ya no cuenta para la vigilancia.
+        Volatile.Write(ref _lastSent[host], 0);
+        Lost(host);
+        _ = DisposeQuietlyAsync(link);
+    }
+
+    static async Task DisposeQuietlyAsync(GrainsPeerLink link)
+    {
+        try
+        {
+            await link.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Ya cerrada.
+        }
     }
 
     /// <summary>
@@ -161,9 +366,12 @@ public sealed class GrainsClient : IAsyncDisposable
         where TKey : notnull, IEquatable<TKey>
         where TCodec : struct, IKeyCodec<TKey>
     {
-        var router = new GrainRouter<TKey, TCodec>(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
-        _routers.Add(router, new RouterHooks(router.HostLost, router.HostReachable));
-        return router;
+        lock (_topologyGate)
+        {
+            var router = new GrainRouter<TKey, TCodec>(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
+            _routers.Add(router, new RouterHooks(router.HostLost, router.HostReachable, router.UpdateTopology));
+            return router;
+        }
     }
 
     /// <summary>
@@ -174,7 +382,7 @@ public sealed class GrainsClient : IAsyncDisposable
         where TCodec : struct, IKeyCodec<TKey>
         => new(this, unit, partitions);
 
-    internal GrainsPeerLink Link(int host) => _links[host];
+    internal GrainsPeerLink Link(int host) => Volatile.Read(ref _links[host]) ?? throw new IOException($"Grains host {host} is not in this client's list.");
 
     // Primer host por rango no sospechoso. Vencida la sospecha de uno, la llamada que gana el CAS lo prueba (la ventana se renueva para
     // las demas, que siguen en el siguiente) y su respuesta la limpia. Todos sospechosos: el dueno.
@@ -210,11 +418,18 @@ public sealed class GrainsClient : IAsyncDisposable
     // del host) deja la marca puesta, asi que un fallo al reconectar dentro de la llamada cuenta como quizas ejecutada (falla).
     internal bool IsOpen(int host) => Volatile.Read(ref _open[host]);
 
-    internal void Opened(int host) => Volatile.Write(ref _open[host], true);
+    internal bool IsClosing => _closing.IsCancellationRequested;
+
+    internal void Opened(int host)
+    {
+        Volatile.Write(ref _open[host], true);
+        Heard(host);
+    }
 
     // Lectura antes de escribir: en el camino normal no se ensucia la linea de cache compartida.
     internal void Trust(int host)
     {
+        Heard(host);
         if (Volatile.Read(ref _suspectUntil[host]) != 0) Volatile.Write(ref _suspectUntil[host], 0);
     }
 
@@ -222,7 +437,11 @@ public sealed class GrainsClient : IAsyncDisposable
     {
         // Sin Dispose del CTS: una sonda aun en vuelo puede leer su token (no tiene timer que liberar).
         _closing.Cancel();
-        foreach (GrainsPeerLink link in _links) await link.DisposeAsync().ConfigureAwait(false);
+        if (_watchdog is not null) await _watchdog.DisposeAsync().ConfigureAwait(false);
+        foreach (GrainsPeerLink? link in _links)
+        {
+            if (link is not null) await link.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     static ulong NewClientId()
@@ -243,9 +462,19 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
     [ThreadStatic] static ArrayBufferWriter<byte>? t_head;
 
     // Una excepcion al abrir la llamada sale sincrona; el router la trata igual que una asincrona (perdida del host).
-    public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<TKey> request, ReadOnlyMemory<byte> args, CancellationToken token) =>
-        PooledMap<byte[], GrainReply>.Run(
-            client.Link(hostIndex).GrainsPeer.InvokeAsync(client.Epoch, unit, Body(request, args.Span), token), static (response, _) => GrainWire.ReadResponse(response));
+    public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<TKey> request, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        GrainsPeerLink link = client.Link(hostIndex);
+        client.Sent(hostIndex);
+        return PooledMap<byte[], GrainReply>.Run(link.GrainsPeer.InvokeAsync(client.ClusterId, unit, Body(request, args.Span), token), Reply, client.Mark(hostIndex));
+    }
+
+    // La respuesta cuenta como senal de vida del host (vigilancia de silencio de GrainsClient).
+    static readonly Func<byte[], object?, GrainReply> Reply = static (response, mark) =>
+    {
+        ((GrainsClient.HostMark)mark!).Heard();
+        return GrainWire.ReadResponse(response);
+    };
 
     static byte[] Body(in CallRequest<TKey> request, ReadOnlySpan<byte> args)
     {
@@ -256,9 +485,48 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         return Concat(head, args);
     }
 
-    public ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token) =>
-        PooledMap<byte[], GrainReply>.Run(
-            client.Link(hostIndex).GrainsPeer.ReadAsync(client.Epoch, unit, ReadBody(key, args.Span), token), static (response, _) => GrainWire.ReadResponse(response));
+    public ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token)
+    {
+        GrainsPeerLink link = client.Link(hostIndex);
+        client.Sent(hostIndex);
+        return PooledMap<byte[], GrainReply>.Run(link.GrainsPeer.ReadAsync(client.ClusterId, unit, ReadBody(key, args.Span), token), Reply, client.Mark(hostIndex));
+    }
+
+    // Una suscripcion abierta mantiene vigilado a su host aunque no lleguen eventos; cada elemento cuenta como senal de vida.
+    public async IAsyncEnumerable<ReadOnlyMemory<byte>> SubscribeAsync(int hostIndex, TKey key, int op, GrainPosition? after,
+        long committedSeen, GrainPosition? start, [EnumeratorCancellation] CancellationToken token)
+    {
+        var body = new ArrayBufferWriter<byte>();
+        TCodec.Write(body, key);
+        BinaryPrimitives.WriteInt32LittleEndian(body.GetSpan(sizeof(int)), op);
+        body.Advance(sizeof(int));
+        GrainWire.WriteSubscribeCursor(body, after, committedSeen, start);
+        client.Sent(hostIndex);
+        client.Subscribed(hostIndex, 1);
+        try
+        {
+            await using var stream = client.Link(hostIndex).GrainsPeer.Subscribe(client.ClusterId, unit, body.WrittenSpan.ToArray(), token).GetAsyncEnumerator(token);
+            while (true)
+            {
+                bool moved;
+                try
+                {
+                    moved = await stream.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (StreamBufferOverflowException ex)
+                {
+                    throw new GrainStreamBufferOverflowException(ex);
+                }
+                if (!moved) yield break;
+                client.Heard(hostIndex);
+                yield return stream.Current;
+            }
+        }
+        finally
+        {
+            client.Subscribed(hostIndex, -1);
+        }
+    }
 
     // [clave][id de op][argumentos]: sin prefijo de sesion.
     static byte[] ReadBody(TKey key, ReadOnlySpan<byte> args)
@@ -276,6 +544,37 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         args.CopyTo(body.AsSpan(head.WrittenCount));
         return body;
     }
+}
+
+/// <summary>Adapta los eventos del router al tipo del contrato usando el codec generado.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public static class GrainStreamCallSite
+{
+    public static GrainStreamCallSite<TKey, TCodec, TEvent> Of<TKey, TCodec, TEvent>(
+        GrainRouter<TKey, TCodec> router, TKey key, RawReader<TEvent> read, object connection)
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey> => new(router, key, read);
+
+    internal static async IAsyncEnumerable<GrainEvent<TEvent>> SubscribeAsync<TKey, TCodec, TEvent>(
+        GrainRouter<TKey, TCodec> router, TKey key, int op, RawReader<TEvent> read,
+        [EnumeratorCancellation] CancellationToken token)
+        where TKey : notnull, IEquatable<TKey>
+        where TCodec : struct, IKeyCodec<TKey>
+    {
+        await foreach (StreamItem item in router.SubscribeAsync(key, op, null, token).ConfigureAwait(false))
+            yield return new GrainEvent<TEvent>(item.Position, item.Kind == StreamItemKind.Rewind ? default! : read(item.Data.Span),
+                item.Kind == StreamItemKind.Rewind);
+    }
+}
+
+[EditorBrowsable(EditorBrowsableState.Never)]
+public readonly struct GrainStreamCallSite<TKey, TCodec, TEvent>(
+    GrainRouter<TKey, TCodec> router, TKey key, RawReader<TEvent> read)
+    where TKey : notnull, IEquatable<TKey>
+    where TCodec : struct, IKeyCodec<TKey>
+{
+    public IAsyncEnumerable<GrainEvent<TEvent>> EnumerateAsync<TInput, TOutput>(long op, TInput input, CancellationToken token = default) =>
+        GrainStreamCallSite.SubscribeAsync(router, key, checked((int)op), read, token);
 }
 
 /// <summary>

@@ -14,8 +14,39 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// </summary>
 public sealed class GrainsOptions
 {
-    /// <summary>Version de la lista de hosts: un par con otro epoch se descarta y se cuenta; un cliente con otro, se rechaza.</summary>
+    /// <summary>
+    /// Version de la lista de hosts. Cada cambio de la lista sube el epoch (P4: <see cref="GrainsNode.ApplyTopology"/>); durante un cambio,
+    /// pares y clientes con otro epoch se atienden si su identidad esta en la lista propia.
+    /// </summary>
     public long Epoch { get; set; }
+
+    /// <summary>
+    /// Hosts de arranque: los primeros de <see cref="Hosts"/> (null = todos). Fijan la configuracion inicial de cada particion; no cambian
+    /// nunca, aunque luego se quiten (P4).
+    /// </summary>
+    public int? Founders { get; set; }
+
+    /// <summary>Tope de hosts del cluster (null = los de <see cref="Hosts"/>): la lista puede crecer hasta aqui sin reiniciar (P4). No cambia nunca.</summary>
+    public int? MaxHosts { get; set; }
+
+    /// <summary>
+    /// Ajuste automatico (P4c): hosts disponibles por debajo de los cuales no se deja fuera a ninguno caido. Ver
+    /// <see cref="GrainTopology.MinHosts"/>. Solo el host; se puede cambiar con cada lista.
+    /// </summary>
+    public int MinHosts { get; set; }
+
+    /// <summary>
+    /// Ajuste automatico (P4c): ms sin latidos tras los que el lider de una particion la mueve fuera de un host caido; 0 (por defecto) lo
+    /// desactiva. Ver <see cref="GrainTopology.HostDownMs"/>. Solo el host; se puede cambiar con cada lista.
+    /// </summary>
+    public int HostDownMs { get; set; }
+
+    /// <summary>
+    /// true tras el primer arranque del cluster (como <c>initial-cluster-state=existing</c> de etcd): un host sin estado (disco nuevo o
+    /// perdido) vuelve como aprendiz y no vota hasta ponerse al dia. Dejarlo en false solo para el primer arranque: con true en todos los hosts
+    /// de un cluster nuevo ninguno vota y no se elige lider. Ver <see cref="GrainTopology.ExistingCluster"/>. Solo el host.
+    /// </summary>
+    public bool ExistingCluster { get; set; }
 
     /// <summary>Indice propio en <see cref="Hosts"/>; explicito, nunca deducido de la red. Solo el host.</summary>
     public int? Self { get; set; }
@@ -48,6 +79,27 @@ public sealed class GrainsOptions
     public int KeepAliveRetryCount { get; set; } = 3;
 
     /// <summary>
+    /// Llamadas colocadas (<c>[GrainCluster]</c>): plazo de cada llamada en el cliente, como el <c>ResponseTimeout</c> de Orleans. Al vencer
+    /// lanza <see cref="TimeoutException"/> (quizas se ejecuto: a lo sumo una vez, no se repite) y el host queda sospechoso
+    /// <see cref="GrainsClient.SuspectMs"/>, asi que las siguientes van al siguiente por rango hasta que responda. Cubre un host medio abierto
+    /// (proceso colgado, red sin RST), que el keepalive TCP no detecta: sin plazo, la llamada esperaria hasta que reviva. -1: sin plazo;
+    /// 0: sin espera (vence en cuanto se programa). Se lee al crear el cliente. Por defecto 30 s. Coste: sin bytes por llamada (el plazo sale
+    /// de un pool), pero el transporte registra su token en cada llamada: ~+5-8 % de tiempo en rafagas de 100 llamadas colocadas; -1 lo quita.
+    /// </summary>
+    public int PlacedCallTimeoutMs { get; set; } = 30_000;
+
+    /// <summary>
+    /// Vigilancia de silencio del cliente (host medio abierto: proceso colgado o congelado, red sin RST; el keepalive TCP no lo ve porque el
+    /// kernel sigue respondiendo). Si la conexion con un host tiene peticiones sin respuesta o suscripciones abiertas y no llega nada suyo en
+    /// este tiempo, se le envia la sonda sin efectos (Deliver sin tramas); si tampoco la responde en otro tanto, se cierra la conexion y el
+    /// host se da por perdido: los routers replicados mueven sus particiones y reabren sus suscripciones en otra replica, las llamadas
+    /// replicadas en vuelo se repiten (exactamente una vez) y las colocadas en vuelo fallan con <see cref="IOException"/> (quizas se
+    /// ejecutaron); las siguientes van al siguiente host por rango. Cualquier respuesta cuenta como senal de vida: con trafico no se envia
+    /// nada; una conexion ociosa (nada pendiente ni suscrito) no se sondea. 0 la desactiva. Se lee al crear el cliente. Por defecto 1000 ms.
+    /// </summary>
+    public int HostSilenceMs { get; set; } = 1000;
+
+    /// <summary>
     /// Handoff planificado al cerrar el host (spec 6.8): antes de parar, cada particion que lidera pasa su liderazgo a un seguidor al dia, y
     /// los clientes ven una pausa de una ronda en vez de una eleccion. Plazo total de ese paso; lo que no pase a tiempo se para como antes
     /// (eleccion mas replay). 0 lo desactiva. Solo el host.
@@ -59,6 +111,9 @@ public sealed class GrainsOptions
     /// (la ventana de perdida ante un corte de luz). <c>LocalLogSync</c> hace fsync en cada lote. 0: solo al rodar segmento y al cerrar. Solo el host.
     /// </summary>
     public int LocalLogFlushMs { get; set; } = 100;
+
+    /// <summary>Maximum concurrent event subscriptions per host. Must be positive.</summary>
+    public int MaxSubscriptions { get; set; } = 10_000;
 
     /// <summary>
     /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
@@ -79,7 +134,14 @@ public sealed class GrainsOptions
     internal GrainTopology ToTopology()
     {
         if (Hosts is null || Hosts.Length == 0) throw new ArgumentException("Grains.Hosts needs at least one host.");
-        var topology = new GrainTopology(Epoch, Array.ConvertAll(Hosts, h => new GrainHostInfo(h?.Address!, h?.Zone)));
+        ArgumentOutOfRangeException.ThrowIfNegative(MinHosts);
+        ArgumentOutOfRangeException.ThrowIfNegative(HostDownMs);
+        var topology = new GrainTopology(Epoch, Array.ConvertAll(Hosts, h => new GrainHostInfo(h?.Address!, h?.Zone, h?.Removed ?? false)), Founders, MaxHosts)
+        {
+            MinHosts = MinHosts,
+            HostDownMs = HostDownMs,
+            ExistingCluster = ExistingCluster,
+        };
 
         // La identidad de un par es el SAN de su certificado (nombre o IP), sin puerto: dos hosts con el mismo nombre no se distinguen.
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -108,6 +170,21 @@ public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certif
     public GrainsHostOptions? Host { get; init; }
 
     /// <summary>
+    /// P4d: almacen externo de snapshots de particion (<see cref="ExternalSnapshots"/>; p. ej. el mismo Redis o Postgres de <c>[Grain(Storage)]</c>).
+    /// Con el, el nodo sube los de las particiones que lidera cada <see cref="SnapshotExportMs"/>.
+    /// </summary>
+    public IGrainStorage? Snapshots { get; init; }
+
+    /// <summary>Intervalo de subida a <see cref="Snapshots"/> (por defecto 60 s; 0 = no subir).</summary>
+    public int SnapshotExportMs { get; init; } = 60_000;
+
+    /// <summary>
+    /// P4d, solo en el arranque de restauracion del operador: restaura desde <see cref="Snapshots"/> antes de arrancar
+    /// (<see cref="GrainsNode.RestoreSnapshotsAsync"/>: exige un StatePath vacio y <see cref="GrainsOptions.ExistingCluster"/>; si no, el arranque falla). Quitarlo despues.
+    /// </summary>
+    public bool RestoreSnapshots { get; init; }
+
+    /// <summary>
     /// Red de grains sin TLS, solo para redes de confianza (red privada, pruebas locales), como <c>AllowUntrustedPeers</c> de LSL
     /// (SCLSL027): cualquiera que alcance el puerto de un host puede llamar a sus grains, y los cuerpos se deserializan con MemoryPack,
     /// seguro solo con datos de confianza. Todos los hosts y clientes del cluster deben usarlo (<see cref="GrainsClient.CreatePlaintext"/>):
@@ -133,6 +210,9 @@ public sealed class GrainsHostEntry
     public string Address { get; set; } = "";
 
     public string? Zone { get; set; }
+
+    /// <summary>Host quitado (P4): conserva su posicion y sus particiones pasan a otros hosts. No vuelve.</summary>
+    public bool Removed { get; set; }
 }
 
 internal static class GrainsAddress

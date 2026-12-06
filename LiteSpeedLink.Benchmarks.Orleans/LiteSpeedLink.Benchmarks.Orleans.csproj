@@ -16,6 +16,9 @@
 		<!-- Durabilidad de las unidades replicadas del banco (compilacion): Memory, LocalLog (por defecto) o LocalLogSync. -->
 		<BenchDurability Condition="'$(BenchDurability)' == ''">LocalLog</BenchDurability>
 		<DefineConstants>$(DefineConstants);BENCH_DURABILITY_$(BenchDurability.ToUpperInvariant())</DefineConstants>
+		<!-- Replicacion de IReplicatedBench (compilacion): State (por defecto) o Log. -->
+		<BenchReplication Condition="'$(BenchReplication)' == ''">State</BenchReplication>
+		<DefineConstants>$(DefineConstants);BENCH_REPLICATION_$(BenchReplication.ToUpperInvariant())</DefineConstants>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -41,7 +44,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+		<PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
 		<PackageReference Include="Microsoft.Orleans.Server" Version="10.4.2" />
 		<PackageReference Include="Microsoft.Orleans.Client" Version="10.4.2" />

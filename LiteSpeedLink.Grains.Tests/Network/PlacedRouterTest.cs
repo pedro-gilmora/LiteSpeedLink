@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Security;
@@ -14,6 +15,8 @@ using LiteSpeedLink.Tests;
 using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Grains.Network;
+
+using static LiteSpeedLink.Grains.Tests.ClusterTestKit;
 
 namespace LiteSpeedLink.Grains.Tests;
 
@@ -122,6 +125,106 @@ public sealed class PlacedRouterTest
         peers[ranks[1]].Requests.Should().ContainSingle();
     }
 
+    /// <summary>
+    /// Dueno medio abierto (lee la llamada y no responde nunca; el keepalive TCP no lo ve): la llamada vence en PlacedCallTimeoutMs con
+    /// TimeoutException (quizas se ejecuto: no se repite) y el dueno queda sospechoso, asi que la siguiente va al siguiente por rango.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AHungOwnerTimesOutAndTheNextCallMovesOn()
+    {
+        await using var peers = new FakePeers(3);
+        GrainsOptions options = peers.Options();
+        options.PlacedCallTimeoutMs = 300;
+        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+
+        const long key = 1;
+        int[] ranks = RanksOf(options, key);
+        peers[ranks[0]].Behavior = FakePeer.Mode.Silent;
+        Func<Task> call = () => Call(router, key).AsTask().WaitAsync(Timeout);
+        (await call.Should().ThrowAsync<TimeoutException>()).Which.Message.Should().Contain("did not answer");
+
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
+        peers[ranks[0]].Requests.Should().ContainSingle("a call that may have run is not repeated");
+        peers[ranks[1]].Requests.Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Dueno congelado (no responde a nada, ni a la sonda; el kernel sigue aceptando, asi que el keepalive TCP no lo ve): con la llamada en
+    /// vuelo, tras HostSilenceMs el cliente le envia la sonda; sin respuesta cierra la conexion y lo da por perdido. La llamada falla con
+    /// IOException (quizas se ejecuto) mucho antes de PlacedCallTimeoutMs y la siguiente va al siguiente por rango. Una conexion abierta y
+    /// ociosa no se sondea.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AHungOwnerIsDroppedAfterItsSilence()
+    {
+        await using var peers = new FakePeers(3);
+        GrainsOptions options = peers.Options();
+        options.HostSilenceMs = 200;
+        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        var lost = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        grains.HostLost += host => lost.TrySetResult(host);
+        PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
+
+        const long key = 1;
+        int[] ranks = RanksOf(options, key);
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
+        await Task.Delay(1000);
+        peers[ranks[0]].Probes.Should().Be(1, "an idle open connection is not probed");
+        lost.Task.IsCompleted.Should().BeFalse();
+
+        peers[ranks[0]].Behavior = FakePeer.Mode.Hung;
+        var elapsed = Stopwatch.StartNew();
+        Func<Task> call = () => Call(router, key).AsTask().WaitAsync(Timeout);
+        await call.Should().ThrowAsync<IOException>();
+        elapsed.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10), "the silence drops the host long before the 30 s call timeout");
+        (await lost.Task.WaitAsync(Timeout)).Should().Be(ranks[0]);
+
+        (await Call(router, key).AsTask().WaitAsync(Timeout)).Should().Be(FakePeer.Result);
+        peers[ranks[0]].Requests.Should().HaveCount(2, "the call that may have run is not repeated");
+        peers[ranks[1]].Requests.Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Una suscripcion abierta y sin eventos mantiene vigilado a su host: tras cada HostSilenceMs sin nada suyo se le envia la sonda. Mientras
+    /// la responde sigue vivo; congelado, se cierra la conexion y el host se da por perdido (la suscripcion se reabre en otra replica).
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AnIdleSubscriptionKeepsItsHostWatched()
+    {
+        await using var peers = new FakePeers(3);
+        GrainsOptions options = peers.Options();
+        options.HostSilenceMs = 200;
+        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        var lost = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        grains.HostLost += host => lost.TrySetResult(host);
+        await using GrainRouter<long, LongCodec> router = grains.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions { AttemptTimeoutMs = 60_000 });
+
+        const long key = 1;
+        int target = RanksOf(options, key)[0];
+        using var stop = new CancellationTokenSource();
+        Task subscription = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (StreamItem _ in router.SubscribeAsync(key, 7, null, stop.Token)) { }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+
+        Eventually(() => !peers[target].Others.IsEmpty, 10_000);
+        await Task.Delay(1000);
+        peers[target].Probes.Should().BeGreaterThan(1, "an idle subscription keeps its host watched");
+        lost.Task.IsCompleted.Should().BeFalse("a host that answers the probe is alive");
+
+        peers[target].Behavior = FakePeer.Mode.Hung;
+        (await lost.Task.WaitAsync(Timeout)).Should().Be(target);
+        stop.Cancel();
+        await subscription.WaitAsync(Timeout);
+    }
+
     /// <summary>A lo sumo una vez: el dueno lee la llamada y corta sin responder (quizas la ejecuto); la llamada falla y no va a otro host.</summary>
     [NetworkTest.LoopbackAliasFact]
     public async Task ACallLostInFlightIsNotRepeated()
@@ -170,7 +273,11 @@ public sealed class PlacedRouterTest
         BinaryPrimitives.WriteInt32LittleEndian(body, (int)UserOp);
         BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(sizeof(int)), 5);
         await using (var link = new GrainsPeerLink("127.0.0.1", peers[0].Port, ClientCert, TestCertificates.TrustOnly(Ca)))
-            (await link.GrainsPeer.InvokeAsync(options.Epoch, Unit, body).AsTask().WaitAsync(Timeout)).Should().NotBeEmpty();
+        {
+            // El campo epoch del cable lleva la huella de genesis del cluster (P4).
+            long cluster = (long)new GrainTopology(options.Epoch, [.. options.Hosts.Select(h => new GrainHostInfo(h.Address, null))]).Genesis;
+            (await link.GrainsPeer.InvokeAsync(cluster, Unit, body).AsTask().WaitAsync(Timeout)).Should().NotBeEmpty();
+        }
 
         byte[][] requests = [.. peers[0].Requests];
         requests.Should().HaveCount(2);
@@ -224,7 +331,15 @@ internal sealed class FakePeer : IAsyncDisposable
         Stuck,
         /// <summary>Acepta y corta al momento (antes de cualquier handshake).</summary>
         Reject,
+        /// <summary>Lee la llamada y no responde nunca (medio abierto: proceso colgado; la sonda si se responde).</summary>
+        Silent,
+        /// <summary>No responde a nada, ni a la sonda (proceso congelado; el kernel sigue aceptando y confirmando).</summary>
+        Hung,
     }
+
+    // Id de LSL de IGrainsPeer.Invoke (GrainsPeerLink.InvokeOpId, interno; PlacedCallsMatchTheGeneratedInvokeAndConnection lo fija): solo esas
+    // peticiones se responden; las demas (Subscribe, Read) van a Others sin respuesta.
+    const long InvokeOpId = -652525487;
 
     public const long Result = 42;
 
@@ -260,6 +375,9 @@ internal sealed class FakePeer : IAsyncDisposable
     };
 
     public ConcurrentQueue<byte[]> Requests { get; } = new();
+
+    /// <summary>Peticiones que no son Invoke ni la sonda (p. ej. Subscribe): se registran y no se responden.</summary>
+    public ConcurrentQueue<byte[]> Others { get; } = new();
 
     public int Accepted => Volatile.Read(ref _accepted);
 
@@ -328,7 +446,13 @@ internal sealed class FakePeer : IAsyncDisposable
                     if (IsProbe(request))
                     {
                         Interlocked.Increment(ref _probes);
-                        await stream.WriteAsync(Frame(id, [(byte)ResponseStatus.Success]));
+                        if (Behavior != Mode.Hung) await stream.WriteAsync(Frame(id, [(byte)ResponseStatus.Success]));
+                        continue;
+                    }
+
+                    if (BinaryPrimitives.ReadInt32LittleEndian(request) != (int)InvokeOpId)
+                    {
+                        Others.Enqueue(request);
                         continue;
                     }
 
@@ -340,6 +464,9 @@ internal sealed class FakePeer : IAsyncDisposable
                             return;
                         case Mode.CloseFrame:
                             await stream.WriteAsync(Frame(0, []));
+                            break;
+                        case Mode.Silent:
+                        case Mode.Hung:
                             break;
                         default:
                             await stream.WriteAsync(Response(id, Reply(BinaryPrimitives.ReadInt32LittleEndian(request.AsSpan(Framing.OpIdSize + sizeof(long))))));

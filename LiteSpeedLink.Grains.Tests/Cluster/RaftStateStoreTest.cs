@@ -46,6 +46,26 @@ public class RaftStateStoreTest
         reopened.Load(4, 4).Should().Be(default(HardState));
     }
 
+    // Windows: un antivirus o el indexador abren un archivo recien cerrado unos milisegundos; el renombrado durable de la apertura no debe
+    // fallar por eso (antes: Win32Exception de MoveFileEx, visto de forma intermitente al reabrir un host).
+    [Fact]
+    public async Task FileStoreOpensWhileTheStateFileIsBrieflyLocked()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var dir = new TestDirectory();
+        await using (var store = new FileRaftStateStore(dir.File))
+        {
+            store.Stage(1, 0, new HardState(5, 2));
+            await store.CommitAsync(CancellationToken.None);
+        }
+
+        var locked = new FileStream(dir.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Task release = Task.Delay(150).ContinueWith(_ => locked.Dispose());
+        await using var reopened = new FileRaftStateStore(dir.File);
+        await release;
+        reopened.Load(1, 0).Should().Be(new HardState(5, 2));
+    }
+
     [Fact]
     public async Task IncarnationsIncreaseAcrossReopen()
     {

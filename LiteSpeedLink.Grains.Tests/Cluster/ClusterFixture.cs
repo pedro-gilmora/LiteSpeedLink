@@ -83,14 +83,21 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
     readonly GrainUnit<long, LongCodec, LedgerState, LedgerCodec>?[] _units;
     int _failovers;
 
-    public ClusterFixture(int hosts, int replicas, int routers, int? seed = null)
+    // capacity (P4): tope de hosts; ApplyTopology arranca los que la lista nueva anade. partitions: null = las de GrainUnitOptions.
+    // P4c: maxReplicas (GrainUnitOptions.MaxReplicas), hostDownMs y minHosts (ajuste automatico de la topologia).
+    public ClusterFixture(int hosts, int replicas, int routers, int? seed = null, int? capacity = null, int? partitions = null, int maxReplicas = 0,
+        int hostDownMs = 0, int minHosts = 0)
     {
         Seed = seed;
-        Topology = new GrainTopology(1, Enumerable.Range(0, hosts).Select(i => new GrainHostInfo($"host-{i}", null)).ToArray());
-        _unitOptions = new GrainUnitOptions { Replicas = replicas };
-        Stores = Enumerable.Range(0, hosts).Select(_ => new MemoryRaftStateStore()).ToArray();
-        _hosts = new GrainsHost?[hosts];
-        _units = new GrainUnit<long, LongCodec, LedgerState, LedgerCodec>?[hosts];
+        Topology = new GrainTopology(1, Enumerable.Range(0, hosts).Select(i => new GrainHostInfo($"host-{i}", null)).ToArray(), capacity: capacity)
+        {
+            HostDownMs = hostDownMs,
+            MinHosts = minHosts,
+        };
+        _unitOptions = new GrainUnitOptions { Replicas = replicas, Partitions = partitions ?? new GrainUnitOptions().Partitions, MaxReplicas = maxReplicas };
+        Stores = Enumerable.Range(0, Topology.Capacity).Select(_ => new MemoryRaftStateStore()).ToArray();
+        _hosts = new GrainsHost?[Topology.Capacity];
+        _units = new GrainUnit<long, LongCodec, LedgerState, LedgerCodec>?[Topology.Capacity];
         Handler = CounterGrain.Handler(Executions);
         for (int i = 0; i < hosts; i++)
         {
@@ -114,7 +121,100 @@ public sealed class ClusterFixture : IGrainConnector<long>, IAsyncDisposable
 
     public InMemoryNetwork Network { get; } = new();
 
-    public GrainTopology Topology { get; }
+    public GrainTopology Topology { get; private set; }
+
+    // El cluster ya arranco: los hosts que se arranquen despues llevan ExistingCluster (misma lista y epoch).
+    public void MarkExisting() => Topology = new GrainTopology(Topology.Epoch, Topology.Hosts, Topology.Founders, Topology.Capacity)
+    {
+        HostDownMs = Topology.HostDownMs,
+        MinHosts = Topology.MinHosts,
+        ExistingCluster = true,
+    };
+
+    /// <summary>
+    /// P4: lista nueva para todos: arranca los hosts que anade (sin estado: entran como aprendices pasivos) y la aplica a los vivos y a
+    /// los routers.
+    /// </summary>
+    public void ApplyTopology(GrainTopology next)
+    {
+        int before = Topology.Count;
+        Topology = next;
+        for (int i = 0; i < next.Count; i++)
+        {
+            if (i >= before) StartHost(i, null);
+            else Host(i)?.ApplyTopology(next);
+        }
+
+        foreach (GrainRouter<long, LongCodec> router in Routers) router.UpdateTopology(next);
+    }
+
+    /// <summary>Lista siguiente: epoch + 1, con <paramref name="add"/> hosts nuevos y los indices de <paramref name="remove"/> quitados.</summary>
+    public GrainTopology Next(int add = 0, params int[] remove)
+    {
+        var hosts = Topology.Hosts.Select((h, i) => h with { Removed = h.Removed || remove.Contains(i) })
+            .Concat(Enumerable.Range(Topology.Count, add).Select(i => new GrainHostInfo($"host-{i}", null))).ToArray();
+        return new GrainTopology(Topology.Epoch + 1, hosts, Topology.Founders, Topology.Capacity) { HostDownMs = Topology.HostDownMs, MinHosts = Topology.MinHosts, ExistingCluster = Topology.ExistingCluster };
+    }
+
+    /// <summary>Diagnostico (P4): por particion, lideres y configuracion de cada replica viva; replicas vivas por host.</summary>
+    public string Describe()
+    {
+        var text = new System.Text.StringBuilder();
+        for (int partition = 0; partition < Partitions; partition++)
+        {
+            text.Append($"p{partition} leaders [{string.Join(',', LeadersOf(partition))}]:");
+            for (int i = 0; i < Topology.Count; i++)
+            {
+                if (UnitOf(i)?.Replica(partition) is { } replica) text.Append($" h{i}{(replica.IsLeader ? "*" : "")}={replica.Configuration}");
+            }
+
+            text.AppendLine();
+        }
+
+        for (int i = 0; i < Topology.Count; i++) text.Append($"h{i} live {UnitOf(i)?.LiveReplicas} retired {UnitOf(i)?.Retirements}; ");
+        return text.ToString();
+    }
+    /// <summary>
+    /// P4c: toda particion creada (con alguna replica viva; con la lista de arranque nacen al primer uso) tiene un solo lider, sin aprendices,
+    /// y sus votantes (indices de host) cumplen <paramref name="voters"/>(particion, votantes).
+    /// </summary>
+    public bool Settled(Func<int, int[], bool> voters)
+    {
+        for (int partition = 0; partition < Partitions; partition++)
+        {
+            if (!Enumerable.Range(0, Topology.Count).Any(i => UnitOf(i)?.Replica(partition) is not null)) continue;
+            List<int> leaders = LeadersOf(partition);
+            if (leaders.Count != 1 || UnitOf(leaders[0])?.Replica(partition) is not { } replica) return false;
+            var config = replica.Configuration;
+            if (config.Learners.Count != 0 || !voters(partition, [.. config.Voters.Select(id => id - 1)])) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// P4: toda particion tiene un solo lider, su configuracion comprometida es el objetivo de la topologia vigente (votantes = colocacion
+    /// sobre los activos, sin aprendices) y ningun host quitado conserva replicas.
+    /// </summary>
+    public bool Converged()
+    {
+        Span<int> ranks = stackalloc int[_unitOptions.Replicas];
+        for (int partition = 0; partition < Partitions; partition++)
+        {
+            List<int> leaders = LeadersOf(partition);
+            if (leaders.Count != 1 || UnitOf(leaders[0])?.Replica(partition) is not { } replica) return false;
+            int count = Placement.Replicas(Topology, Unit, partition, ranks, PlacementScope.Active);
+            var config = replica.Configuration;
+            if (config.Learners.Count != 0 || config.Voters.Count != count || !ranks[..count].ToArray().All(h => config.IsVoter(h + 1))) return false;
+        }
+
+        for (int i = 0; i < Topology.Count; i++)
+        {
+            if (!Topology.IsActive(i) && UnitOf(i) is { LiveReplicas: > 0 }) return false;
+        }
+
+        return true;
+    }
 
     public MemoryRaftStateStore[] Stores { get; }
 

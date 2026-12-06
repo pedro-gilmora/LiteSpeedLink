@@ -12,12 +12,13 @@ public sealed class RaftTestCluster
 
     public RaftTestCluster(
         int size = 3, Func<int, RaftLog>? log = null, Func<int, HardState>? hardState = null, RaftOptions? options = null, Func<int, long>? clockOffset = null,
-        bool deferredSelfDurability = false)
+        bool deferredSelfDurability = false, int? voters = null)
     {
+        // voters: los nodos 1..voters forman la configuracion de arranque; el resto arranca pasivo (P4: espera a que un lider lo anada).
         Options = options ?? new();
         ClockOffsets = new long[size];
-        Voters = new int[size];
-        for (int i = 0; i < size; i++)
+        Voters = new int[voters ?? size];
+        for (int i = 0; i < Voters.Length; i++)
         {
             Voters[i] = i + 1;
         }

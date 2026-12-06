@@ -39,10 +39,17 @@ public sealed class GrainSubscription : IDisposable
 
     internal GrainSubscription(GrainReply refusal) => Refusal = refusal;
 
-    internal GrainSubscription(Channel<StreamItem> channel, int capacity, bool committedOnly, Action<GrainSubscription> remove)
-        => (_channel, Capacity, CommittedOnly, _remove, Refusal) = (channel, capacity, committedOnly, remove, new GrainReply(CallStatus.Ok, 0, 0, 0, default));
+    internal GrainSubscription(Channel<StreamItem> channel, int capacity, bool committedOnly, GrainPosition? start, long startCommitted, Action<GrainSubscription> remove)
+        => (_channel, Capacity, CommittedOnly, Start, StartCommitted, _remove, Refusal) =
+            (channel, capacity, committedOnly, start, startCommitted, remove, new GrainReply(CallStatus.Ok, 0, 0, 0, default));
 
     public GrainReply Refusal { get; }
+
+    /// <summary>Frontera inicial para reanudar sin repetir eventos anteriores a la suscripcion.</summary>
+    public GrainPosition? Start { get; }
+
+    /// <summary>Indice comprometido al crear la frontera inicial.</summary>
+    public long StartCommitted { get; }
 
     public ChannelReader<StreamItem> Items => _channel?.Reader ?? throw new InvalidOperationException("The subscription was refused.");
 

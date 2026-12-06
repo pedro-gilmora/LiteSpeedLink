@@ -41,6 +41,15 @@ public class ReplicatedComparisonBenchmarks
     private IStateGrain _grain = null!;
     private IStateGrain[] _grains = null!;
 
+    // Una llamada suelta por clave, para la sonda de latencia por llamada (--probe-latency).
+    internal ValueTask LslInputCall(int key) => _lsl.AddAsync(key, 1);
+
+    internal ValueTask<long> LslDurableCall(int key) => _lsl.AddAndGetAsync(key, 1);
+
+    internal ValueTask OrleansInputCall(int key) => _grains[key].Add(1);
+
+    internal ValueTask<long> OrleansDurableCall(int key) => _grains[key].AddDurable(1);
+
     /// <summary>Ambos sistemas (<c>--check</c>).</summary>
     public async Task Setup()
     {
@@ -161,6 +170,50 @@ public class ReplicatedComparisonBenchmarks
     {
         foreach (long value in values) Positive(value);
         return values.Length;
+    }
+}
+
+[MemoryDiagnoser]
+public class StreamPublicationBenchmarks
+{
+    private LslGrainsCluster _cluster = null!;
+    private LslReplicatedRemote.StreamBenchClient _lsl = null!;
+    private IAsyncEnumerator<GrainEvent<long>> _stream = null!;
+    private CancellationTokenSource _stop = null!;
+    private ValueTask<bool> _next;
+    private long _sequence;
+
+    [GlobalSetup]
+    public async Task Setup()
+    {
+        _cluster = LslGrainsCluster.Start();
+        _lsl = _cluster.Link.StreamBench;
+        _stop = new CancellationTokenSource();
+        _stream = _lsl.Watch(0, _stop.Token).GetAsyncEnumerator(_stop.Token);
+        _next = _stream.MoveNextAsync();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (_cluster.Link.StreamLeader < 0)
+            await Task.Delay(1, limit.Token);
+    }
+
+    [Benchmark]
+    public async Task Lsl_Publish()
+    {
+        long sequence = ++_sequence;
+        await _lsl.PublishAsync(0, sequence);
+        if (!await _next || _stream.Current.IsRewind || _stream.Current.Value != sequence)
+            throw new InvalidOperationException($"Expected event {sequence}.");
+        _next = _stream.MoveNextAsync();
+    }
+
+    [GlobalCleanup]
+    public async Task Cleanup()
+    {
+        _stop.Cancel();
+        try { await _next; } catch (OperationCanceledException) { }
+        await _stream.DisposeAsync();
+        _stop.Dispose();
+        await _cluster.DisposeAsync();
     }
 }
 
@@ -319,7 +372,17 @@ static class BenchDurability
 #endif
 }
 
-[Grain(Replicas = 3, Durability = BenchDurability.Value)]
+// Replicacion de la unidad principal del banco: dotnet build -p:BenchReplication=State|Log.
+static class BenchReplication
+{
+#if BENCH_REPLICATION_LOG
+    public const GrainReplication Value = GrainReplication.Log;
+#else
+    public const GrainReplication Value = GrainReplication.State;
+#endif
+}
+
+[Grain(Replicas = 3, Durability = BenchDurability.Value, Replication = BenchReplication.Value)]
 public interface IReplicatedBench : IServiceUnit
 {
     ValueTask Add([GrainKey] long id, int n);
@@ -338,6 +401,14 @@ public interface IFailoverProbe : IServiceUnit
     ValueTask Add([GrainKey] long id, int n);
 
     [Durable] ValueTask<long> AddAndGet([GrainKey] long id, int n);
+}
+
+[Grain(Replicas = 3, Partitions = 1, Durability = BenchDurability.Value)]
+public interface IStreamBench : IServiceUnit
+{
+    ValueTask Publish([GrainKey] long id, long value);
+
+    IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id, CancellationToken token = default);
 }
 
 [MemoryPackable]
@@ -372,10 +443,23 @@ public sealed class FailoverProbe : SourceCrafter.LiteSpeedLink.Grain<BenchCount
     public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
 }
 
+public sealed class StreamBench : SourceCrafter.LiteSpeedLink.Grain<BenchCounterState, long>, IStreamBench
+{
+    public ValueTask Publish(long id, long value)
+    {
+        State.Value = value;
+        base.Publish(value);
+        return default;
+    }
+
+    public IAsyncEnumerable<GrainEvent<long>> Watch(long id, CancellationToken token = default) => Subscription();
+}
+
 [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // el listener LSL no se usa
 [ServiceProvider(exportTransients: true)]
 [Transient<IReplicatedBench, ReplicatedBench>]
 [Transient<IFailoverProbe, FailoverProbe>]
+[Transient<IStreamBench, StreamBench>]
 public partial class ReplicatedBenchHost
 {
     // Start crea el contenedor por dentro: se pasa la configuracion del siguiente arranque y se recoge el contenedor arrancado.
@@ -392,8 +476,12 @@ public partial class ReplicatedBenchHost
 [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
 [ServiceUnit<IReplicatedBench>]
 [ServiceUnit<IFailoverProbe>]
+[ServiceUnit<IStreamBench>]
 [ServiceProvider]
-public sealed partial class LslReplicatedRemote;
+public sealed partial class LslReplicatedRemote
+{
+    internal int StreamLeader => __grains_StreamBench.CachedLeader(0);
+}
 
 // ---------- Orleans: grain con estado persistente y sonda de failover ----------
 

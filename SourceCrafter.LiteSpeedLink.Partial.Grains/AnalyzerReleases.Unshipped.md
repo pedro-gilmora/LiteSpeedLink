@@ -34,4 +34,9 @@ LSLGR026 | SourceCrafter.LiteSpeedLink.Grains | Error | Unsupported placed opera
 LSLGR027 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid grain unit id
 LSLGR028 | SourceCrafter.LiteSpeedLink.Grains | Error | [ReadOnly] on a non-replicated unit
 LSLGR029 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid [ReadOnly] operation
+LSLGR031 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid replicated stream parameters
 LSLGR032 | SourceCrafter.LiteSpeedLink.Grains | Info | Value-type case in a grain event union
+LSLGR033 | SourceCrafter.LiteSpeedLink.Grains | Warning | Non-deterministic call in a Log-mode grain
+LSLGR034 | SourceCrafter.LiteSpeedLink.Grains | Error | Asynchronous operation in a Log-mode grain
+LSLGR035 | SourceCrafter.LiteSpeedLink.Grains | Error | Replication = Log on a non-replicated unit
+LSLGR036 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid MaxReplicas

@@ -23,10 +23,14 @@ internal interface IGrainUnitRuntime
     void CollectLeaders(List<IReplicaHandoff> into);
 
     // Particion con log en disco al arrancar (LocalLog): crea su replica sin esperar a una llamada, asi el cluster reiniciado elige lideres.
-    void Recover(int partition);
+    // restored (P4d): restaurada de un snapshot externo; vuelve tambien con Memory (su log de fiar es el snapshot).
+    void Recover(int partition, bool restored = false);
 
     // Fsync del log del host: (indice, termino) de la particion ya en disco (LocalLogSync).
     void LogSynced(int partition, long index, long term);
+
+    // P4: topologia vigente (al arrancar y en cada cambio): objetivos de membresia y, fuera de la lista de arranque, crea ya sus particiones.
+    void TopologyChanged(GrainTopology topology);
 
     // Idempotente: todas las llamadas devuelven la misma tarea, que completa cuando todas las replicas estan liberadas.
     Task CloseAsync();
@@ -57,9 +61,19 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     readonly GrainsHost _host;
     readonly GrainUnitOptions _options;
     readonly PartitionOptions _partitionOptions;
+    readonly LogReplayer<TKey>? _replayer;
 
-    // Votantes (ids de nodo, orden de rango) de las particiones de las que este host es replica; null en las ajenas.
-    readonly int[]?[] _voters;
+    // Configuracion de arranque de cada particion (ids de nodo, orden de rango, colocacion sobre los fundadores) y si este host esta en ella.
+    readonly int[][] _bootstrap;
+    readonly bool[] _founding;
+
+    // P4: votantes deseados por particion con la topologia vigente (null en la lista de arranque: no hay nada que reconciliar).
+    MembershipTarget?[]? _targets;
+
+    // P4: hasta cuando (reloj del host) se descartan los mensajes de una particion cuya replica se retiro (los que quedaban en vuelo no la
+    // recrean), y si alguna vez se retiro aqui (la creacion temprana no la vuelve a crear).
+    readonly long[] _retiredUntil;
+    readonly bool[] _everRetired;
     readonly PartitionReplica<TKey, TCodec, TState, TStateCodec>?[] _replicas;
     readonly bool[] _dead;
 
@@ -71,34 +85,83 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     volatile bool _closed;
     int _live;
 
-    internal GrainUnit(GrainsHost host, int unit, GrainUnitOptions options, PartitionOptions partitionOptions)
+    internal GrainUnit(GrainsHost host, int unit, GrainUnitOptions options, PartitionOptions partitionOptions, LogReplayer<TKey>? replayer = null)
     {
         _host = host;
+        _replayer = replayer;
         _options = options;
         _partitionOptions = partitionOptions;
         Unit = unit;
         _replicas = new PartitionReplica<TKey, TCodec, TState, TStateCodec>?[options.Partitions];
         _dead = new bool[options.Partitions];
         _everCreated = new bool[options.Partitions];
-        _voters = new int[]?[options.Partitions];
+        _bootstrap = new int[options.Partitions][];
+        _founding = new bool[options.Partitions];
+        _retiredUntil = new long[options.Partitions];
+        _everRetired = new bool[options.Partitions];
         Span<int> ranks = stackalloc int[options.Replicas];
         for (int partition = 0; partition < options.Partitions; partition++)
         {
-            Placement.Replicas(host.Topology, unit, partition, ranks);
-            if (!ranks.Contains(host.SelfIndex))
-            {
-                continue;
-            }
-
-            var voters = new int[ranks.Length];
-            for (int i = 0; i < ranks.Length; i++)
-            {
-                voters[i] = ranks[i] + 1;
-            }
-
-            _voters[partition] = voters;
+            Placement.Replicas(host.Topology, unit, partition, ranks, PlacementScope.Founders);
+            _founding[partition] = ranks.Contains(host.SelfIndex);
+            _bootstrap[partition] = NodeIds(ranks);
         }
     }
+
+    static int[] NodeIds(ReadOnlySpan<int> hosts)
+    {
+        var ids = new int[hosts.Length];
+        for (int i = 0; i < hosts.Length; i++)
+        {
+            ids[i] = hosts[i] + 1;
+        }
+
+        return ids;
+    }
+
+    // P4: con la lista de arranque, sin rango de replicas ni ajuste automatico, nada que reconciliar (P2/P3 sin cambios). Si no, cada lider
+    // se acerca a su objetivo, y un mensaje de cualquier host de la lista crea la replica (pasiva hasta que un lider la anade).
+    bool Dynamic(GrainTopology topology) => !topology.IsGenesis || _options.VoterCeiling > _options.Replicas || topology.HostDownMs > 0;
+
+    void IGrainUnitRuntime.TopologyChanged(GrainTopology topology)
+    {
+        if (!Dynamic(topology))
+        {
+            Volatile.Write(ref _targets, null);
+            return;
+        }
+
+        Func<int, bool>? down = topology.HostDownMs > 0 ? id => _host.HostDown(id - 1) : null;
+        var targets = new MembershipTarget?[_options.Partitions];
+        Span<int> ranks = stackalloc int[topology.ActiveCount];
+        for (int partition = 0; partition < targets.Length; partition++)
+        {
+            // ponytail: con menos hosts activos que Replicas el objetivo es todos los activos; quitar hosts por debajo de Replicas deja
+            // particiones con menos replicas de las pedidas (el minimo de RaftConfig es 3 votantes).
+            int count = Placement.Replicas(topology, Unit, partition, ranks, PlacementScope.Active);
+            targets[partition] = new MembershipTarget(topology.Epoch, NodeIds(ranks[..count]), _options.Replicas, _options.VoterCeiling, topology.MinHosts, down, topology.HostDownMs);
+        }
+
+        Volatile.Write(ref _targets, targets);
+        if (topology.IsGenesis)
+        {
+            return;
+        }
+
+        // Fuera de la lista de arranque una particion nunca usada se crea ya en sus fundadores: si no, podria quedarse sin la mayoria de
+        // arranque (fundadores quitados) antes de que nadie la reconfigure.
+        for (int partition = 0; partition < _founding.Length; partition++)
+        {
+            if (_founding[partition] && !Volatile.Read(ref _everRetired[partition]))
+            {
+                GetOrCreate(partition, recovering: true);
+            }
+        }
+    }
+
+    // Replica local de la particion: la que hay (tambien una pasiva o anadida despues), o la de arranque si este host es fundador de ella.
+    PartitionReplica<TKey, TCodec, TState, TStateCodec>? Local(int partition) =>
+        Volatile.Read(ref _replicas[partition]) ?? (_founding[partition] ? GetOrCreate(partition) : null);
 
     public int Unit { get; }
 
@@ -129,7 +192,8 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
     public int PartitionOf(TKey key) => Placement.Partition<TKey, TCodec>(key, _options.Partitions);
 
-    public bool IsReplica(int partition) => _voters[partition] is not null;
+    // Fundador de la particion (su configuracion de arranque); tras cambios de membresia, ver Replica.
+    public bool IsReplica(int partition) => _founding[partition];
 
     // Particion muerta en este host por exceso de reconstrucciones.
     public bool IsDead(int partition) => Volatile.Read(ref _dead[partition]);
@@ -147,25 +211,31 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     /// sobrevivir a esa tarea (cancelacion, fence, fallo o cierre). Ver
     /// <see cref="PartitionReplica{TKey, TCodec, TState, TStateCodec}.InvokeAsync"/>.
     /// </remarks>
-    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token)
+    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token, int op = 0)
     {
         int partition = PartitionOf(request.Key);
-        if (_voters[partition] is null)
-        {
-            return new ValueTask<GrainReply>(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
-        }
-
         if (Volatile.Read(ref _dead[partition]))
         {
             return new ValueTask<GrainReply>(new GrainReply(CallStatus.Electing, 0, 0, _host.Raft.ElectionTimeoutMinMs, default));
         }
 
-        if (GetOrCreate(partition) is not { } replica)
+        if (Local(partition) is not { } replica)
         {
             return new ValueTask<GrainReply>(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
         }
 
-        return replica.InvokeAsync(request, handler, args, token);
+        return replica.InvokeAsync(request, handler, args, token, op);
+    }
+
+    /// <summary>Subscribes on the local replica of the key's partition, or returns its refusal.</summary>
+    public Task<GrainSubscription> SubscribeAsync(TKey key, GrainPosition? after, long committedSeen, bool committedOnly, GrainPosition? start = null)
+    {
+        int partition = PartitionOf(key);
+        if (Volatile.Read(ref _dead[partition]))
+            return Task.FromResult(new GrainSubscription(new GrainReply(CallStatus.Electing, 0, 0, _host.Raft.ElectionTimeoutMinMs, default)));
+        if (Local(partition) is not { } replica)
+            return Task.FromResult(new GrainSubscription(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default)));
+        return replica.SubscribeAsync(key, after, committedSeen, committedOnly, start);
     }
 
     /// <summary>
@@ -179,17 +249,12 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     {
         ArgumentNullException.ThrowIfNull(handler);
         int partition = PartitionOf(key);
-        if (_voters[partition] is null)
-        {
-            return new GrainReply(CallStatus.NotLeader, 0, 0, 0, default);
-        }
-
         if (Volatile.Read(ref _dead[partition]))
         {
             return new GrainReply(CallStatus.Electing, 0, 0, _host.Raft.ElectionTimeoutMinMs, default);
         }
 
-        if (GetOrCreate(partition) is not { } replica)
+        if (Local(partition) is not { } replica)
         {
             return new GrainReply(CallStatus.NotLeader, 0, 0, 0, default);
         }
@@ -212,11 +277,29 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
-    // false: particion fuera de rango, ajena o muerta, remitente que no es votante, o host cerrado o sin arrancar.
+    // false: particion fuera de rango o muerta, host cerrado o sin arrancar. Con la lista de arranque (P2/P3), solo de sus votantes de
+    // arranque y solo donde este host es uno de ellos. Con cambios (P4), de cualquier host de la lista (el host ya comprobo su identidad), y
+    // un mensaje crea la replica tambien donde este host no es fundador (pasiva hasta que un lider la anade); no en la cuarentena de una
+    // retirada.
     bool IGrainUnitRuntime.Deliver(int partition, int fromNodeId, RaftMessage message)
     {
-        if ((uint)partition >= (uint)_voters.Length || _voters[partition] is not { } voters || !voters.AsSpan().Contains(fromNodeId)
-            || Volatile.Read(ref _dead[partition]) || GetOrCreate(partition) is not { } replica)
+        if ((uint)partition >= (uint)_bootstrap.Length || Volatile.Read(ref _dead[partition]))
+        {
+            return false;
+        }
+
+        PartitionReplica<TKey, TCodec, TState, TStateCodec>? replica;
+        if (!Dynamic(_host.Topology))
+        {
+            replica = _founding[partition] && _bootstrap[partition].AsSpan().Contains(fromNodeId) ? GetOrCreate(partition) : null;
+        }
+        else
+        {
+            replica = Volatile.Read(ref _replicas[partition])
+                ?? (_host.Now() < Volatile.Read(ref _retiredUntil[partition]) ? null : GetOrCreate(partition));
+        }
+
+        if (replica is null)
         {
             return false;
         }
@@ -244,11 +327,12 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
-    void IGrainUnitRuntime.Recover(int partition)
+    void IGrainUnitRuntime.Recover(int partition, bool restored)
     {
-        if (_options.Durability != GrainDurability.Memory && (uint)partition < (uint)_voters.Length && _voters[partition] is not null)
+        // Tambien una particion de la que este host no es fundador (P4: se anadio despues); si su log dice que ya salio, se retira.
+        if ((restored || _options.Durability != GrainDurability.Memory) && (uint)partition < (uint)_bootstrap.Length)
         {
-            GetOrCreate(partition);
+            GetOrCreate(partition, recovering: true);
         }
     }
 
@@ -293,7 +377,8 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
-    PartitionReplica<TKey, TCodec, TState, TStateCodec>? GetOrCreate(int partition)
+    // recovering: creada al arrancar (log en disco o creacion temprana), no por una llamada ni un mensaje: si su log dice que salio, se retira.
+    PartitionReplica<TKey, TCodec, TState, TStateCodec>? GetOrCreate(int partition, bool recovering = false)
     {
         if (Volatile.Read(ref _replicas[partition]) is { } existing)
         {
@@ -317,7 +402,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
             try
             {
-                created = Create(partition);
+                created = Create(partition, recovering);
                 Volatile.Write(ref _replicas[partition], created);
                 Interlocked.Increment(ref _live);
             }
@@ -337,19 +422,49 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     }
 
     // Llamar con _gate tomado.
-    PartitionReplica<TKey, TCodec, TState, TStateCodec> Create(int partition)
+    PartitionReplica<TKey, TCodec, TState, TStateCodec> Create(int partition, bool recovering = false)
     {
         // La primera creacion de la particion en esta ejecucion del host usa la encarnacion del host; cualquier otra (reconstruccion
         // u otra recreacion futura) pide una nueva. Si una replica nueva reutilizara la encarnacion de la anterior, el lider veria
         // su eco de encarnacion ya aislado y le devolveria el match del log perdido (bug "ghost match" de P2a).
         long incarnation = _everCreated[partition] ? 0 : _host.Incarnation;
         var replica = new PartitionReplica<TKey, TCodec, TState, TStateCodec>(
-            Unit, partition, _host.SelfIndex + 1, _voters[partition]!, _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
-            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers, _host.Messages, _options.Durability, _options.PublishesEvents);
+            Unit, partition, _host.SelfIndex + 1, _bootstrap[partition], _host.Raft, _partitionOptions, _host.Store, _host.Pump, _host.Clock,
+            incarnation, _host.ReplicaRandom(Unit, partition), _host.Timers, _host.Messages, _options.Durability, _options.PublishesEvents, _replayer,
+            () => Volatile.Read(ref _targets)?[partition], _host.JoinedFresh, recovering);
         _everCreated[partition] = true;
         replica.Faulted += _ => Rebuild(partition, replica);
+        replica.Retired += _ => Retire(partition, replica);
         return replica;
     }
+
+    // P4, en el executor de la replica retirada: deja de ser de este host. Sus mensajes se descartan durante 4 ElectionTimeoutMaxMs, mas que
+    // los envios que el lider aun le hace (RaftNode: hasta ~2 ElectionTimeoutMinMs tras el commit): lo que quedaba no la recrea. Despues, un
+    // mensaje la recrea pasiva (un lider que la vuelve a anadir).
+    void Retire(int partition, PartitionReplica<TKey, TCodec, TState, TStateCodec> retired)
+    {
+        lock (_gate)
+        {
+            if (_closed || !ReferenceEquals(_replicas[partition], retired))
+            {
+                return;
+            }
+
+            Volatile.Write(ref _retiredUntil[partition], _host.Now() + 4L * _host.Raft.ElectionTimeoutMaxMs);
+            Volatile.Write(ref _everRetired[partition], true);
+            Volatile.Write(ref _replicas[partition], null);
+            Interlocked.Decrement(ref _live);
+        }
+
+        Interlocked.Increment(ref _retirements);
+        _ = retired.DisposeAsync();
+    }
+
+    long _retirements;
+
+    /// <summary>Diagnostico (P4): replicas que este host libero al salir de la configuracion de su particion.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long Retirements => Interlocked.Read(ref _retirements);
 
     // En el executor de la replica caida (sus llamadas pendientes ya respondieron Electing).
     void Rebuild(int partition, PartitionReplica<TKey, TCodec, TState, TStateCodec> faulted)

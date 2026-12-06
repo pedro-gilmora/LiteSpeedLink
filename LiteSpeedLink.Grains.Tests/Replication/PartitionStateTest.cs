@@ -91,6 +91,100 @@ public class PartitionStateTest
         with.AsSpan(without.Length).ToArray().Should().Equal(2, 1, 7, 2, 8, 9);
     }
 
+    // P3e (spec 6.1): un entry Log lleva por llamada su operacion, su reloj (delta al sello) y sus args, sin estado.
+    [Fact]
+    public void LogEntryRoundTripsOpClockAndArgs()
+    {
+        var entry = new KeyEntry<long>(100, 9, false, default, new[]
+        {
+            Call(1, 1) with { Op = 3, Clock = 98, Args = new byte[] { 5, 6 } },
+            Call(2, 4, ack: 3, failed: true, result: new byte[] { 0xEE }) with { Op = -7, Clock = 100, Args = Array.Empty<byte>() },
+        }) { Log = true, Events = new ReadOnlyMemory<byte>[] { new byte[] { 7 } } };
+
+        byte[] bytes = Bytes(entry);
+        bytes[0].Should().Be(4);
+        KeyEntry<long> back = KeyEntryCodec<long, LongCodec>.Read(bytes);
+
+        back.Log.Should().BeTrue();
+        back.HasState.Should().BeFalse();
+        back.Calls.ToArray().Select(c => (c.ClientId, c.Seq, c.ClientAck, c.Failed, c.Op, c.Clock, Convert.ToHexString(c.Args.Span), Convert.ToHexString(c.Result.Span)))
+            .Should().Equal((1UL, 1L, 0L, false, 3, 98L, "0506", ""), (2UL, 4L, 3L, true, -7, 100L, "", "EE"));
+        back.Events.Length.Should().Be(1);
+        Bytes(back with { Events = default })[0].Should().Be(3);
+    }
+
+    [Fact]
+    public void LogEntryRejectsAClockAfterItsTimestamp()
+    {
+        var entry = new KeyEntry<long>(100, 9, false, default, new[] { Call(1, 1) with { Op = 1, Clock = 101 } }) { Log = true };
+        FluentActions.Invoking(() => Bytes(entry)).Should().Throw<ArgumentException>();
+        FluentActions.Invoking(() => Bytes(entry with { HasState = true, State = new byte[] { 1 } })).Should().Throw<ArgumentException>();
+    }
+
+    // P3e: el estado de una unidad Log se materializa al pedirlo, reaplicando en orden lo pendiente una sola vez.
+    static readonly LogReplayer<long> Concat = (long key, ReadOnlyMemory<byte> state, bool found, ReadOnlySpan<LoggedCall> calls) =>
+    {
+        var bytes = new List<byte>(found ? state.ToArray() : [(byte)key]);
+        foreach (LoggedCall call in calls) bytes.AddRange([(byte)call.Op, (byte)call.Clock, .. call.Args.ToArray()]);
+        return bytes.ToArray();
+    };
+
+    static KeyEntry<long> LogEntry(long timestamp, long key, params (long Seq, int Op, byte Arg)[] calls)
+        => new(timestamp, key, false, default, calls.Select(c => Call(1, c.Seq, c.Seq - 1) with { Op = c.Op, Clock = timestamp, Args = new[] { c.Arg } }).ToArray()) { Log = true };
+
+    [Fact]
+    public void LogCallsMaterializeLazilyAndOnce()
+    {
+        int replays = 0;
+        var state = new PartitionState<long, LongCodec>(Options) { Replayer = (k, s, f, c) => { replays++; return Concat(k, s, f, c); } };
+        state.Apply(LogEntry(10, 4, (1, 7, 0xA1)));
+        state.Apply(LogEntry(11, 4, (2, 8, 0xA2), (3, 9, 0xA3)));
+        replays.Should().Be(0, "nothing reads the state yet");
+        state.KeyCount.Should().Be(1);
+
+        state.TryGetState(4, out ReadOnlyMemory<byte> value).Should().BeTrue();
+        Convert.ToHexString(value.Span).Should().Be("04070AA1080BA2090BA3");
+        state.TryGetState(4, out _).Should().BeTrue();
+        replays.Should().Be(1);
+        state.Watermark(1, 4).Should().Be(3);
+
+        state.Apply(LogEntry(12, 4, (4, 1, 0xA4)));
+        state.TryGetState(4, out value).Should().BeTrue();
+        Convert.ToHexString(value.Span).Should().Be("04070AA1080BA2090BA3010CA4", "the next replay starts from the materialized state");
+    }
+
+    [Fact]
+    public void SnapshotOfALogUnitIsMaterialized()
+    {
+        var state = new PartitionState<long, LongCodec>(Options) { Replayer = Concat };
+        state.Apply(LogEntry(10, 4, (1, 7, 0xA1)));
+        state.Apply(LogEntry(11, 5, (2, 8, 0xA2)));
+        var inline = new ArrayBufferWriter<byte>();
+        state.WriteSnapshot(inline);
+
+        var other = new PartitionState<long, LongCodec>(Options) { Replayer = Concat };
+        other.Apply(LogEntry(10, 4, (1, 7, 0xA1)));
+        other.Apply(LogEntry(11, 5, (2, 8, 0xA2)));
+        var captured = new ArrayBufferWriter<byte>();
+        other.Capture().Write(captured);
+        captured.WrittenSpan.SequenceEqual(inline.WrittenSpan).Should().BeTrue("the off-thread view materializes the same way");
+
+        // Sin reaplicador: el snapshot ya no tiene nada pendiente.
+        var restored = PartitionState<long, LongCodec>.ReadSnapshot(inline.WrittenMemory, Options);
+        restored.TryGetState(4, out ReadOnlyMemory<byte> four).Should().BeTrue();
+        Convert.ToHexString(four.Span).Should().Be("04070AA1");
+        restored.TryGetState(5, out ReadOnlyMemory<byte> five).Should().BeTrue();
+        Convert.ToHexString(five.Span).Should().Be("05080BA2");
+    }
+
+    [Fact]
+    public void LogCallsWithoutAReplayerFailToMaterialize()
+    {
+        var state = new PartitionState<long, LongCodec>(Options);
+        state.Apply(LogEntry(10, 4, (1, 7, 0xA1)));
+        FluentActions.Invoking(() => state.TryGetState(4, out _)).Should().Throw<InvalidOperationException>();
+    }
+
     [Fact]
     public void EventsRoundTripAndKeepOrdinals()
     {
@@ -125,6 +219,56 @@ public class PartitionStateTest
         covered.Should().BeFalse("event 2 was dropped");
         After(state, 9, 2, 0, out covered).Select(e => e.Data.Span[0]).Should().Equal(3, 4, 5);
         covered.Should().BeTrue();
+    }
+
+    [Fact]
+    public void EventReplayCanLimitItsBacklogWithoutLosingCoverage()
+    {
+        var state = new PartitionState<long, LongCodec>(new PartitionOptions { EventWindow = 10 });
+        for (long index = 1; index <= 5; index++)
+            state.Apply(new KeyEntry<long>(index, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new[] { (byte)index } } },
+                term: 1, index: index);
+
+        var first = new List<StreamEvent>();
+        state.EventsAfter(9, 0, 0, first, 3).Should().BeTrue();
+        first.Select(e => e.Data.Span[0]).Should().Equal(1, 2, 3);
+        var rest = new List<StreamEvent>();
+        state.EventsAfter(9, first[^1].Position.Index, first[^1].Position.Ordinal, rest, 3).Should().BeTrue();
+        rest.Select(e => e.Data.Span[0]).Should().Equal(4, 5);
+    }
+
+    [Fact]
+    public void ReplayFromInitialFrontierSkipsOldHistoryButDetectsLostNewEvents()
+    {
+        var state = new PartitionState<long, LongCodec>(new PartitionOptions { EventWindow = 3 });
+        foreach (var (index, term) in new[] { (40L, 5L), (50L, 5L), (51L, 6L), (52L, 6L) })
+            state.Apply(new KeyEntry<long>(index, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new[] { (byte)index } } },
+                term, index);
+
+        var start = new GrainPosition(5, 100, int.MaxValue);
+        state.TryRewindPoint(9, 39, out GrainPosition rewind, start).Should().BeTrue();
+        rewind.Should().Be(default(GrainPosition));
+        var replay = new List<StreamEvent>();
+        state.EventsAfter(9, 0, 0, replay, 1, start).Should().BeTrue();
+        replay.Select(e => e.Data.Span[0]).Should().Equal(51);
+
+        state.Apply(new KeyEntry<long>(53, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new byte[] { 53 } } }, 6, 53);
+        state.Apply(new KeyEntry<long>(54, 9, false, default, Array.Empty<CallRecord>()) { Events = new ReadOnlyMemory<byte>[] { new byte[] { 54 } } }, 6, 54);
+        state.EventsAfter(9, 0, 0, new List<StreamEvent>(), 1, start).Should().BeFalse("event 51 occurred after the subscription and was dropped");
+    }
+
+    [Fact]
+    public void RewindCannotSkipDroppedEventsInTheSameEntry()
+    {
+        var state = new PartitionState<long, LongCodec>(new PartitionOptions { EventWindow = 1 });
+        state.Apply(new KeyEntry<long>(1, 9, false, default, Array.Empty<CallRecord>())
+        {
+            Events = new ReadOnlyMemory<byte>[] { new byte[] { 1 }, new byte[] { 2 }, new byte[] { 3 } },
+        }, term: 5, index: 50);
+
+        state.TryRewindPoint(9, 50, out _, maxOrdinal: 0).Should().BeFalse("ordinal 1 was discarded after the observed ordinal");
+        state.TryRewindPoint(9, 50, out GrainPosition last, maxOrdinal: 2).Should().BeTrue();
+        last.Should().Be(new GrainPosition(5, 50, 2));
     }
 
     [Fact]

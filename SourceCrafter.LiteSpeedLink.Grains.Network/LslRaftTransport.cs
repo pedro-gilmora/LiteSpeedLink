@@ -14,6 +14,8 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
 {
     readonly int _self;
     readonly PeerSendQueue?[] _queues;
+    readonly ClusterCredentials _credentials;
+    readonly long _cluster;
     Action<int, ReadOnlyMemory<byte>>? _receive;
 
     public LslRaftTransport(GrainTopology topology, int selfIndex, X509Certificate2 certificate, X509Certificate2 clusterCa,
@@ -29,14 +31,26 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(selfIndex, topology.Count);
         PeerWire.Ensure();
         _self = selfIndex;
-        _queues = new PeerSendQueue?[topology.Count];
-        for (int i = 0; i < _queues.Length; i++)
+        _credentials = credentials;
+        _cluster = (long)topology.Genesis;
+        _queues = new PeerSendQueue?[topology.Capacity];
+        AddHosts(topology);
+    }
+
+    /// <summary>P4: abre la cola de cada host de <paramref name="topology"/> que aun no tiene (los anadidos). Las existentes siguen.</summary>
+    internal void AddHosts(GrainTopology topology)
+    {
+        if ((long)topology.Genesis != _cluster) throw new ArgumentException("The topology belongs to another cluster.", nameof(topology));
+        lock (_queues)
         {
-            if (i == selfIndex) continue;
-            string address = topology.Hosts[i].Address;
-            _ = GrainsAddress.Parse(address);
-            int peer = i;
-            _queues[i] = new PeerSendQueue(() => GrainsPeerLink.Connect(address, credentials), topology.Epoch, () => PeerLost?.Invoke(peer));
+            for (int i = 0; i < topology.Count; i++)
+            {
+                if (i == _self || _queues[i] is not null) continue;
+                string address = topology.Hosts[i].Address;
+                _ = GrainsAddress.Parse(address);
+                int peer = i;
+                Volatile.Write(ref _queues[i], new PeerSendQueue(() => GrainsPeerLink.Connect(address, _credentials), _cluster, () => PeerLost?.Invoke(peer)));
+            }
         }
     }
 
@@ -55,7 +69,7 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
 
     public ValueTask SendAsync(int toHostIndex, ReadOnlyMemory<byte> frame, CancellationToken token)
     {
-        if ((uint)toHostIndex >= (uint)_queues.Length || _queues[toHostIndex] is not { } queue)
+        if ((uint)toHostIndex >= (uint)_queues.Length || Volatile.Read(ref _queues[toHostIndex]) is not { } queue)
             throw new ArgumentOutOfRangeException(nameof(toHostIndex));
 
         queue.Enqueue(frame.Span);
@@ -63,14 +77,16 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
     }
 
     /// <summary>Envios a <paramref name="peer"/>: tramas entregadas, tiradas por cola llena, perdidas en envios fallidos y plazos vencidos.</summary>
-    public PeerSendStats Stats(int peer) => _queues[peer]?.Stats ?? default;
+    public PeerSendStats Stats(int peer) => (uint)peer < (uint)_queues.Length ? Volatile.Read(ref _queues[peer])?.Stats ?? default : default;
 
-    // Desde el listener, con el remitente ya autenticado y el epoch comprobado.
+    // Desde el listener, con el remitente ya autenticado y su huella de cluster comprobada.
     internal void Receive(int from, byte[] frame) => Volatile.Read(ref _receive)?.Invoke(from, frame);
 
     public async ValueTask DisposeAsync()
     {
-        foreach (PeerSendQueue? queue in _queues)
+        PeerSendQueue?[] queues;
+        lock (_queues) queues = [.. _queues];
+        foreach (PeerSendQueue? queue in queues)
         {
             if (queue is not null) await queue.DisposeAsync().ConfigureAwait(false);
         }

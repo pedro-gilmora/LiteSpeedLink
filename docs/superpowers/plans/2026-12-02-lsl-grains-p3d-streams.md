@@ -80,7 +80,8 @@ FluentAssertions, deterministic simulation, `NetworkTest`, `LiteSpeedLink.Benchm
 **Security**
 - A subscription is an operation of the host's compiled table, and only stream operations are accepted.
 - The body is parsed with the same bounds as calls.
-- Unknown flag bits are rejected, as is a position with `Index` above the log's last index plus 1.
+- Unknown flag bits and malformed positions are rejected. A position ahead of this leader's log is allowed: the old leader may have
+  emitted several tentative events that this leader never received, requiring Rewind rather than rejection.
 - `GrainsOptions.MaxSubscriptions` (10,000 per host) caps live subscriptions. Over the cap the host replies `Failed`, so a client
   cannot exhaust memory.
 - Subscriptions are served only on the leader. A follower answers `NotLeader(hint)`.
@@ -253,12 +254,15 @@ reports LSLGR032 as info when it sees one.
 - Test: `Cluster/WireTest.cs`, `Network/NetworkTest.cs`.
 
 **Interfaces:**
-- The body is `[key][op u32 LE][flags: bit1 has position][term][index][ordinal][committed seen]`.
+- The body is `[key][op i32 LE][flags][optional after][optional start][committed seen]`, where bit 0 selects an event position and
+  bit 1 an initial frontier. The first stream frame is a `GrainReply` admission response with the initial frontier, then successful
+  subscriptions yield items.
 - An item is `[kind][term][index][ordinal][committed][payload if Event]`, with the status hint in `index` for `NotLeader`.
 
 - [ ] Step 1: Tests:
   - `SubscribeBodyRoundTripsAndRejectsUnknownFlags`;
-  - `SubscribeRejectsHostileBodies`: a non-stream op, a write op, an index above `LastIndex + 1`, and the cap reached;
+  - `SubscribeRejectsHostileBodies`: a non-stream op, a write op, malformed cursor fields, and the cap reached. A cursor beyond
+    `LastIndex + 1` is valid and must allow `Rewind` after an old leader emitted a longer tentative suffix;
   - `NetworkSubscriptionSurvivesLeaderLoss`: three hosts, a room grain publishing under load, kill the leader. Expect the
     subscriber's final event list, after applying each `Rewind`, to equal the events of the committed log for that key.
 - [ ] Step 2: Run the tests and expect them to fail.

@@ -47,6 +47,53 @@ public sealed class MemoryGrainStorageTest
 
     [Fact]
     public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(_storage);
+
+    /// <summary>
+    /// Un fallo de escritura que no es conflicto (almacen caido, tanda fallida, timeout): no se sabe si se guardo y el estado en memoria ya no
+    /// es de fiar, asi que la activacion se desaloja y la siguiente llamada lee el almacen. Lo que cambio la llamada fallida no queda
+    /// aplicado en memoria (si no, la siguiente escritura lo guardaria y un reintento del cliente lo aplicaria dos veces).
+    /// </summary>
+    [Fact]
+    public async Task AFailedWriteEvictsTheActivation()
+    {
+        var storage = new FlakyStorage(_storage);
+        var unit = "Test.IUnit." + Guid.NewGuid().ToString("N");
+        await using GrainTable<long, Account> host = new(900_000, 30_000);
+        Account failed;
+
+        using (var a = await Account.Enter(host, storage, unit, 1))
+        {
+            failed = a.Grain;
+            a.Grain.State.State.Value = 5;
+            await a.Grain.State.WriteStateAsync();
+            a.Grain.State.State.Value = 7;
+            storage.FailNextWrite = true;
+            await a.Invoking(t => t.Grain.State.WriteStateAsync().AsTask()).Should().ThrowAsync<IOException>();
+        }
+
+        failed.Disposed.Should().BeTrue();
+        using (var a = await Account.Enter(host, storage, unit, 1))
+        {
+            a.Grain.Should().NotBeSameAs(failed);
+            a.Grain.State.State.Value.Should().Be(5);
+        }
+    }
+
+    sealed class FlakyStorage(IGrainStorage inner) : IGrainStorage
+    {
+        public bool FailNextWrite;
+
+        public ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key) => inner.ReadAsync(unit, key);
+
+        public ValueTask<string> WriteAsync(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, string? etag)
+        {
+            if (!FailNextWrite) return inner.WriteAsync(unit, key, state, etag);
+            FailNextWrite = false;
+            throw new IOException("Store unavailable.");
+        }
+
+        public ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag) => inner.ClearAsync(unit, key, etag);
+    }
 }
 
 /// <summary>Contra el Redis de <c>LSL_TEST_REDIS</c> (por defecto el contenedor local); se salta si no responde.</summary>
@@ -102,6 +149,24 @@ public sealed class PostgresGrainStorageTest : IAsyncLifetime
     /// <summary>Las escrituras a la vez van en tandas (<c>NpgsqlBatch</c>): cada sentencia compara su etag y un conflicto no aborta las demas.</summary>
     [PostgresFact]
     public Task ConcurrentWritesCompareAndSetEach() => StorageConformance.ConcurrentWritesCompareAndSetEach(Storage);
+
+    /// <summary>
+    /// Una clave mayor de lo que admite el indice btree (~2,7 KB por fila) haria fallar su sentencia y con ella la tanda entera, con las
+    /// escrituras de otros grains: se rechaza antes de encolarla (y al leer, asi una activacion con esa clave ni llega a escribir).
+    /// </summary>
+    [PostgresFact]
+    public async Task OversizedKeyIsRejectedBeforeTheBatch()
+    {
+        var unit = "Test.IUnit." + Guid.NewGuid().ToString("N");
+        var key = new byte[PostgresGrainStorage.MaxKeyBytes + 1];
+        Random.Shared.NextBytes(key);
+        Task<string>[] others = [.. Enumerable.Range(0, 16).Select(i => Storage.WriteAsync(unit, new byte[] { 7, (byte)i }, new byte[] { 1 }, null).AsTask())];
+
+        await Assert.ThrowsAsync<ArgumentException>(() => Storage.WriteAsync(unit, key, new byte[] { 1 }, null).AsTask());
+        await Task.WhenAll(others);
+        await Assert.ThrowsAsync<ArgumentException>(() => Storage.ReadAsync(unit, key).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() => Storage.ClearAsync(unit, key, "1").AsTask());
+    }
 
     [Fact]
     public void TableNameIsAnIdentifier()

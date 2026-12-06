@@ -33,6 +33,34 @@ public class RaftLogTest
     static (long Index, long Term)[] Shape(RaftLog log) =>
         [(log.FirstIndex - 1, log.TryTerm(log.FirstIndex - 1, out long t) ? t : -1), .. Enumerable.Range((int)log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1)).Select(i => ((long)i, log.TryTerm(i, out long term) ? term : -1))];
 
+    // El lider propone desde un writer que reutiliza, y el seguidor lee de un bloque de ArrayPool que vuelve al pool tras Step: el log
+    // guarda su propia copia de los datos.
+    [Fact]
+    public void KeepsItsOwnCopyOfEntryData()
+    {
+        var log = new RaftLog();
+        byte[] buffer = [1, 2, 3];
+        log.AppendLeader(new RaftEntry(1, 0, RaftEntryKind.Normal, buffer));
+        buffer.AsSpan().Fill(9);
+        log.Append(1, 1, [new RaftEntry(1, 2, RaftEntryKind.Normal, buffer.AsMemory(0, 2))]);
+        buffer.AsSpan().Fill(7);
+
+        log.TryEntry(1, out RaftEntry first).Should().BeTrue();
+        log.TryEntry(2, out RaftEntry second).Should().BeTrue();
+        first.Data.ToArray().Should().Equal(1, 2, 3);
+        second.Data.ToArray().Should().Equal(9, 9);
+
+        // En un log nuevo (primer bloque de 4 KB): mayores que el bloque, por debajo y por encima del umbral de bloque propio.
+        foreach (int size in (int[])[8192, 40_000])
+        {
+            var fresh = new RaftLog();
+            byte[] big = Enumerable.Range(0, size).Select(i => (byte)i).ToArray();
+            fresh.AppendLeader(new RaftEntry(1, 0, RaftEntryKind.Normal, big));
+            fresh.TryEntry(fresh.LastIndex, out RaftEntry stored).Should().BeTrue();
+            stored.Data.ToArray().Should().Equal(big);
+        }
+    }
+
     [Fact]
     public void JournalReportsOnlyChanges()
     {

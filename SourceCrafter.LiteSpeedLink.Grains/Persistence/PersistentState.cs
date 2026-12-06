@@ -90,6 +90,14 @@ public sealed class PersistentState<TState, TCodec> : PersistentState, IPersiste
             Stale = true;
             throw;
         }
+        catch (Exception)
+        {
+            // Otro fallo (almacen caido, tanda fallida, timeout): no se sabe si se guardo, y el estado en memoria lleva el cambio de una
+            // llamada que fallo. La activacion se desaloja y la siguiente lee el almacen: si no, la proxima escritura guardaria ese cambio y
+            // un reintento del cliente lo aplicaria dos veces.
+            Stale = true;
+            throw;
+        }
         finally
         {
             // Tras otro fallo (un timeout del cliente del almacen) el envio podria seguir leyendo el buffer: no se reutiliza.
@@ -110,8 +118,9 @@ public sealed class PersistentState<TState, TCodec> : PersistentState, IPersiste
             State = TCodec.Create();
             RecordExists = false;
         }
-        catch (GrainStateConflictException)
+        catch (Exception)
         {
+            // Conflicto u otro fallo: el estado en memoria ya no es de fiar (ver WriteStateAsync).
             Stale = true;
             throw;
         }

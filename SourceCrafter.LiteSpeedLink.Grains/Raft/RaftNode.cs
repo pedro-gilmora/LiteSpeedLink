@@ -26,40 +26,57 @@ public enum RaftRole : byte { Follower, PreCandidate, Candidate, Leader }
 /// </summary>
 public sealed class RaftNode
 {
-    readonly int[] _voters;
-    readonly int _self;
-    readonly int _quorum;
+    // Miembros (votantes y aprendices) de la configuracion vigente; los arrays por par van por esta posicion. _self = -1 si este nodo no
+    // es miembro (replica pasiva aun no anadida, o ya quitada).
+    int[] _members = [];
+    bool[] _voter = [];
+    int _self = -1;
+    int _quorum, _voterCount;
+
+    // Configuracion vigente (P4): la del ultimo entry Config del log (comprometido o no; se revierte si se trunca), si no la de la cabecera
+    // del snapshot, si no la de arranque. _configIndex = indice de ese entry (0 = del snapshot o de arranque).
+    readonly RaftConfig _bootstrap;
+    RaftConfig _config;
+    long _configIndex, _configTerm;
+
+    // Lider que un cambio ya comprometido dejo fuera de los votantes: se retira en su siguiente Tick.
+    bool _removed;
+
+    // Miembro que el cambio vigente quito (0 = ninguno): sigue recibiendo Append, sin voto, hasta confirmar una ronda posterior a la que
+    // comprometio el cambio; asi sabe que salio y su host libera la replica. Sin esto el lider dejaria de hablarle al anadir el cambio.
+    int _retiring;
+    long _configCommitRound = long.MaxValue;
     readonly RaftOptions _options;
     readonly Random _random;
     readonly List<RaftMessage> _messages = new();
 
     // Votos de la ronda en curso por posicion de votante: 0 sin respuesta, 1 concedido, -1 rechazado.
-    readonly sbyte[] _votes;
+    sbyte[] _votes = [];
 
     // Lider: mayor ronda que cada par confirmo en el termino actual (CheckQuorum por rondas, no por tiempo).
-    readonly long[] _ackedRound;
+    long[] _ackedRound = [];
 
     // Lider, por posicion de votante: siguiente indice a enviar y mayor indice confirmado.
-    readonly long[] _next;
-    readonly long[] _match;
+    long[] _next = [];
+    long[] _match = [];
 
     // Lider: tras detectar que un par perdio su log, solo las respuestas de rondas >= este valor pueden subir su match.
-    readonly long[] _matchFloor;
+    long[] _matchFloor = [];
 
     // Lider: ultima encarnacion en Recovering aislada por par (0 = ninguna); se devuelve en cada Append/Snapshot a ese par.
-    readonly long[] _fencedIncarnation;
+    long[] _fencedIncarnation = [];
 
     // Lider: instante del ultimo trozo de snapshot enviado a cada par (long.MinValue = ninguno en vuelo). Mientras no pase
     // HeartbeatIntervalMs ni llegue su SnapshotResponse, el par solo recibe latidos vacios.
-    readonly long[] _snapshotSentAt;
+    long[] _snapshotSentAt = [];
 
     // Lider: snapshot que se envia a cada par (null = ninguno) y bytes que el par ya confirmo. Con algo confirmado se termina ese
     // aunque se compacte otro: empezar de nuevo con cada compactacion podria no acabar nunca.
-    readonly RaftSnapshot?[] _snapshotSending;
-    readonly long[] _snapshotAcked;
+    RaftSnapshot?[] _snapshotSending = [];
+    long[] _snapshotAcked = [];
 
     // Lider: final (offset + longitud) del ultimo trozo enviado a cada par; solo su respuesta exacta envia el siguiente en el acto.
-    readonly long[] _snapshotInFlightEnd;
+    long[] _snapshotInFlightEnd = [];
 
     // Rondas sin confirmacion tras las que el lider se retira: ElectionTimeoutMinMs expresado en latidos. Minimo 2: con 1, la
     // ronda recien creada nunca esta confirmada y el lider se retiraria en su primer latido.
@@ -85,13 +102,13 @@ public sealed class RaftNode
     long _transferStart, _transferRound;
 
     // Lider, por par: su ultima respuesta llego de una encarnacion en Recovering (no puede recibir el liderazgo).
-    readonly bool[] _peerRecovering;
+    bool[] _peerRecovering = [];
 
     // Seguidor: mayor ronda recibida del lider actual en este termino (0 al cambiar de termino o de papel).
     long _leaderRound;
 
     // Reutilizados: ordenaciones (commit y lease) y troceo de entries por envio.
-    readonly long[] _sorted;
+    long[] _sorted = [];
     readonly List<RaftEntry> _slice = new();
 
     int _votedFor;
@@ -109,7 +126,7 @@ public sealed class RaftNode
 
     // Seguidor: snapshot a medias, de un lider y termino concretos; los trozos llegan en orden (uno en vuelo).
     byte[]? _partial;
-    long _partialReceived, _partialTerm, _partialIndex, _partialLastTerm;
+    long _partialReceived, _partialTerm, _partialIndex, _partialLastTerm, _partialSize;
     int _partialFrom;
 
     /// <summary>Diagnostico: bytes retenidos por un snapshot recibido a medias (0 = ninguno).</summary>
@@ -171,7 +188,12 @@ public sealed class RaftNode
     /// los demas.
     /// </param>
     /// <param name="now">Reloj monotono del nodo; Tick/Step/Propose nunca reciben un valor menor.</param>
-    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation)
+    /// <param name="learner">
+    /// Arranca en Recovering aunque su termino sea 0 (P4): un host sin estado en un cluster ya cambiado puede ser uno que perdio el disco y
+    /// voto antes; no vota hasta ponerse al dia con un lider.
+    /// </param>
+    public RaftNode(int id, IReadOnlyList<int> voters, RaftOptions options, Random random, HardState persisted, RaftLog log, long now, long incarnation,
+        bool learner = false)
     {
         ArgumentNullException.ThrowIfNull(voters);
         ArgumentNullException.ThrowIfNull(options);
@@ -222,48 +244,24 @@ public sealed class RaftNode
                 "A Raft group needs an odd number of voters, at least 3 (Replicas = 1 uses the single-host path, not RaftNode).", nameof(voters));
         }
 
-        _voters = new int[voters.Count];
-        _self = -1;
-        for (int i = 0; i < _voters.Length; i++)
+        try
         {
-            _voters[i] = voters[i];
-            if (voters[i] < 1 || IndexOf(voters[i]) < i)
-            {
-                throw new ArgumentException("Voter ids must be >= 1 and unique.", nameof(voters));
-            }
-
-            if (voters[i] == id)
-            {
-                _self = i;
-            }
+            _config = _bootstrap = new RaftConfig(0, voters);
         }
-
-        if (_self < 0)
+        catch (ArgumentException e)
         {
-            throw new ArgumentException("Voters must include the node id.", nameof(voters));
+            throw new ArgumentException("Voter ids must be >= 1 and unique.", nameof(voters), e);
         }
 
         Id = id;
         Incarnation = incarnation;
-        _quorum = _voters.Length / 2 + 1;
         _options = options;
         _random = random;
-        _votes = new sbyte[_voters.Length];
-        _ackedRound = new long[_voters.Length];
-        _next = new long[_voters.Length];
-        _match = new long[_voters.Length];
-        _matchFloor = new long[_voters.Length];
-        _fencedIncarnation = new long[_voters.Length];
-        _snapshotSentAt = new long[_voters.Length];
-        _snapshotSending = new RaftSnapshot?[_voters.Length];
-        _snapshotAcked = new long[_voters.Length];
-        _snapshotInFlightEnd = new long[_voters.Length];
-        _peerRecovering = new bool[_voters.Length];
-        _sorted = new long[_voters.Length];
         _quorumRounds = Math.Max(2, options.ElectionTimeoutMinMs / options.HeartbeatIntervalMs);
         _roundSentAt = new (long, long)[_quorumRounds];
         _lastNow = now;
         Log = log;
+        RescanConfig();
         Term = persisted.CurrentTerm;
         _votedFor = persisted.VotedFor;
         CommitIndex = AppliedIndex = log.Snapshot?.LastIndex ?? 0;
@@ -271,7 +269,7 @@ public sealed class RaftNode
         // Estado duro persistido pero log vacio y sin snapshot: los datos en memoria se perdieron al reiniciar (Durability = Memory).
         // Un log con diario al construir viene de un disco que el almacen da por completo (LocalLog, ver PartitionReplica): es
         // autoritativo aunque este vacio y el nodo vota. Un aprendiz LocalLog recibe el diario despues de construirse. Con Memory nunca hay snapshot aqui.
-        Recovering = log.Journal is null && log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0;
+        Recovering = learner || (log.Journal is null && log.LastIndex == 0 && log.Snapshot is null && persisted.CurrentTerm > 0);
 
         // Stickiness de reinicio: un nodo con termino persistido pudo seguir a un lider vivo justo antes de caer.
         if (persisted.CurrentTerm > 0)
@@ -401,6 +399,7 @@ public sealed class RaftNode
         }
     }
 
+
     /// <summary>Lider: destino de la transferencia de liderazgo en curso (0 = ninguna).</summary>
     public int TransferTarget => _transferTarget;
 
@@ -440,12 +439,12 @@ public sealed class RaftNode
         }
 
         int peer = target == 0 ? MostCaughtUpPeer() : IndexOf(target);
-        if (peer < 0 || peer == _self || _peerRecovering[peer] || _ackedRound[peer] < _round - 2)
+        if (peer < 0 || peer == _self || !_voter[peer] || _peerRecovering[peer] || _ackedRound[peer] < _round - 2)
         {
             return false;
         }
 
-        _transferTarget = _voters[peer];
+        _transferTarget = _members[peer];
         _transferPeer = peer;
         _transferStart = now;
         _transferRound = 0;
@@ -467,9 +466,9 @@ public sealed class RaftNode
     int MostCaughtUpPeer()
     {
         int best = -1;
-        for (int i = 0; i < _voters.Length; i++)
+        for (int i = 0; i < _members.Length; i++)
         {
-            if (i != _self && !_peerRecovering[i] && _ackedRound[i] >= _round - 2 && (best < 0 || _match[i] > _match[best]))
+            if (i != _self && _voter[i] && !_peerRecovering[i] && _ackedRound[i] >= _round - 2 && (best < 0 || _match[i] > _match[best]))
             {
                 best = i;
             }
@@ -512,6 +511,12 @@ public sealed class RaftNode
         AssertMonotonic(now);
         if (Role == RaftRole.Leader)
         {
+            if (_removed)
+            {
+                BecomeFollower(Term, 0, now);
+                return;
+            }
+
             if (_transferTarget != 0 && now - _transferStart >= _options.ElectionTimeoutMinMs)
             {
                 AbortTransfer();
@@ -530,7 +535,7 @@ public sealed class RaftNode
             return;
         }
 
-        if (Recovering)
+        if (Recovering || !SelfVoter)
         {
             ResetElectionDeadline(now);
             return;
@@ -542,8 +547,10 @@ public sealed class RaftNode
     public void Step(RaftMessage message, long now)
     {
         AssertMonotonic(now);
+        // Las peticiones de un no miembro se atienden (Raft estandar: un lider o candidato de una configuracion que este nodo aun no
+        // conoce); sus respuestas no cuentan (from < 0).
         int from = IndexOf(message.From);
-        if (from < 0 || from == _self || message.To != Id)
+        if (message.From == Id || message.To != Id)
         {
             return;
         }
@@ -607,21 +614,21 @@ public sealed class RaftNode
                 // Solo lo envia el lider de su termino, que aqui ya es el nuestro (uno mayor se adopto arriba, olvidando al lider): sin lider
                 // conocido es de el. Pasa en un votante recien reiniciado con su log (LocalLog) antes del primer Append de esta encarnacion.
                 // No atrasado: campana en el acto.
-                if (Role == RaftRole.Follower && (message.From == Leader || Leader == 0) && !Recovering && _leaderRound <= message.Round + _quorumRounds)
+                if (Role == RaftRole.Follower && SelfVoter && (message.From == Leader || Leader == 0) && !Recovering && _leaderRound <= message.Round + _quorumRounds)
                 {
                     BecomeCandidate(now, message.From, message.Round);
                 }
 
                 break;
             case RaftMessageType.PreVoteResponse:
-                if (Role == RaftRole.PreCandidate && message.Term == (message.Reject ? Term : Term + 1))
+                if (Role == RaftRole.PreCandidate && from >= 0 && _voter[from] && message.Term == (message.Reject ? Term : Term + 1))
                 {
                     HandleVoteResponse(from, message.Reject, now);
                 }
 
                 break;
             case RaftMessageType.VoteResponse:
-                if (Role == RaftRole.Candidate)
+                if (Role == RaftRole.Candidate && from >= 0 && _voter[from])
                 {
                     HandleVoteResponse(from, message.Reject, now);
                 }
@@ -652,7 +659,7 @@ public sealed class RaftNode
                 break;
             case RaftMessageType.AppendResponse or RaftMessageType.SnapshotResponse:
                 // Toda respuesta real de este liderazgo lleva una ronda enviada tras la eleccion (> relleno) y no posterior a la actual.
-                if (Role == RaftRole.Leader && message.Round > _leaseFromRound && message.Round <= _round)
+                if (Role == RaftRole.Leader && from >= 0 && message.Round > _leaseFromRound && message.Round <= _round)
                 {
                     if (message.Round > _ackedRound[from])
                     {
@@ -714,7 +721,7 @@ public sealed class RaftNode
         // El resto de pares recibe los entries al confirmar el envio anterior.
         RaftEntry[]? shared = null;
         long sharedNext = 0;
-        for (int i = 0; i < _voters.Length; i++)
+        for (int i = 0; i < _members.Length; i++)
         {
             if (i != _self && _next[i] == from)
             {
@@ -727,6 +734,7 @@ public sealed class RaftNode
     /// Compacta el log hasta <paramref name="index"/> (ya aplicado) con el estado serializado del llamador. Solo despues de
     /// <see cref="TakeSnapshotToInstall"/> y <see cref="TakeCommitted"/> del mismo drenaje.
     /// </summary>
+    /// <param name="snapshotData">Empieza por <see cref="SnapshotHeader"/> de <paramref name="index"/> (la configuracion vigente ahi).</param>
     public void Compact(long index, ReadOnlyMemory<byte> snapshotData)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(index, AppliedIndex);
@@ -735,8 +743,213 @@ public sealed class RaftNode
             return;
         }
 
+        ReadOnlySpan<byte> header = snapshotData.Span;
+        if (!RaftConfig.Read(ref header).SameAs(ConfigAt(index)))
+        {
+            throw new ArgumentException($"The snapshot header does not hold the configuration at index {index}.", nameof(snapshotData));
+        }
+
         Log.TryTerm(index, out long term);
         Log.Compact(new RaftSnapshot(index, term, snapshotData));
+    }
+
+    /// <summary>
+    /// Cabecera con la que empieza todo snapshot de <see cref="Compact"/>: la configuracion vigente en <paramref name="index"/>, que el
+    /// snapshot sustituye junto con los entries. <see cref="TakeSnapshotToInstall"/> la quita; en <see cref="Log"/> sigue
+    /// (<see cref="RaftConfig.SnapshotBody"/>).
+    /// </summary>
+    public void WriteSnapshotHeader(System.Buffers.IBufferWriter<byte> writer, long index) => ConfigAt(index).Write(writer);
+
+    /// <inheritdoc cref="WriteSnapshotHeader"/>
+    public byte[] SnapshotHeader(long index) => ConfigAt(index).Encode();
+
+    /// <summary>Configuracion vigente: la del ultimo entry Config del log, comprometido o no (P4).</summary>
+    public RaftConfig Config => _config;
+
+    /// <summary>Indice del entry Config vigente (0 = la del snapshot o la de arranque). Comprometida si no supera <see cref="CommitIndex"/>.</summary>
+    public long ConfigIndex => _configIndex;
+
+    /// <summary>Este nodo es miembro (votante o aprendiz) de la configuracion vigente.</summary>
+    public bool IsMember => _self >= 0;
+
+    /// <summary>Este nodo es votante en la configuracion vigente: solo entonces hace campana.</summary>
+    public bool IsVoter => SelfVoter;
+
+    bool SelfVoter => _self >= 0 && _voter[_self];
+
+    /// <summary>
+    /// Cambio de membresia de un servidor (P4; tesis de Ongaro, 4.1): <paramref name="next"/> difiere de <see cref="Config"/> en un
+    /// aprendiz anadido, un aprendiz promovido o un miembro quitado (<see cref="RaftConfig.IsSingleChangeTo"/>). Rige en cuanto se anade al
+    /// log. Un aprendiz solo se promueve al dia, activo y fuera de Recovering. Solo el lider, sin transferencia en curso, con la configuracion anterior ya comprometida y un entry de su termino comprometido
+    /// (sin eso, dos lideres sucesivos podrian comprometer cambios que juntan mayorias disjuntas). Devuelve false sin hacer nada si no.
+    /// Un lider que se quita a si mismo sigue liderando sin contarse hasta comprometer el cambio, y luego se retira.
+    /// </summary>
+    public bool ProposeConfig(RaftConfig next, long now)
+    {
+        ArgumentNullException.ThrowIfNull(next);
+        AssertMonotonic(now);
+        if (Role != RaftRole.Leader || _transferTarget != 0 || _configIndex > CommitIndex || !Log.TryTerm(CommitIndex, out long term)
+            || term != Term || Log.LastIndex - CommitIndex >= _options.MaxUncommittedEntries || !_config.IsSingleChangeTo(next))
+        {
+            return false;
+        }
+
+        // Solo se promueve un aprendiz al dia (match >= commit), que respondio una ronda reciente y no esta en Recovering: un votante que
+        // aun no puede votar cuenta en la mayoria y, con otros asi, deja la particion sin lider que lo ponga al dia.
+        int promoted = next.Voters.FirstOrDefault(id => !_config.IsVoter(id));
+        if (promoted != 0 && IndexOf(promoted) is int peer
+            && (_peerRecovering[peer] || _match[peer] < CommitIndex || _ackedRound[peer] < _round - 2))
+        {
+            return false;
+        }
+
+        Log.AppendLeader(new RaftEntry(Term, 0, RaftEntryKind.Config, next.Encode()));
+        UseConfig(next, Log.LastIndex, Term, _config);
+        MaybeCommit();
+        if (_unsentFrom == 0)
+        {
+            _unsentFrom = Log.LastIndex;
+        }
+
+        // Los miembros nuevos aun no tienen nada en vuelo: el latido completo los alcanza a todos.
+        BroadcastHeartbeat(now);
+        return true;
+    }
+
+    // Configuracion vigente en index (<= LastIndex): la del ultimo entry Config hasta ahi, si no la del snapshot, si no la de arranque.
+    RaftConfig ConfigAt(long index)
+    {
+        if (_configIndex <= index)
+        {
+            return _config;
+        }
+
+        for (long i = index; i >= Log.FirstIndex; i--)
+        {
+            if (Log.TryEntry(i, out RaftEntry entry) && entry.Kind == RaftEntryKind.Config)
+            {
+                return RaftConfig.Decode(entry.Data.Span);
+            }
+        }
+
+        return SnapshotConfig() ?? _bootstrap;
+    }
+
+    RaftConfig? SnapshotConfig()
+    {
+        if (Log.Snapshot is not { } snapshot)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<byte> header = snapshot.Data.Span;
+        return RaftConfig.Read(ref header);
+    }
+
+    // Tras anadir o truncar entries: si el entry Config vigente ya no esta (truncado) o llego otro, se busca de nuevo.
+    void RefreshConfig(ReadOnlySpan<RaftEntry> appended)
+    {
+        bool stale = _configIndex > 0 && !(Log.TryTerm(_configIndex, out long term) && term == _configTerm);
+        foreach (RaftEntry entry in appended)
+        {
+            stale |= entry.Kind == RaftEntryKind.Config;
+        }
+
+        if (stale)
+        {
+            RescanConfig(_config);
+        }
+    }
+
+    // ponytail: recorre el log hacia atras hasta el ultimo Config; solo tras un Config nuevo o un truncado (raros), acotado por el log
+    // retenido entre snapshots.
+    // previous: la configuracion de la que viene un paso hacia delante (su miembro quitado pasa a retirarse); null tras un snapshot o al
+    // construir, donde no se sabe.
+    void RescanConfig(RaftConfig? previous = null)
+    {
+        for (long i = Log.LastIndex; i >= Log.FirstIndex; i--)
+        {
+            if (Log.TryEntry(i, out RaftEntry entry) && entry.Kind == RaftEntryKind.Config)
+            {
+                UseConfig(RaftConfig.Decode(entry.Data.Span), i, entry.Term, previous);
+                return;
+            }
+        }
+
+        UseConfig(SnapshotConfig() ?? _bootstrap, 0, 0);
+    }
+
+    void UseConfig(RaftConfig config, long index, long term, RaftConfig? previous = null)
+    {
+        _configIndex = index;
+        _configTerm = term;
+        _configCommitRound = long.MaxValue;
+        _retiring = 0;
+        if (previous is not null && index > 0)
+        {
+            foreach (int id in previous.Voters.Concat(previous.Learners))
+            {
+                if (id != Id && !config.IsMember(id))
+                {
+                    _retiring = id;
+                }
+            }
+        }
+
+        _config = config;
+        SetMembers(config);
+    }
+
+    // Arrays por par para los miembros de config (y el que se retira); un par que sigue conserva su estado (match, rondas, snapshot en vuelo).
+    void SetMembers(RaftConfig config)
+    {
+        int voters = config.Voters.Count, count = voters + config.Learners.Count + (_retiring != 0 ? 1 : 0);
+        var members = new int[count];
+        var voter = new bool[count];
+        for (int i = 0; i < count; i++)
+        {
+            members[i] = i < voters ? config.Voters[i] : i - voters < config.Learners.Count ? config.Learners[i - voters] : _retiring;
+            voter[i] = i < voters;
+        }
+
+        int[] old = _members;
+        _votes = Remap(_votes, old, members, (sbyte)0);
+        _ackedRound = Remap(_ackedRound, old, members, 0L);
+        _next = Remap(_next, old, members, Log.LastIndex + 1);
+        _match = Remap(_match, old, members, 0L);
+        _matchFloor = Remap(_matchFloor, old, members, 0L);
+        _fencedIncarnation = Remap(_fencedIncarnation, old, members, 0L);
+        _snapshotSentAt = Remap(_snapshotSentAt, old, members, long.MinValue);
+        _snapshotSending = Remap(_snapshotSending, old, members, null);
+        _snapshotAcked = Remap(_snapshotAcked, old, members, 0L);
+        _snapshotInFlightEnd = Remap(_snapshotInFlightEnd, old, members, 0L);
+        _peerRecovering = Remap(_peerRecovering, old, members, false);
+        _sorted = new long[count];
+        _members = members;
+        _voter = voter;
+        _voterCount = voters;
+        _quorum = voters / 2 + 1;
+        _self = Array.IndexOf(members, Id);
+        if (_transferTarget != 0)
+        {
+            _transferPeer = Array.IndexOf(members, _transferTarget);
+            if (_transferPeer < 0 || !voter[_transferPeer])
+            {
+                AbortTransfer();
+            }
+        }
+    }
+
+    static T[] Remap<T>(T[] values, int[] oldIds, int[] newIds, T fill)
+    {
+        var result = new T[newIds.Length];
+        for (int i = 0; i < newIds.Length; i++)
+        {
+            int at = Array.IndexOf(oldIds, newIds[i]);
+            result[i] = at >= 0 && at < values.Length ? values[at] : fill;
+        }
+
+        return result;
     }
 
     public void TakeMessages(List<RaftMessage> into)
@@ -764,11 +977,12 @@ public sealed class RaftNode
 
     // Debe drenarse e instalarse antes de TakeCommitted: los entries comprometidos siguientes parten del snapshot, y
     // AppliedIndex ya lo cuenta como aplicado.
+    // Sin la cabecera de configuracion: solo los datos del llamador.
     public RaftSnapshot? TakeSnapshotToInstall()
     {
         var snapshot = _snapshotToInstall;
         _snapshotToInstall = null;
-        return snapshot;
+        return snapshot is null ? null : snapshot with { Data = RaftConfig.SnapshotBody(snapshot.Data) };
     }
 
     void HandleVoteRequest(RaftMessage message, long now, bool preVote, bool transfer)
@@ -806,8 +1020,9 @@ public sealed class RaftNode
 
         _votes[from] = reject ? (sbyte)-1 : (sbyte)1;
         int granted = 0, rejected = 0;
-        foreach (sbyte vote in _votes)
+        for (int i = 0; i < _votes.Length; i++)
         {
+            sbyte vote = _voter[i] ? _votes[i] : (sbyte)0;
             if (vote > 0)
             {
                 granted++;
@@ -829,7 +1044,7 @@ public sealed class RaftNode
                 BecomeLeader(now);
             }
         }
-        else if (rejected > _voters.Length - _quorum)
+        else if (rejected > _voterCount - _quorum)
         {
             BecomeFollower(Term, 0, now);
         }
@@ -859,6 +1074,7 @@ public sealed class RaftNode
         long match = Log.Append(message.Index, message.LogTerm, message.Entries);
         if (match >= 0)
         {
+            RefreshConfig(message.Entries);
             // Solo se compromete lo verificado contra el lider (match), nunca un sufijo no verificado.
             CommitIndex = Math.Max(CommitIndex, Math.Min(message.Commit, match));
             EndRecovery(message);
@@ -912,7 +1128,11 @@ public sealed class RaftNode
 
             if (snapshot is not null)
             {
+                // Cabecera invalida: se rechaza antes de tocar el log (InvalidDataException).
+                ReadOnlySpan<byte> header = snapshot.Data.Span;
+                RaftConfig.Read(ref header);
                 Log.Restore(snapshot);
+                RescanConfig();
                 _snapshotToInstall = snapshot;
                 CommitIndex = AppliedIndex = snapshot.LastIndex;
             }
@@ -956,7 +1176,7 @@ public sealed class RaftNode
         }
 
         bool same = _partial is not null && _partialFrom == message.From && _partialTerm == message.Term
-            && _partialIndex == chunk.LastIndex && _partialLastTerm == chunk.LastTerm && _partial.Length == size;
+            && _partialIndex == chunk.LastIndex && _partialLastTerm == chunk.LastTerm && _partialSize == size;
         if (same && offset < _partialReceived)
         {
             return _partialReceived;
@@ -964,8 +1184,11 @@ public sealed class RaftNode
 
         if (offset == 0)
         {
-            _partial = new byte[size];
-            (_partialFrom, _partialTerm, _partialIndex, _partialLastTerm, _partialReceived) = (message.From, message.Term, chunk.LastIndex, chunk.LastTerm, 0);
+            // El total (Size) lo declara el par: no se reserva por adelantado (un trozo de pocos bytes que declarara ~2 GB los reservaria, y una
+            // trama con un trozo asi por particion los multiplicaria). El buffer crece con lo recibido, doblando hasta el total.
+            _partial = new byte[length];
+            (_partialFrom, _partialTerm, _partialIndex, _partialLastTerm, _partialReceived, _partialSize) =
+                (message.From, message.Term, chunk.LastIndex, chunk.LastTerm, 0, size);
             same = true;
         }
 
@@ -974,10 +1197,13 @@ public sealed class RaftNode
             return same ? _partialReceived : 0;
         }
 
+        long needed = _partialReceived + length;
+        if (needed > _partial!.Length) Array.Resize(ref _partial, (int)Math.Min(size, Math.Max(needed, 2L * _partial.Length)));
         chunk.Data.Span.CopyTo(_partial.AsSpan((int)offset));
-        _partialReceived += length;
+        _partialReceived = needed;
         if (_partialReceived == size)
         {
+            // Crece como mucho hasta size, asi que aqui mide exactamente size.
             snapshot = new RaftSnapshot(chunk.LastIndex, chunk.LastTerm, _partial);
             _partial = null;
         }
@@ -1117,6 +1343,14 @@ public sealed class RaftNode
         {
             MaybeSendTimeoutNow();
         }
+
+        // El que se retira ya tiene el cambio y supo que esta comprometido (todo Append de una ronda posterior a la del commit lo lleva): deja
+        // de recibir. Si se retiro antes con un Append de la misma ronda, no responde mas y lo corta el tope de rondas de BroadcastHeartbeat.
+        if (_members[peer] == _retiring && message.Index >= _configIndex && message.Round > _configCommitRound)
+        {
+            _retiring = 0;
+            SetMembers(_config);
+        }
     }
 
     // Solo una respuesta a una ronda posterior, enviada ya a la nueva encarnacion, vuelve a subir el match del par.
@@ -1129,18 +1363,29 @@ public sealed class RaftNode
     // Avanza al mayor N que una mayoria (el lider incluido) tiene y cuyo termino es el actual.
     // Un par en Recovering cuenta desde que su match alcanza el commit que tenia el lider al contactarlo; como solo se evalua
     // N > CommitIndex, cualquier match >= N ya lo cumple y no hace falta estado aparte.
+    // Solo cuentan los votantes; un lider que se quito a si mismo no se cuenta, y al comprometerse el cambio se retira (en su Tick).
     void MaybeCommit()
     {
-        for (int i = 0; i < _voters.Length; i++)
+        int count = 0;
+        for (int i = 0; i < _members.Length; i++)
         {
-            _sorted[i] = i == _self ? SelfMatch : _match[i];
+            if (_voter[i])
+            {
+                _sorted[count++] = i == _self ? SelfMatch : _match[i];
+            }
         }
 
-        Array.Sort(_sorted);
-        long n = _sorted[_voters.Length - _quorum];
+        Array.Sort(_sorted, 0, count);
+        long n = _sorted[count - _quorum];
         if (n > CommitIndex && Log.TryTerm(n, out long term) && term == Term)
         {
             CommitIndex = n;
+        }
+
+        _removed = Role == RaftRole.Leader && !SelfVoter && _configIndex <= CommitIndex;
+        if (Role == RaftRole.Leader && _configCommitRound == long.MaxValue && _configIndex <= CommitIndex)
+        {
+            _configCommitRound = _round;
         }
     }
 
@@ -1157,6 +1402,7 @@ public sealed class RaftNode
 
         Role = RaftRole.Follower;
         Leader = leader;
+        _removed = false;
         _leaderRound = 0;
         _leaseEnd = long.MinValue;
         _transferTarget = 0;
@@ -1221,13 +1467,13 @@ public sealed class RaftNode
 
     void SendVoteRequests(RaftMessageType type, long term, long transferFrom = 0, long round = 0)
     {
-        for (int i = 0; i < _voters.Length; i++)
+        for (int i = 0; i < _members.Length; i++)
         {
-            if (i != _self)
+            if (i != _self && _voter[i])
             {
                 Send(new RaftMessage
                 {
-                    Type = type, To = _voters[i], Term = term, LogTerm = Log.LastTerm, Index = Log.LastIndex, TransferFrom = transferFrom, Round = round,
+                    Type = type, To = _members[i], Term = term, LogTerm = Log.LastTerm, Index = Log.LastIndex, TransferFrom = transferFrom, Round = round,
                 });
             }
         }
@@ -1245,13 +1491,21 @@ public sealed class RaftNode
             return;
         }
 
+        // Un quitado que no responde (caido, o ya retirado) no recibe para siempre: pasadas 2 x _quorumRounds rondas (~2 ElectionTimeoutMinMs)
+        // tras el commit de su salida se le deja. Su host descarta mensajes de la particion mas tiempo que eso (GrainUnit): no lo recrean.
+        if (_retiring != 0 && _configCommitRound != long.MaxValue && _round - _configCommitRound > 2 * _quorumRounds)
+        {
+            _retiring = 0;
+            SetMembers(_config);
+        }
+
         // Todo envio de esta ronda (latido, Propose o reenvio tras una respuesta) sale en t0 o despues: confirmarla prueba
         // contacto posterior a t0.
         _roundSentAt[_round % _roundSentAt.Length] = (_round, now);
         _nextHeartbeat = now + _options.HeartbeatIntervalMs;
         RaftEntry[]? shared = null;
         long sharedNext = 0;
-        for (int i = 0; i < _voters.Length; i++)
+        for (int i = 0; i < _members.Length; i++)
         {
             if (i != _self)
             {
@@ -1296,7 +1550,7 @@ public sealed class RaftNode
                 Send(new RaftMessage
                 {
                     Type = RaftMessageType.Snapshot,
-                    To = _voters[peer],
+                    To = _members[peer],
                     Term = Term,
                     Snapshot = length == snapshot.Data.Length ? snapshot : new RaftSnapshot(snapshot.LastIndex, snapshot.LastTerm, snapshot.Data.Slice(offset, length)),
                     Offset = offset,
@@ -1360,7 +1614,7 @@ public sealed class RaftNode
         }
 
         append.Type = RaftMessageType.Append;
-        append.To = _voters[peer];
+        append.To = _members[peer];
         append.Term = Term;
         append.LogTerm = prevTerm;
         append.Index = next - 1;
@@ -1375,10 +1629,10 @@ public sealed class RaftNode
     // enviadas dentro de ElectionTimeoutMinMs antes de la ronda nueva.
     bool HasQuorumContact()
     {
-        int heard = 1;
-        for (int i = 0; i < _voters.Length; i++)
+        int heard = SelfVoter ? 1 : 0;
+        for (int i = 0; i < _members.Length; i++)
         {
-            if (i != _self && _ackedRound[i] > _round - _quorumRounds)
+            if (i != _self && _voter[i] && _ackedRound[i] > _round - _quorumRounds)
             {
                 heard++;
             }
@@ -1397,13 +1651,17 @@ public sealed class RaftNode
             return;
         }
 
-        for (int i = 0; i < _voters.Length; i++)
+        int count = 0;
+        for (int i = 0; i < _members.Length; i++)
         {
-            _sorted[i] = i == _self ? _round : _ackedRound[i];
+            if (_voter[i])
+            {
+                _sorted[count++] = i == _self ? _round : _ackedRound[i];
+            }
         }
 
-        Array.Sort(_sorted);
-        long round = _sorted[_voters.Length - _quorum];
+        Array.Sort(_sorted, 0, count);
+        long round = _sorted[count - _quorum];
         var sent = _roundSentAt[round % _roundSentAt.Length];
         if (round > _leaseFromRound && round > _leaseAfterTransferRound && sent.Round == round)
         {
@@ -1426,9 +1684,9 @@ public sealed class RaftNode
 
     int IndexOf(int id)
     {
-        for (int i = 0; i < _voters.Length; i++)
+        for (int i = 0; i < _members.Length; i++)
         {
-            if (_voters[i] == id)
+            if (_members[i] == id)
             {
                 return i;
             }

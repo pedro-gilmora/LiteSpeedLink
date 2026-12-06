@@ -155,4 +155,42 @@ public class PlacementTest
         Placement.Replicas(topology5, 1, 7, replicas);
         replicas.Should().Equal(2, 0, 4);
     }
+
+    // P4: una lista nueva solo crece, conserva fundadores (con su zona) y capacidad, y un quitado no vuelve; la colocacion de arranque
+    // (fundadores) no cambia aunque cambie la lista, y el objetivo (activos) deja fuera a los quitados.
+    [Fact]
+    public void TopologyChangesKeepTheGenesis()
+    {
+        GrainHostInfo[] hosts = [new("a:1", "z1"), new("b:1", "z2"), new("c:1", "z3")];
+        var genesis = new GrainTopology(1, hosts, capacity: 5);
+        var grown = new GrainTopology(2, [.. hosts, new("d:1", "z1")], founders: 3, capacity: 5);
+        var removed = new GrainTopology(3, [hosts[0] with { Removed = true }, hosts[1], hosts[2], new("d:1", "z1")], founders: 3, capacity: 5);
+        grown.EnsureFollows(genesis);
+        removed.EnsureFollows(grown);
+        grown.Genesis.Should().Be(genesis.Genesis).And.Be(removed.Genesis);
+        genesis.IsGenesis.Should().BeTrue();
+        grown.IsGenesis.Should().BeFalse();
+
+        Span<int> founders = stackalloc int[3], before = stackalloc int[3], active = stackalloc int[3];
+        for (int partition = 0; partition < 64; partition++)
+        {
+            Placement.Replicas(genesis, 1, partition, before, PlacementScope.Founders);
+            Placement.Replicas(removed, 1, partition, founders, PlacementScope.Founders);
+            founders.SequenceEqual(before).Should().BeTrue("the bootstrap configuration never changes");
+            Placement.Replicas(removed, 1, partition, active, PlacementScope.Active).Should().Be(3);
+            active.Contains(0).Should().BeFalse("a removed host leaves every target");
+        }
+
+        Action[] rejected =
+        [
+            () => grown.EnsureFollows(grown),
+            () => new GrainTopology(3, [hosts[0], hosts[1], hosts[2], new("d:1", "z1")], founders: 3, capacity: 5).EnsureFollows(removed),
+            () => new GrainTopology(3, [hosts[0] with { Zone = "z9" }, hosts[1], hosts[2]], capacity: 5).EnsureFollows(genesis),
+            () => new GrainTopology(3, [new("x:1", "z1"), hosts[1], hosts[2]], capacity: 5).EnsureFollows(genesis),
+            () => new GrainTopology(3, hosts, capacity: 6).EnsureFollows(genesis),
+            () => new GrainTopology(3, [hosts[0], hosts[1]], capacity: 5).EnsureFollows(genesis),
+        ];
+        foreach (Action change in rejected) change.Should().Throw<ArgumentException>();
+        new GrainTopology(3, [hosts[0] with { Zone = "z9" }, hosts[1], hosts[2]], capacity: 5).Genesis.Should().NotBe(genesis.Genesis);
+    }
 }

@@ -131,6 +131,36 @@ public class ClusterEndToEndTest(ITestOutputHelper output)
         });
     }
 
+    // P4 (limite de P2/P3): un fundador que pierde el disco con la lista de arranque vuelve sin termino ni log. Con ExistingCluster es un
+    // aprendiz (no vota hasta ponerse al dia); sin el es un votante vacio, que podria elegir a un lider sin entradas comprometidas.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FounderThatLostItsDiskRejoinsAsLearnerInAnExistingCluster(bool existing)
+    {
+        // Primer arranque sin el flag (con el en todos, nadie votaria); el host que vuelve sin disco lo lleva o no.
+        await using var cluster = new ClusterFixture(hosts: 3, replicas: 3, routers: 1);
+        long key = 7;
+        int watched = cluster.PartitionOf(key);
+        for (int n = 1; n <= 3; n++) await cluster.Routers[0].CallAsync(key, true, CounterGrain.Args(true, 1), default);
+        Eventually(() => cluster.LeadersOf(watched).Count == 1);
+        int leader = cluster.LeadersOf(watched)[0];
+        int wiped = (leader + 1) % 3;
+
+        await cluster.KillAsync(wiped);
+        cluster.Stores[wiped] = new MemoryRaftStateStore();
+        if (existing) cluster.MarkExisting();
+        // Sin contacto con el lider: la replica nace de la llamada y se ve su estado de arranque antes de ponerse al dia.
+        cluster.Network.Cut(leader, wiped);
+        cluster.Revive(wiped);
+        var revived = cluster.UnitOf(wiped)!;
+        await revived.InvokeAsync(new CallRequest<long>(999, key, 1, 0, false), cluster.Handler, CounterGrain.Args(false, 1), default);
+        revived.Replica(watched)!.Recovering.Should().Be(existing, existing ? "a founder without state in an existing cluster is a learner" : "the first start of a cluster votes at once");
+
+        cluster.Network.Heal();
+        Eventually(() => revived.Replica(watched) is { Recovering: false });
+    }
+
     [Fact]
     public async Task RestartedHostRejoinsAsLearner()
     {

@@ -234,6 +234,17 @@ public interface IAsyncMiddleware { ValueTask<TRes> InvokeAsync<TState, TRes>(TS
 
 - `[ClientCache(durationMs, capacity)]`: the final result (after return processors) is stored by the argument key. A hit skips the transport, processors, middlewares and the host; identical concurrent requests share one in-flight call. Only `Success` is cached.
 - `[ServerCache(durationMs, capacity)]`: request bytes -> processed response bytes, shared across connections. Parameter processors (e.g. authorization) run before the lookup; a hit skips deserialization, DI, middlewares, handler and serialization. Do not cache anything that depends on the caller.
+- `[ServerCache(..., Distributed = true)]` adds a second level shared by every instance of the host, through the `IDistributedCache` registered in the host's container (Redis, SQL Server, ...; a build error, **SCLSL030**, if it isn't). Only the single-flight leader of an L1 miss reads L2; on an L2 miss it runs the handler and awaits the write of the same bytes, with the same TTL, before replying. An L2 error counts as a miss: the call still answers. Key: `lsl:{operation id}:{SHA-256 of the key bytes}` (with `[CacheKey]`, the bytes of the typed key). It pays one L2 round trip per L1 miss, so it only helps with several instances behind a balancer. Single-flight is per instance, and a response can be up to two TTLs old (L1 + L2).
+
+```csharp
+[ServerCache(60_000, Distributed = true)] int Stock(int sku);
+
+[ServiceHost]
+[ServiceProvider]
+[Singleton<IDistributedCache, MyRedisCache>]   // or [Hosted<IDistributedCache>] from the app's IHost
+[Scoped<IStock, StockImpl>]
+public partial class StockHost;
+```
 - `[CacheKey]` on parameters, or with member paths (`nameof(order.Customer.Region)`), narrows the key; without it every payload parameter is part of the key.
 - Ignored on streams, operations without a result and `out`/`ref` (**SCLSL017**). Details in [docs/CacheProposal.md](docs/CacheProposal.md).
 
@@ -312,6 +323,7 @@ Only what the transport needs, decided at compile time:
 | SCLSL026 | Error | Two operations of a host hash to the same 32-bit operation id: rename one |
 | SCLSL028 | Error | An LSL partial writer threw while generating: its layer is skipped and the writer is dropped for the rest of that container |
 | SCLSL029 | Error | An opted-in LSL partial writer can't be bound, or a partial listed in `LiteSpeedLinkPartials` isn't loaded: the message gives the reason (see "Extending the generators") |
+| SCLSL030 | Error | `[ServerCache(Distributed = true)]` without an `IDistributedCache` registered in the host's container |
 
 ## Extending the generators
 
@@ -372,8 +384,8 @@ partial class CounterHost;
 - **Turns:** `[Interleave]` on a contract method or `Reentrant = true` on `[Grain]` skips the turn; a stream holds it for its whole enumeration. Calls that skip the turn run truly in parallel on the thread pool (not Orleans' single-threaded interleaving): those members must be thread-safe against each other and against the turn holder.
 - **Timeouts:** a call waiting longer than `TurnTimeoutMs` (30 s) fails on the host. The caller gets `InvalidOperationException("Execution failed on …")` whose message contains "turn not acquired within … ms", not `TimeoutException`. A grain calling itself waits for that timeout (no self-call detection in P1).
 - **Eviction:** an instance idle for `IdleTimeoutMs` on `[Grain]` (default 15 min) is disposed and its in-memory state is lost.
-- **Shutdown:** disposing the host rejects new grain calls and waits for the running ones (up to `TurnTimeoutMs`) before disposing each instance.
-- **Persistent state** (like Orleans `IPersistentState<T>`): `[Grain(Storage = "name")]` plus `IPersistentGrain<TState>` on the class; the host container registers a `Singleton` `IGrainStorage` with that key. The state is read before the first call of each activation, and the grain saves it with `State.WriteStateAsync()`. A write with a stale etag (another activation of the same key wrote first) throws `GrainStateConflictException`; the activation is evicted and the next call rereads. Stores: `MemoryGrainStorage`, `SourceCrafter.LiteSpeedLink.Grains.Storage.Redis` and `...Storage.Postgres`.
+- **Shutdown:** disposing the host rejects new grain calls and waits for the running ones (up to `TurnTimeoutMs`) before disposing each instance. Hosted in an app (`AddLiteSpeedLink` or Kestrel's `UseLiteSpeedLink`), this happens inside the app's `StopAsync`, before the app disposes the services those calls may be using.
+- **Persistent state** (like Orleans `IPersistentState<T>`): `[Grain(Storage = "name")]` plus `IPersistentGrain<TState>` on the class; the host container registers a `Singleton` `IGrainStorage` with that key. The state is read before the first call of each activation, and the grain saves it with `State.WriteStateAsync()`. A write with a stale etag (another activation of the same key wrote first) throws `GrainStateConflictException`; the activation is evicted and the next call rereads. Any other failed write or clear (store down, timeout) evicts it too: whether it was saved is unknown, so the next call rereads the store instead of keeping the failed call's changes in memory. Stores: `MemoryGrainStorage`, `SourceCrafter.LiteSpeedLink.Grains.Storage.Redis` and `...Storage.Postgres` (keys up to `PostgresGrainStorage.MaxKeyBytes`, 2 KB: the key is in the primary key, and a larger one would fail the whole write batch).
 
 ```csharp
 [MemoryPackable] public sealed partial class WalletState { public long Balance { get; set; } }
@@ -397,7 +409,80 @@ public sealed class Wallet : IWallet, IPersistentGrain<WalletState>
 partial class WalletHost;
 ```
 
-- **Scope:** single host for `Replicas = 1` (multi-host placement is the next step of the parity plan); replicated grains (`Replicas = 3`) keep their state in the cluster instead. Design: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md), [Orleans parity plan](docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md).
+### Grains across hosts
+
+Pick the model per contract; the default is the one Orleans uses.
+
+| Model | Attributes | State and failure | Cost per call |
+|---|---|---|---|
+| **Placed** (default for a cluster) | `[Grain]` (`Replicas = 1`) + `[GrainCluster]` on host and client | One activation per key on the host that owns its partition (rendezvous over the host list); the next host by rank takes over if it stops answering. Durable only what the grain writes with `WriteStateAsync` to an `IGrainStorage` (etags protect against two activations). | Like Orleans: one hop, no consensus. |
+| **Replicated** (opt-in) | `[Grain(Replicas = 3)]` or `5` on the contract; the class derives from `Grain<TState>` | Raft per partition: every write is on a majority of hosts before it counts, and the cluster survives losing a minority without an external store. | About 3-4x the CPU of a placed write (client -> leader -> 2 followers -> commit, with TLS and a WAL on each host). |
+
+Measured against Orleans 10 (same machine, 100 concurrent calls on keys 0..99, `.\bench.ps1 orleans`): placed grains win every parity row (one host 181 vs 285 us, mutual TLS 139 vs 432, three hosts 234 vs 281, three hosts with mutual TLS 245 vs 322, Redis 1.36 vs 1.70 ms, Postgres 4.8 vs 9.5 ms) and allocate 1.7-3x less. Replicated grains (608 us for 100 inputs) are not comparable with an Orleans silo (267 us): Orleans has no replication, so that row is "replicated vs not replicated". The in-process benchmark also overstates the replicated cost, because the three hosts share the client's cores; `--probe-split pinned` (each node on its own cores) is closer to a deployment.
+
+**Placed grains** (state in Redis here):
+
+```csharp
+[Grain(Storage = "wallets")]
+public interface IWallet : IServiceUnit { ValueTask<long> Deposit([GrainKey] long id, long amount); }
+
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual), ServiceProvider(exportTransients: true), Transient<IWallet, Wallet>]
+[JsonConfiguration, JsonSetting<GrainsOptions>("Grains"), JsonSetting<RedisGrainStorageOptions>("Grains:Redis", nameFormat: "RedisSettings")]
+[Singleton<IGrainStorage, RedisGrainStorage>("wallets"), GrainCluster]
+partial class WalletHost
+{
+	// Settings: the "Grains" section; the certificates are loaded by the application (store, file, vault).
+}
+
+[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual), ServiceUnit<IWallet>, ServiceProvider, GrainCluster]
+sealed partial class WalletLink;
+
+// Client: the same "Grains" section without Self/StatePath. Keyed calls go to the owner over the grains network, never over the LSL connection.
+await using var grains = GrainsClient.Create(options, clientCertificate, clusterCa);
+await using var link = new WalletLink("wallets.internal", 5000) { Grains = grains };
+```
+
+```json
+{ "Grains": { "Epoch": 1, "Self": 0, "StatePath": "data/raft.state",
+  "Hosts": [ { "Address": "node-a:7000", "Zone": "a" }, { "Address": "node-b:7000", "Zone": "b" }, { "Address": "node-c:7000", "Zone": "c" } ] } }
+```
+
+- `Start` (and `AddLiteSpeedLink`) starts the grains node before listening and stops it before disposing the container. A host served by `ServeAsync` (Kestrel) calls `StartGrainsAsync`/`StopGrainsAsync` from `IHostApplicationLifetime`.
+- Every host has its own certificate (SAN = its name or IP in `Hosts`, server and client EKU) signed by the cluster CA, the only trust root. `GrainsSetup.Plaintext`/`GrainsClient.CreatePlaintext` drop TLS for trusted networks only; all ends must agree (no negotiation).
+- `Hosts` must be in the same order everywhere: a host's Raft id is its index + 1. Replicas of a partition prefer distinct zones.
+
+**Replicated grains:**
+
+```csharp
+[Grain(Replicas = 3)]
+public interface ICart : IServiceUnit
+{
+	ValueTask Add([GrainKey] long id, string sku);                // input: Ok when the leader admits it
+	[Durable] ValueTask<int> Checkout([GrainKey] long id);       // Ok after a majority commits it
+	[ReadOnly(MaxStalenessMs = 1000)] ValueTask<int> Count([GrainKey] long id);
+}
+
+public sealed class Cart : Grain<CartState>, ICart { /* State is the key's replicated state */ }
+```
+
+- Only `[Durable]` operations and reads return values. Inputs are acknowledged when the leader admits them: they reach a majority in the next round, and the client replays them after a failover without duplicates. Only losing the leader and the issuing client together loses that client's uncommitted inputs.
+- `[ReadOnly]` reads committed state without writing the log: linearizable on the leader by default, or from any replica up to `MaxStalenessMs` stale.
+- `Durability` (compile time): `LocalLog` (default: Raft log in a WAL under `StatePath`, fsync every `LocalLogFlushMs`), `LocalLogSync` (fsync before any message, ~1 ms per batch), `Memory` (a restarted host rejoins empty, as a learner).
+- `Replication = Log` replicates the call instead of the state: handlers must be deterministic (use `Clock` and `Random` of the grain).
+- Subscriptions: derive from `Grain<TState, TEvent>`, `Publish(e)` in a handler, and expose `IAsyncEnumerable<GrainEvent<TEvent>>` on the contract.
+
+**Configuration.** What client and host must agree on is fixed at compile time in the contract: `Replicas`, `MaxReplicas`, `Partitions`, `Id`, `Durability`, `Replication`, `[Durable]`, `[ReadOnly]`. Everything operational comes from the `"Grains"` JSON section or `GrainsOptions` in code: hosts, `Epoch`, `Founders`, `MaxHosts`, `Self`, `StatePath`, `MinHosts`, `HostDownMs`, `ExistingCluster`, timeouts. Raft timings, the snapshot store and the restore switch are code only (`GrainsSetup`).
+
+**Operations:**
+
+- **Change the host list** without restarting: add hosts at the end, mark leaving ones `"Removed": true` (they never come back; a new machine is a new entry), raise `Epoch`, and give the same list to every host and client: `GrainsNode.ApplyTopology`/`GrainsClient.ApplyTopology`, or `FollowAsync(new GrainsTopologyFile(path))` to reload it from a file. Leaders move each partition one server at a time without skipping the quorum; a removed host can stop once `GrainsNode.LiveReplicas` is 0. `Founders` and `MaxHosts` never change.
+- **Automatic adjustment:** with `HostDownMs`, a host (or a single replica) silent for that long leaves its partitions' targets while at least `max(Replicas, MinHosts)` remain; `MaxReplicas` grows the voters with spare hosts.
+- **`ExistingCluster: true`** after the first start: a host whose disk was lost comes back as a learner and cannot vote until it has caught up.
+- **Disaster recovery:** `GrainsSetup.Snapshots` (an `IGrainStorage`) uploads each led partition's snapshot every `SnapshotExportMs` (a committed write is stored within about twice that). To restore, stop every host, empty `StatePath` everywhere, start all of them with `RestoreSnapshots = true` (and `ExistingCluster`) before any serves, then remove the flag; clients restart.
+- **Planned stop:** disposing a node hands its partitions' leadership to up-to-date followers first (`HandoffTimeoutMs`), so a stop is not an election; in a rolling restart, wait until the restarted host's replicas follow a leader before stopping the next one.
+- **A host that hangs** (it accepts connections but never answers, which TCP keepalive does not see): replicated calls and reads check a follower after 250 ms without an answer and move to the new leader as soon as Raft elects one (~1.5-2 s after the hang); a slow but live leader keeps its calls. The client also watches each host with something pending or subscribed: after `HostSilenceMs` (1 s) of silence it sends a no-op probe, and if that gets no answer either it closes the connection, so subscriptions reopen elsewhere and placed calls in flight fail with `IOException` (they may have run) after ~2 s; the next calls go to the next host by rank. Placed calls that a live but slow owner doesn't answer fail with `TimeoutException` after `PlacedCallTimeoutMs` (30 s, like Orleans' `ResponseTimeout`; not repeated). `-1` disables that timeout and its small per-call cost; `HostSilenceMs = 0` disables the watch.
+
+Design and limits: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md) (section 8 lists every limit), [Orleans parity plan](docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md).
 
 ## Benchmarks
 

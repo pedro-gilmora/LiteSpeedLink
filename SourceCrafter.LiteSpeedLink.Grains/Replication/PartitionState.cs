@@ -22,6 +22,17 @@ public sealed class PartitionState<TKey, TCodec>
     readonly Dictionary<(ulong ClientId, TKey Key), DedupRecord> _dedup = new();
     readonly Dictionary<TKey, EventWindow> _events = new();
 
+    // Unidades Log (spec 6.1): llamadas aplicadas aun sin reaplicar, por clave; se materializan al pedir el estado o antes de un snapshot.
+    readonly Dictionary<TKey, List<LoggedCall>> _pending = new();
+
+    // Listas ya materializadas, para la siguiente ronda: una clave caliente no vuelve a crecer su lista tras cada snapshot.
+    // ponytail: tope fijo de listas y de capacidad; si hay muchas claves calientes por particion, las demas se reasignan.
+    readonly Stack<List<LoggedCall>> _spare = new();
+    const int MaxSpareLists = 64, MaxSpareCapacity = 4096;
+
+    /// <summary>Reaplicador de las llamadas de una unidad Log (su tabla de operaciones compilada). Sin el, un entry Log no se puede leer.</summary>
+    public LogReplayer<TKey>? Replayer { get; set; }
+
     // Tiempo de entrada del ultimo barrido de expiracion; el siguiente toca cuando el log avanza otro intervalo.
     long _lastSweep;
 
@@ -35,7 +46,7 @@ public sealed class PartitionState<TKey, TCodec>
         _eventWindow = options.EventWindow;
     }
 
-    public int KeyCount => _states.Count;
+    public int KeyCount => _pending.Count == 0 ? _states.Count : _states.Count + _pending.Keys.Count(k => !_states.ContainsKey(k));
 
     public int DedupCount => _dedup.Count;
 
@@ -46,15 +57,23 @@ public sealed class PartitionState<TKey, TCodec>
     // posicion de sus eventos.
     public void Apply(in KeyEntry<TKey> entry, long term = 0, long index = 0)
     {
-        if (entry.HasState) _states[entry.Key] = entry.State;
+        // Copias propias de lo que se guarda (estado, resultados, eventos): los bytes del entry viven en bloques del log que se liberan al
+        // compactar, y apuntar a ellos retendria el bloque entero mientras la clave no cambie (RaftDataArena).
+        if (entry.HasState) _states[entry.Key] = entry.State.ToArray();
         if (entry.Timestamp > LastTimestamp) LastTimestamp = entry.Timestamp;
+        if (entry.Log)
+        {
+            ref List<LoggedCall>? pending = ref CollectionsMarshal.GetValueRefOrAddDefault(_pending, entry.Key, out _);
+            pending ??= _spare.Count > 0 ? _spare.Pop() : new List<LoggedCall>();
+            foreach (CallRecord call in entry.Calls.Span) pending.Add(new LoggedCall(call.ClientId, call.Seq, call.Op, call.Clock, call.Args, call.Failed));
+        }
 
         ReadOnlySpan<ReadOnlyMemory<byte>> events = entry.Events.Span;
         if (!events.IsEmpty)
         {
             ref EventWindow? window = ref CollectionsMarshal.GetValueRefOrAddDefault(_events, entry.Key, out _);
             window ??= new EventWindow();
-            for (int i = 0; i < events.Length; i++) window.Add(new StreamEvent(new GrainPosition(term, index, i), events[i]), _eventWindow);
+            for (int i = 0; i < events.Length; i++) window.Add(new StreamEvent(new GrainPosition(term, index, i), events[i].ToArray()), _eventWindow);
         }
 
         foreach (CallRecord call in entry.Calls.Span)
@@ -80,7 +99,7 @@ public sealed class PartitionState<TKey, TCodec>
             }
             rec.Applied = call.Seq;
             rec.LastTouched = entry.Timestamp;
-            if (call.Durable || call.Failed) rec.Outcomes.Add((call.Seq, call.Failed, call.Result));
+            if (call.Durable || call.Failed) rec.Outcomes.Add((call.Seq, call.Failed, call.Result.ToArray()));
 
             // Los resultados se guardan en orden de seq: el ack retira un prefijo.
             int drop = 0;
@@ -136,19 +155,46 @@ public sealed class PartitionState<TKey, TCodec>
         return false;
     }
 
-    public bool TryGetState(TKey key, out ReadOnlyMemory<byte> state) => _states.TryGetValue(key, out state);
+    public bool TryGetState(TKey key, out ReadOnlyMemory<byte> state)
+    {
+        if (_pending.Count > 0 && _pending.Remove(key, out List<LoggedCall>? calls)) Materialize(key, calls);
+        return _states.TryGetValue(key, out state);
+    }
+
+    void Materialize(TKey key, List<LoggedCall> calls)
+    {
+        LogReplayer<TKey> replay = Replayer ?? throw new InvalidOperationException("Log entries applied without a replayer for the unit.");
+        bool found = _states.TryGetValue(key, out ReadOnlyMemory<byte> state);
+        _states[key] = replay(key, state, found, CollectionsMarshal.AsSpan(calls));
+        calls.Clear();
+        if (_spare.Count < MaxSpareLists && calls.Capacity <= MaxSpareCapacity) _spare.Push(calls);
+    }
+
+    // ponytail: materializar todo antes de un snapshot ejecuta en el hilo del llamador los handlers pendientes de todas las claves. Techo:
+    // muchas claves Log con muchas llamadas por snapshot; mejora: reaplicar en la serializacion fuera de hilo (Capture).
+    void MaterializeAll()
+    {
+        if (_pending.Count == 0) return;
+        foreach (var (key, calls) in _pending) Materialize(key, calls);
+        _pending.Clear();
+    }
 
     /// <summary>
     /// Eventos comprometidos de la clave posteriores a (<paramref name="index"/>, <paramref name="ordinal"/>), en orden, a
     /// <paramref name="into"/>. False si la ventana ya tiro alguno de ellos (el suscriptor perdio eventos: Lost, nunca un hueco callado).
     /// </summary>
-    public bool EventsAfter(TKey key, long index, int ordinal, List<StreamEvent> into)
+    public bool EventsAfter(TKey key, long index, int ordinal, List<StreamEvent> into, int maxEvents = int.MaxValue, GrainPosition? start = null)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEvents);
         if (!_events.TryGetValue(key, out EventWindow? window)) return true;
-        if (window.HasDropped && Compare(window.DroppedThrough, index, ordinal) > 0) return false;
+        if (window.HasDropped && Compare(window.DroppedThrough, index, ordinal) > 0 && IsAfterStart(window.DroppedThrough, start)) return false;
 
         for (int i = 0; i < window.Count; i++)
-            if (Compare(window[i].Position, index, ordinal) > 0) into.Add(window[i]);
+            if (Compare(window[i].Position, index, ordinal) > 0 && IsAfterStart(window[i].Position, start))
+            {
+                into.Add(window[i]);
+                if (--maxEvents == 0) break;
+            }
         return true;
     }
 
@@ -156,12 +202,19 @@ public sealed class PartitionState<TKey, TCodec>
     public bool TryGetEventTerm(TKey key, long index, out long term)
     {
         if (_events.TryGetValue(key, out EventWindow? window))
+        {
+            if (window.HasDropped && window.DroppedThrough.Index == index)
+            {
+                term = window.DroppedThrough.Term;
+                return true;
+            }
             for (int i = 0; i < window.Count; i++)
                 if (window[i].Position.Index == index)
                 {
                     term = window[i].Position.Term;
                     return true;
                 }
+        }
 
         term = 0;
         return false;
@@ -170,17 +223,20 @@ public sealed class PartitionState<TKey, TCodec>
     // Orden de posiciones dentro de un log: indice y ordinal (el termino no ordena).
     static int Compare(GrainPosition p, long index, int ordinal) => p.Index != index ? p.Index.CompareTo(index) : p.Ordinal.CompareTo(ordinal);
 
+    // Un nuevo lider puede reemplazar el sufijo con indices menores al inicio, pero solo con entradas de un termino posterior.
+    internal static bool IsAfterStart(GrainPosition position, GrainPosition? start) =>
+        start is not { } frontier || position.Term > frontier.Term || (position.Term == frontier.Term && position.Index > frontier.Index);
+
     /// <summary>
-    /// Punto de un Rewind (spec 6.9): la posicion del ultimo evento comprometido de la clave con indice &lt;= <paramref name="maxIndex"/>
-    /// (todo lo comprometido hasta ahi es comun a cualquier lider). Sin ninguno, el principio (<c>default</c>) si la ventana no tiro nada, o lo
-    /// tirado si cae dentro; false si lo tirado pasa de <paramref name="maxIndex"/> (se perdieron eventos que habria que reponer: Lost).
+    /// Punto de un Rewind: ultimo evento comprometido no posterior a (<paramref name="maxIndex"/>, <paramref name="maxOrdinal"/>).
+    /// Sin ninguno, el principio si la ventana no tiro eventos necesarios; false si se perdieron eventos que habria que reponer.
     /// </summary>
-    public bool TryRewindPoint(TKey key, long maxIndex, out GrainPosition point)
+    public bool TryRewindPoint(TKey key, long maxIndex, out GrainPosition point, GrainPosition? start = null, int maxOrdinal = int.MaxValue)
     {
         point = default;
         if (!_events.TryGetValue(key, out EventWindow? window)) return true;
         for (int i = window.Count - 1; i >= 0; i--)
-            if (window[i].Position.Index <= maxIndex)
+            if (Compare(window[i].Position, maxIndex, maxOrdinal) <= 0)
             {
                 point = window[i].Position;
                 return true;
@@ -188,7 +244,12 @@ public sealed class PartitionState<TKey, TCodec>
 
         if (!window.HasDropped) return true;
         point = window.DroppedThrough;
-        return point.Index <= maxIndex;
+        if (Compare(point, maxIndex, maxOrdinal) > 0 && !IsAfterStart(point, start))
+        {
+            point = default;
+            return true;
+        }
+        return Compare(point, maxIndex, maxOrdinal) <= 0;
     }
 
     /// <summary>
@@ -202,6 +263,7 @@ public sealed class PartitionState<TKey, TCodec>
     // compara byte a byte.
     public void WriteSnapshot(IBufferWriter<byte> writer)
     {
+        MaterializeAll();
         Varint.WriteByte(writer, _events.Count == 0 ? FormatTag : FormatWithEvents);
         Varint.Write(writer, (ulong)_lastSweep);
         Varint.Write(writer, (ulong)LastTimestamp);
@@ -271,6 +333,7 @@ public sealed class PartitionState<TKey, TCodec>
     /// </summary>
     public PartitionSnapshotView<TKey, TCodec> Capture()
     {
+        MaterializeAll();
         var states = new KeyValuePair<TKey, ReadOnlyMemory<byte>>[_states.Count];
         int i = 0;
         foreach (var entry in _states) states[i++] = entry;
@@ -365,6 +428,15 @@ public sealed class PartitionState<TKey, TCodec>
 
 /// <summary>Evento comprometido de una clave en su posicion del log (spec 6.9).</summary>
 public readonly record struct StreamEvent(GrainPosition Position, ReadOnlyMemory<byte> Data);
+
+/// <summary>Llamada de una unidad Log tal como se grabo: lo que necesita su reaplicacion (spec 6.1, 6.11).</summary>
+public readonly record struct LoggedCall(ulong ClientId, long Seq, int Op, long Clock, ReadOnlyMemory<byte> Args, bool Failed);
+
+/// <summary>
+/// Reaplica en orden <paramref name="calls"/> sobre el estado de <paramref name="key"/> (<paramref name="found"/> false: sin estado aun) y
+/// devuelve el estado nuevo. Debe ser determinista: todas las replicas llegan asi al mismo estado.
+/// </summary>
+public delegate ReadOnlyMemory<byte> LogReplayer<TKey>(TKey key, ReadOnlyMemory<byte> state, bool found, ReadOnlySpan<LoggedCall> calls);
 
 /// <summary>
 /// Ultimos eventos comprometidos de una clave (como mucho <see cref="PartitionOptions.EventWindow"/>), en orden; recuerda la posicion del

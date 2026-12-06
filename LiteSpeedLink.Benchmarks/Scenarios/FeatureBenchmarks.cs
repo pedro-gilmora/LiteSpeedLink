@@ -86,7 +86,9 @@ public class FeatureBenchmarks
         Check(FeaturesImpl.PriceCalls - price, 1);
         Check(FeaturesImpl.StockCalls - stock <= 1, true);
         Check(FeaturesImpl.QuoteCalls - quote <= 1, true);
-        Check(FeaturesImpl.BurstCalls - burst, 1);
+        // Rafaga de 16 en frio con TTL de 1 ms: una pausa del GC dentro del bucle puede caducar la entrada y ejecutar una vez mas. Mas de 2 = el
+        // single-flight no agrupo.
+        Check(FeaturesImpl.BurstCalls - burst <= 2, true);
         Check(SlimCounters.Price - sPrice, 1);
         Check(SlimCounters.Stock - sStock, 1);
         Check(SlimCounters.Quote - sQuote, 1);

@@ -24,11 +24,13 @@ public static class Placement
         return (int)(hash % (ulong)partitions);
     }
 
-    // Escribe en `into` los indices de host en orden de rango. Primero el mejor host de cada zona distinta; luego el resto por peso.
-    public static void Replicas(GrainTopology topology, int unit, int partition, Span<int> into)
+    // Escribe en `into` los indices de host en orden de rango y devuelve cuantos (menos que into.Length si el ambito no tiene tantos). Primero
+    // el mejor host de cada zona distinta; luego el resto por peso. Un prefijo del rango es el rango con menos replicas.
+    public static int Replicas(GrainTopology topology, int unit, int partition, Span<int> into, PlacementScope scope = PlacementScope.All)
     {
         ArgumentNullException.ThrowIfNull(topology);
         if (into.Length > topology.Count) throw new ArgumentException("Hay mas replicas que hosts.", nameof(into));
+        int hosts = scope == PlacementScope.Founders ? topology.Founders : topology.Count;
 
         ulong seed = StableHash.Mix((ulong)unit, (ulong)partition);
         int count = 0;
@@ -39,8 +41,9 @@ public static class Placement
             {
                 int best = -1;
                 ulong bestWeight = 0;
-                for (int host = 0; host < topology.Count; host++)
+                for (int host = 0; host < hosts; host++)
                 {
+                    if (scope == PlacementScope.Active && !topology.IsActive(host)) continue;
                     if (Contains(into[..count], host)) continue;
                     if (distinctZones && ZoneTaken(topology, into[..count], host)) continue;
                     ulong weight = StableHash.Mix(seed, topology.AddressHash(host));
@@ -54,6 +57,8 @@ public static class Placement
                 into[count++] = best;
             }
         }
+
+        return count;
     }
 
     static bool Contains(ReadOnlySpan<int> chosen, int host)
@@ -71,4 +76,17 @@ public static class Placement
             if (string.Equals(topology.Hosts[c].Zone, zone, StringComparison.Ordinal)) return true;
         return false;
     }
+}
+
+/// <summary>Hosts que entran en una colocacion (P4).</summary>
+public enum PlacementScope
+{
+    /// <summary>Todos los de la lista.</summary>
+    All,
+
+    /// <summary>Solo los fundadores, tambien los quitados: la configuracion de arranque de cada particion.</summary>
+    Founders,
+
+    /// <summary>Los no quitados: el objetivo de la membresia y el orden en que un cliente busca al lider.</summary>
+    Active,
 }

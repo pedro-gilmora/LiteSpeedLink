@@ -8,6 +8,12 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
     readonly int _idleTimeoutMs, _turnTimeoutMs;
     readonly Timer _timer;
     int _disposed;
+    // La liberacion en curso o hecha: quien llega despues la espera (el servidor drena al parar y el contenedor vuelve a liberar).
+    Task? _disposal;
+    // DisposeCoreAsync sella la tabla, bajo _sealGate, al dejarla vacia; solo una llamada que choca con el cierre despues del sello
+    // libera su instancia ella misma (Live).
+    readonly object _sealGate = new();
+    bool _sealed;
 
     public GrainTable(int idleTimeoutMs, int turnTimeoutMs)
     {
@@ -183,15 +189,24 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
     }
 
     // Segunda comprobacion tras tomar la referencia (los Interlocked de ambos lados ordenan la carrera con DisposeAsync): si la
-    // liberacion ya empezo y pudo no ver esta activacion, se suelta la referencia y el ultimo en soltarla libera la instancia.
+    // liberacion ya empezo, se suelta la referencia y la activacion se queda en la tabla, que DisposeCoreAsync recorre hasta vaciar: la
+    // libera y espera su DisposeAsync. Tras el sello (la liberacion ya termino) no queda nadie que la espere y la libera el ultimo en
+    // soltarla. ponytail: ese caso (una llamada que paso la primera comprobacion y aun creaba su instancia cuando la tabla termino) no se
+    // espera; esperarlo exigiria contar las entradas en el camino caliente.
     GrainActivation<TGrain> Live(TKey key, GrainActivation<TGrain> activation)
     {
         if (Volatile.Read(ref _disposed) == 0) return activation;
 
-        if (Interlocked.Decrement(ref activation.Refs) == 0 && Interlocked.CompareExchange(ref activation.Refs, -1, 0) == 0)
+        if (Interlocked.Decrement(ref activation.Refs) == 0)
         {
-            _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
-            GrainActivation<TGrain>.DisposeDetached(activation.Grain);
+            lock (_sealGate)
+            {
+                if (_sealed && Interlocked.CompareExchange(ref activation.Refs, -1, 0) == 0)
+                {
+                    _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+                    GrainActivation<TGrain>.DisposeDetached(activation.Grain);
+                }
+            }
         }
 
         throw new ObjectDisposedException(GetType().FullName);
@@ -228,37 +243,78 @@ public sealed class GrainTable<TKey, TGrain> : IAsyncDisposable where TKey : not
     }
 
     // Rechaza entradas nuevas y deja terminar las llamadas en curso (exclusivas o no) hasta el plazo de turno, contado una vez
-    // para toda la tabla; vencido, libera igualmente.
-    public async ValueTask DisposeAsync()
+    // para toda la tabla; vencido, libera igualmente. Las llamadas siguientes esperan a la primera.
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return new(WaitDisposal());
 
-        await _timer.DisposeAsync().ConfigureAwait(false);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _disposal, done.Task);
+        _ = DisposeCoreAsync(done);
+        return new(done.Task);
+    }
 
-        var deadline = Environment.TickCount64 + _turnTimeoutMs;
+    // Entre el Exchange y la publicacion de la tarea solo se crea su TaskCompletionSource: quien llega ahi gira hasta verla.
+    Task WaitDisposal()
+    {
+        var spin = new SpinWait();
+        Task? disposal;
+        while ((disposal = Volatile.Read(ref _disposal)) is null) spin.SpinOnce();
+        return disposal;
+    }
 
-        foreach (var (key, activation) in _activations)
+    async Task DisposeCoreAsync(TaskCompletionSource done)
+    {
+        try
         {
-            // El turno espera sin sondeo a la llamada exclusiva en curso; se devuelve enseguida para no bloquear a las ya encoladas.
-            if (Volatile.Read(ref activation.Refs) > 0 && await activation.Turn.WaitAsync(Remaining(deadline)).ConfigureAwait(false))
-                activation.Turn.Release();
+            await _timer.DisposeAsync().ConfigureAwait(false);
 
-            while (Volatile.Read(ref activation.Refs) > 0 && Remaining(deadline) != 0)
-                await Task.Delay(10).ConfigureAwait(false);
+            var deadline = Environment.TickCount64 + _turnTimeoutMs;
 
-            if (Interlocked.Exchange(ref activation.Refs, -1) == -1) continue;
-
-            _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
-
-            try
+            // Hasta vaciarla: una llamada que choca con el cierre deja su activacion en la tabla quiza despues de recorrerla (Live).
+            while (true)
             {
-                if (activation.Grain is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-                else (activation.Grain as IDisposable)?.Dispose();
+                foreach (var (key, activation) in _activations)
+                {
+                    // El turno espera sin sondeo a la llamada exclusiva en curso; se devuelve enseguida para no bloquear a las ya encoladas.
+                    if (Volatile.Read(ref activation.Refs) > 0 && await activation.Turn.WaitAsync(Remaining(deadline)).ConfigureAwait(false))
+                        activation.Turn.Release();
+
+                    while (Volatile.Read(ref activation.Refs) > 0 && Remaining(deadline) != 0)
+                        await Task.Delay(10).ConfigureAwait(false);
+
+                    var refs = Interlocked.Exchange(ref activation.Refs, -1);
+                    _activations.TryRemove(new KeyValuePair<TKey, GrainActivation<TGrain>>(key, activation));
+
+                    // Ya liberada por otro camino (desalojo, lectura fallida).
+                    if (refs == -1) continue;
+
+                    try
+                    {
+                        if (activation.Grain is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                        else (activation.Grain as IDisposable)?.Dispose();
+                    }
+                    catch
+                    {
+                        // Una instancia que falla al liberarse no impide liberar las demas.
+                    }
+                }
+
+                lock (_sealGate)
+                {
+                    if (_activations.IsEmpty)
+                    {
+                        _sealed = true;
+                        break;
+                    }
+                }
             }
-            catch
-            {
-                // Una instancia que falla al liberarse no impide liberar las demas.
-            }
+
+            done.SetResult();
+        }
+        catch (Exception ex)
+        {
+            done.SetException(ex);
         }
     }
 

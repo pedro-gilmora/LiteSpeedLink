@@ -120,10 +120,10 @@ public static class RaftWire
         int count = (int)rawCount;
         RaftEntry[] entries = message.OwnEntries(count);
 
-        // Los datos de todos los entries van a un solo array (dos pasadas): una asignacion por mensaje, no por entry. Copia a proposito:
-        // apuntar a la trama haria que el log retuviera la trama entera (hasta ~4 MB, de muchas particiones) hasta compactar.
+        // Los datos de todos los entries van a un solo bloque de ArrayPool (dos pasadas), propiedad del mensaje: Step los copia al log y el
+        // bloque vuelve al pool con el mensaje. Copia a proposito: la trama vuelve al transporte antes de que la replica procese el mensaje.
         byte[]? block = null;
-        if (count > 1)
+        if (count > 0)
         {
             ReadOnlySpan<byte> scan = source;
             long total = 0;
@@ -135,7 +135,7 @@ public static class RaftWire
                 total += Varint.ReadBytes(ref scan).Length;
             }
 
-            block = total == 0 ? null : new byte[total];
+            block = total == 0 ? null : message.RentBlock(checked((int)total));
         }
 
         int offset = 0;
@@ -144,17 +144,13 @@ public static class RaftWire
             long term = GrainWire.ReadLong(ref source);
             long index = GrainWire.ReadLong(ref source);
             byte kind = Varint.ReadByte(ref source);
-            if (kind > (byte)RaftEntryKind.Noop) throw new InvalidDataException("Tipo de entrada Raft invalido.");
-            ReadOnlyMemory<byte> data;
-            if (block is null)
+            if (kind > (byte)RaftEntryKind.Config) throw new InvalidDataException("Tipo de entrada Raft invalido.");
+            ReadOnlySpan<byte> bytes = Varint.ReadBytes(ref source);
+            ReadOnlyMemory<byte> data = default;
+            if (!bytes.IsEmpty)
             {
-                data = CopyBytes(ref source);
-            }
-            else
-            {
-                ReadOnlySpan<byte> bytes = Varint.ReadBytes(ref source);
                 bytes.CopyTo(block.AsSpan(offset));
-                data = bytes.IsEmpty ? default : block.AsMemory(offset, bytes.Length);
+                data = block.AsMemory(offset, bytes.Length);
                 offset += bytes.Length;
             }
 

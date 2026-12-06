@@ -16,6 +16,9 @@
 		<Configurations>Debug;Release;DEBUG_SG</Configurations>
 		<NoWarn>$(NoWarn);RS1036</NoWarn>
 		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+		<!-- Replicacion de ISmokeCounter: State (por defecto) o Log (-p:SmokeReplication=Log); el failover obliga a Log a reaplicar. -->
+		<SmokeReplication Condition="'$(SmokeReplication)' == ''">State</SmokeReplication>
+		<DefineConstants>$(DefineConstants);SMOKE_REPLICATION_$(SmokeReplication.ToUpperInvariant())</DefineConstants>
 	</PropertyGroup>
 
 	<ItemGroup>

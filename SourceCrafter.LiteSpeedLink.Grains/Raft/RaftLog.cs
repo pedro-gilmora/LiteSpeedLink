@@ -4,9 +4,12 @@ using System.Runtime.InteropServices;
 namespace SourceCrafter.LiteSpeedLink.Raft;
 
 // Log en memoria. La posicion del entry de indice i es _entries[i - _baseIndex - 1]; _baseIndex es el ultimo indice cubierto por el snapshot (0 sin snapshot).
+// Los datos de cada entry se copian a bloques propios del log (RaftDataArena): el llamador puede reutilizar su buffer y los entries no son
+// objetos del heap que el GC copie en cada coleccion mientras esperan la compactacion.
 public sealed class RaftLog
 {
     readonly List<RaftEntry> _entries = new();
+    readonly RaftDataArena _arena = new();
     long _baseIndex, _baseTerm;
     RaftSnapshot? _snapshot;
 
@@ -27,6 +30,18 @@ public sealed class RaftLog
         }
 
         term = index == _baseIndex ? _baseTerm : _entries[(int)(index - _baseIndex - 1)].Term;
+        return true;
+    }
+
+    public bool TryEntry(long index, out RaftEntry entry)
+    {
+        if (index <= _baseIndex || index > LastIndex)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[(int)(index - _baseIndex - 1)];
         return true;
     }
 
@@ -85,7 +100,7 @@ public sealed class RaftLog
             for (int j = i; j < entries.Length; j++)
             {
                 Debug.Assert(entries[j].Index is 0 || entries[j].Index == prevIndex + 1 + j);
-                _entries.Add(entries[j] with { Index = prevIndex + 1 + j });
+                _entries.Add(entries[j] with { Index = prevIndex + 1 + j, Data = _arena.Copy(entries[j].Data.Span) });
             }
 
             Journal?.Appended(prevIndex + 1 + i, CollectionsMarshal.AsSpan(_entries)[position..]);
@@ -97,7 +112,7 @@ public sealed class RaftLog
     public void AppendLeader(RaftEntry entry)
     {
         Debug.Assert(entry.Term >= LastTerm);
-        _entries.Add(entry with { Index = LastIndex + 1 });
+        _entries.Add(entry with { Index = LastIndex + 1, Data = _arena.Copy(entry.Data.Span) });
         Journal?.Appended(LastIndex, CollectionsMarshal.AsSpan(_entries)[^1..]);
     }
 
@@ -117,7 +132,7 @@ public sealed class RaftLog
         _entries.RemoveRange(position, _entries.Count - position);
         for (int j = 0; j < entries.Length; j++)
         {
-            _entries.Add(entries[j] with { Index = fromIndex + j });
+            _entries.Add(entries[j] with { Index = fromIndex + j, Data = _arena.Copy(entries[j].Data.Span) });
         }
 
         Journal?.Appended(fromIndex, CollectionsMarshal.AsSpan(_entries)[position..]);

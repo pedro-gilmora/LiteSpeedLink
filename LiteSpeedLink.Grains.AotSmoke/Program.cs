@@ -57,6 +57,25 @@ try
 
     Check(link.SmokeCounter.Get(7) == 111, "a failure keeps its mutations");
 
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    await using var stream = link.SmokeCounter.Watch(7).GetAsyncEnumerator(timeout.Token);
+    Task<bool> next = stream.MoveNextAsync().AsTask();
+    long sent = 0;
+    try
+    {
+        while (!next.IsCompleted)
+            await link.SmokeCounter.EmitAsync(7, sent++, timeout.Token);
+    }
+    finally
+    {
+        if (!next.IsCompleted)
+        {
+            timeout.Cancel();
+            try { await next; } catch (OperationCanceledException) { }
+        }
+    }
+    Check(await next && !stream.Current.IsRewind, "generated event stream");
+
     int leader = -1;
     await Eventually(() => (leader = Array.FindIndex(hosts, h => h!.Value.Host.GrainsNode!.LedPartitions == 1)) >= 0, "a leader");
 
@@ -65,11 +84,25 @@ try
     await hosts[leader]!.Value.Host.StopGrainsAsync();
 
     Check(await link.SmokeCounter.AddAndGetAsync(7, 1) == 112, "the new leader serves the committed state");
+    await link.SmokeCounter.EmitAsync(7, -1, timeout.Token);
+    do
+    {
+        Check(await stream.MoveNextAsync(), "event stream resumes");
+        Check(!stream.Current.IsRewind, "durable stream never rewinds");
+    } while (stream.Current.Value != -1);
+
+    foreach (var host in hosts)
+        if (host!.Value.Host.GrainsNode is { } node) Check(node.LogDivergences == 0, "replayed Log calls match the leader");
 
     foreach (string dir in dirs)
         Check(new FileInfo(Path.Combine(dir, "raft.state")).Length > 0, "raft state is on disk");
 
-    Console.WriteLine($"OK {System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier} leader={leader}");
+#if SMOKE_REPLICATION_LOG
+    const string replication = "Log";
+#else
+    const string replication = "State";
+#endif
+    Console.WriteLine($"OK {System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier} leader={leader} replication={replication}");
     return 0;
 }
 catch (Exception e)
@@ -117,7 +150,11 @@ static async Task Eventually(Func<bool> condition, string what)
 
 namespace LiteSpeedLink.Grains.AotSmoke
 {
+#if SMOKE_REPLICATION_LOG
+    [Grain(Replicas = 3, Partitions = 1, Replication = GrainReplication.Log)]
+#else
     [Grain(Replicas = 3, Partitions = 1)]
+#endif
     public interface ISmokeCounter : IServiceUnit
     {
         ValueTask Add([GrainKey] long id, int n);
@@ -127,6 +164,10 @@ namespace LiteSpeedLink.Grains.AotSmoke
         [Durable] long Get([GrainKey] long id);
 
         [Durable] ValueTask Fail([GrainKey] long id);
+
+        [Durable] ValueTask Emit([GrainKey] long id, long value);
+
+        [Durable] IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id);
     }
 
     [MemoryPackable]
@@ -135,7 +176,7 @@ namespace LiteSpeedLink.Grains.AotSmoke
         public long Value { get; set; }
     }
 
-    public sealed class SmokeCounter : Grain<SmokeCounterState>, ISmokeCounter
+    public sealed class SmokeCounter : Grain<SmokeCounterState, long>, ISmokeCounter
     {
         public ValueTask Add(long id, int n)
         {
@@ -152,6 +193,14 @@ namespace LiteSpeedLink.Grains.AotSmoke
             State.Value += 100;
             throw new InvalidOperationException("fail " + id);
         }
+
+        public ValueTask Emit(long id, long value)
+        {
+            Publish(value);
+            return default;
+        }
+
+        public IAsyncEnumerable<GrainEvent<long>> Watch(long id) => Subscription();
     }
 
     [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true), ServiceProvider(exportTransients: true), Transient<ISmokeCounter, SmokeCounter>]

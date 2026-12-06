@@ -35,6 +35,19 @@ public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = de
     /// <summary>TCP keepalive de cada (re)conexion (ver <see cref="TcpKeepAlive"/>); null (por defecto): el del SO, desactivado.</summary>
     public TcpKeepAlive? KeepAlive { get; init; }
 
+    /// <summary>
+    /// Un connect rechazado (puerto sin listener) falla en el acto tambien en Windows, que si no reintenta el SYN ~2 s tras el RST (Linux ya
+    /// falla en el acto). Sin retransmisiones de SYN: un SYN perdido no se reintenta dentro de este connect (la primera retransmision iria
+    /// al RTO inicial de Windows, 1 s), asi que es para plazos de connect cortos con reintento propio, como los enlaces entre hosts de
+    /// grains (250 ms por defecto: el connect ya vencia antes de esa retransmision). false por defecto.
+    /// </summary>
+    public bool FailFastOnRefused { get; init; }
+
+    // SIO_TCP_INITIAL_RTO con TCP_INITIAL_RTO_PARAMETERS { Rtt = TCP_INITIAL_RTO_UNSPECIFIED_RTT, MaxSynRetransmissions =
+    // TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS }.
+    private const int SioTcpInitialRto = unchecked((int)0x98000011);
+    private static readonly byte[] s_noSynRetransmissions = [0xFF, 0xFF, 0xFE, 0x00];
+
     private protected override async Task<(Stream, string)> OpenAsync(CancellationToken token)
     {
         var client = new TcpClient { NoDelay = true };
@@ -44,6 +57,7 @@ public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = de
         try
         {
             if (KeepAlive is { } keepAlive) keepAlive.Apply(client.Client);
+            if (FailFastOnRefused && OperatingSystem.IsWindows()) client.Client.IOControl(SioTcpInitialRto, s_noSynRetransmissions, null);
 
             switch (endpoint)
             {

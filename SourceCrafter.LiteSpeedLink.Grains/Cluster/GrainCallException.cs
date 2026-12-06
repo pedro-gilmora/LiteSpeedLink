@@ -15,3 +15,9 @@ public sealed class GrainResultExpiredException : Exception
     {
     }
 }
+
+/// <summary>La ventana replicada ya no cubre los eventos necesarios para reanudar.</summary>
+public sealed class GrainStreamLostException() : Exception("The grain event window no longer covers the subscription cursor.");
+
+/// <summary>El buffer local de la suscripcion se lleno; se puede reanudar desde el ultimo evento entregado.</summary>
+public sealed class GrainStreamBufferOverflowException(Exception innerException) : IOException("The grain subscription buffer was exceeded.", innerException);

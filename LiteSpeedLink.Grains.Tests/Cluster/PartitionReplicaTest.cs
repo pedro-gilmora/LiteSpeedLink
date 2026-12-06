@@ -63,6 +63,63 @@ public class PartitionReplicaTest
         items[2].Position.Index.Should().BeGreaterThan(items[1].Position.Index);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InitialFrontierResumesWithoutReplayingHistory(bool committedOnly)
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Publishing(1));
+        using GrainSubscription initial = await Subscribe(cluster, leader, committedOnly: committedOnly);
+        initial.Start.Should().NotBeNull();
+
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, Publishing(2));
+        using GrainSubscription resumed = await cluster[leader].SubscribeAsync(5, null, initial.StartCommitted, committedOnly, initial.Start).WaitAsync(Wait);
+        resumed.Refusal.Status.Should().Be(CallStatus.Ok);
+        StreamItem next = await Next(resumed);
+        (next.Kind, next.Data.Span[0]).Should().Be((StreamItemKind.Event, (byte)2));
+    }
+
+    [Fact]
+    public async Task InitialFrontierSurvivesReplacementOfAnUnseenTentativeSuffix()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Publishing(1));
+        cluster.Cut(leader);
+        (await cluster[leader].InvokeAsync(new CallRequest<long>(1, 5, 2, 1, false), Publishing(2), default, default)).Status.Should().Be(CallStatus.Ok);
+        using GrainSubscription initial = await Subscribe(cluster, leader);
+        initial.Start.Should().NotBeNull();
+
+        Eventually(() => cluster.Leader() is int id && id != 0 && id != leader);
+        await cluster.InvokeOnLeaderAsync(2, 5, 1, durable: true, Publishing(3));
+        using GrainSubscription resumed = await cluster[cluster.Leader()].SubscribeAsync(5, null, initial.StartCommitted, false, initial.Start).WaitAsync(Wait);
+        resumed.Refusal.Status.Should().Be(CallStatus.Ok);
+        StreamItem next = await Next(resumed);
+        next.Kind.Should().Be(StreamItemKind.Event);
+        next.Data.Span[0].Should().Be(3);
+        cluster.Mend(leader);
+    }
+
+    [Fact]
+    public async Task CommittedResumeAfterCompactionDoesNotRewind()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions
+        {
+            EventWindow = 1, SnapshotEveryEntries = 1, SnapshotMinBytes = 0, AsyncSnapshotMinBytes = int.MaxValue,
+        });
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription initial = await Subscribe(cluster, leader, committedOnly: true);
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, Publishing(1));
+        StreamItem first = await Next(initial);
+        await cluster.InvokeOnLeaderAsync(1, 5, 3, durable: true, Publishing(2));
+        for (long seq = 4; seq <= 30; seq++) await cluster.InvokeOnLeaderAsync(1, 5, seq, durable: true, Increment);
+
+        using GrainSubscription resumed = await Subscribe(cluster, leader, first.Position, first.Committed, committedOnly: true);
+        StreamItem next = await Next(resumed);
+        next.Kind.Should().Be(StreamItemKind.Event);
+        next.Data.Span[0].Should().Be(2);
+    }
+
     // Un suscriptor tentativo recibe el evento al proponerse (su commit aun no llega); uno [Durable] solo una vez aplicado.
     [Fact]
     public async Task CommittedOnlySubscriberSeesEventsAfterCommit()
@@ -106,6 +163,24 @@ public class PartitionReplicaTest
         cluster.Mend(leader);
     }
 
+    [Fact]
+    public async Task ResumeBeyondNewLeaderLogRewindsToCommittedEvent()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription live = await Subscribe(cluster, leader);
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, Publishing(1));
+        StreamItem committed = await Next(live);
+
+        using GrainSubscription resumed = await Subscribe(cluster, leader,
+            new GrainPosition(committed.Position.Term, committed.Position.Index + 100, 0), committed.Position.Index);
+        StreamItem rewind = await Next(resumed);
+        rewind.Kind.Should().Be(StreamItemKind.Rewind);
+        rewind.Position.Should().Be(committed.Position);
+        await cluster.InvokeOnLeaderAsync(1, 5, 3, durable: true, Publishing(2));
+        (await Next(resumed)).Data.Span[0].Should().Be(2);
+    }
+
     // Ventana de 2: reanudar desde el principio, o antes del ultimo tirado, es Lost (nunca un hueco callado); despues de el, sigue.
     [Fact]
     public async Task ResumeOutsideTheWindowIsLost()
@@ -147,6 +222,26 @@ public class PartitionReplicaTest
     }
 
     [Fact]
+    public async Task ReplayOverflowResumesWithoutLosingEvents()
+    {
+        await using var cluster = new ReplicaTestCluster(new PartitionOptions { SubscriberBuffer = 2 });
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, Increment);
+        using GrainSubscription live = await Subscribe(cluster, leader);
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, Publishing(1));
+        StreamItem first = await Next(live);
+        for (byte e = 2; e <= 6; e++) await cluster.InvokeOnLeaderAsync(1, 5, e + 1, durable: true, Publishing(e));
+
+        using GrainSubscription replay = await Subscribe(cluster, leader, first.Position, first.Committed);
+        StreamItem second = await Next(replay), third = await Next(replay), overflow = await Next(replay);
+        (second.Data.Span[0], third.Data.Span[0], overflow.Kind).Should().Be(((byte)2, (byte)3, StreamItemKind.Overflow));
+        using GrainSubscription resumed = await Subscribe(cluster, leader, third.Position, third.Committed);
+        StreamItem fourth = await Next(resumed), fifth = await Next(resumed), overflowAgain = await Next(resumed);
+        (fourth.Data.Span[0], fifth.Data.Span[0], overflowAgain.Kind).Should().Be(((byte)4, (byte)5, StreamItemKind.Overflow));
+        using GrainSubscription last = await Subscribe(cluster, leader, fifth.Position, fifth.Committed);
+        (await Next(last)).Data.Span[0].Should().Be(6);
+    }
+
+    [Fact]
     public async Task LeadershipLossEndsSubscriptions()
     {
         await using var cluster = new ReplicaTestCluster();
@@ -158,6 +253,44 @@ public class PartitionReplicaTest
         end.Kind.Should().Be(StreamItemKind.NotLeader);
         end.LeaderHint.Should().NotBe(leader);
         (await subscription.Items.WaitToReadAsync().AsTask().WaitAsync(Wait)).Should().BeFalse();
+    }
+
+    // P3e (spec 6.1): una unidad Log graba cada llamada (op, reloj, args) y ningun lote serializa estado; cada replica lo materializa al
+    // leerlo reaplicando el handler de la operacion, tambien un lider nuevo que sigue tras perder el anterior. Clock y Random son los mismos
+    // en el lider y en la reaplicacion.
+    [Fact]
+    public async Task LogUnitReplaysCallsOnEveryReplicaAndAcrossFailover()
+    {
+        const int Add = 7;
+        GrainHandler<long, CounterState> add = (call, args, token) =>
+        {
+            call.State.Value = call.State.Value * 31 + args.Span[0] + call.Clock % 1000 + call.Random.Next(100);
+            call.State.Shadow = call.State.Value;
+            return ValueTask.FromResult<ReadOnlyMemory<byte>>(default);
+        };
+        int divergences = 0;
+        LogReplayer<long> replayer = LogReplay<long, CounterState, CounterCodec>.Create(op => op == Add ? add : null, () => Interlocked.Increment(ref divergences));
+        await using var cluster = new ReplicaTestCluster(replayer: replayer);
+
+        CounterCodec.Reset();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, 5, 1, durable: true, add, args: new byte[] { 2 }, op: Add);
+        await cluster.InvokeOnLeaderAsync(1, 5, 2, durable: true, add, args: new byte[] { 3 }, op: Add);
+        CounterCodec.Writes.Should().Be(0, "a Log unit serializes no state per batch");
+
+        long[] values = [];
+        Eventually(() => (values = cluster.Replicas.Select(r => r.ReadStateAsync(s => s.TryGetState(5, out ReadOnlyMemory<byte> v) ? CounterCodec.Read(v.Span).Value : -1).GetAwaiter().GetResult()).ToArray())
+            .All(v => v != -1 && v == values[0]));
+
+        cluster.Cut(leader);
+        Eventually(() => cluster.Leader() is int id && id != 0 && id != leader);
+        await cluster.InvokeOnLeaderAsync(1, 5, 3, durable: true, add, args: new byte[] { 4 }, op: Add);
+        cluster.Mend(leader);
+        long[] after = [];
+        Eventually(() => (after = cluster.Replicas.Select(r => r.ReadStateAsync(s => s.TryGetState(5, out ReadOnlyMemory<byte> v) ? CounterCodec.Read(v.Span).Value : -1).GetAwaiter().GetResult()).ToArray())
+            .Distinct().Count() == 1);
+        after[0].Should().NotBe(values[0]);
+        divergences.Should().Be(0);
+        cluster.Faults.Should().Be(0);
     }
 
     // [ReadOnly] (spec 6.12): una lectura linealizable solo la sirve el lider con lease y solo con lo comprometido, nunca con un [Durable]
@@ -492,6 +625,32 @@ public class PartitionReplicaTest
             return reply.Status == CallStatus.Electing && reply.RetryAfterMs == Raft.ElectionTimeoutMinMs && cluster.Faults == 1;
         });
         cluster.Faults.Should().Be(1);
+    }
+
+    // Clave nula de un cliente (MemoryPack lee una longitud -1 como null): se rechaza en la entrada, antes del executor. Dentro, el
+    // diccionario de la particion lanzaria y la replica caeria; repetirlo dejaba la particion muerta en el host (tope de reconstrucciones).
+    [Fact]
+    public async Task NullKeyIsRejectedBeforeTheExecutor()
+    {
+        await using var cluster = new ReplicaTestCluster<string, NullableStringCodec>();
+        GrainHandler<string, CounterState> increment = (call, _, _) =>
+        {
+            call.State.Value++;
+            call.State.Shadow = call.State.Value;
+            return default;
+        };
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(1, "k", 1, durable: false, increment);
+        PartitionReplica<string, NullableStringCodec, CounterState, CounterCodec> replica = cluster[leader];
+
+        FluentActions.Invoking(() => replica.InvokeAsync(new CallRequest<string>(2, null!, 1, 0, false), increment, default, default))
+            .Should().Throw<ArgumentNullException>();
+        Action read = () => replica.ReadAsync(null!, 0);
+        read.Should().Throw<ArgumentNullException>();
+        Action subscribe = () => replica.SubscribeAsync(null!, null, 0, false);
+        subscribe.Should().Throw<ArgumentNullException>();
+
+        (await cluster.InvokeOnLeaderAsync(1, "k", 2, durable: true, increment)).Reply.Status.Should().Be(CallStatus.Ok);
+        cluster.Faults.Should().Be(0);
     }
 
     [Fact]

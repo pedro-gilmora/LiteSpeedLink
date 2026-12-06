@@ -17,4 +17,8 @@ public interface IGrainConnector<TKey>
     /// contrato de fallo y token que <see cref="CallAsync"/>.
     /// </summary>
     ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token);
+
+    /// <summary>Tramas de admision y eventos de una suscripcion; la enumeracion es cancelable.</summary>
+    IAsyncEnumerable<ReadOnlyMemory<byte>> SubscribeAsync(int hostIndex, TKey key, int op, GrainPosition? after,
+        long committedSeen, GrainPosition? start, CancellationToken token) => throw new NotSupportedException("This connector does not support subscriptions.");
 }

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
@@ -121,7 +122,37 @@ public readonly struct ThrowingKeyCodec : IKeyCodec<ThrowingKey>
     public static ThrowingKey Read(ref ReadOnlySpan<byte> source) => new(LongCodec.Read(ref source));
 }
 
-public sealed class ReplicaTestCluster(PartitionOptions? options = null) : ReplicaTestCluster<long, LongCodec>(options);
+// Clave string como la escribe MemoryPack: longitud -1 = null (lo que un cliente puede enviar en el hueco de la clave).
+public readonly struct NullableStringCodec : IKeyCodec<string>
+{
+    public static void Write(IBufferWriter<byte> writer, string key)
+    {
+        if (key is null)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(4), -1);
+            writer.Advance(4);
+            return;
+        }
+
+        int length = Encoding.UTF8.GetByteCount(key);
+        Span<byte> span = writer.GetSpan(4 + length);
+        BinaryPrimitives.WriteInt32LittleEndian(span, length);
+        Encoding.UTF8.GetBytes(key, span[4..]);
+        writer.Advance(4 + length);
+    }
+
+    public static string Read(ref ReadOnlySpan<byte> source)
+    {
+        int length = BinaryPrimitives.ReadInt32LittleEndian(source);
+        source = source[4..];
+        if (length < 0) return null!;
+        string key = Encoding.UTF8.GetString(source[..length]);
+        source = source[length..];
+        return key;
+    }
+}
+
+public sealed class ReplicaTestCluster(PartitionOptions? options = null, LogReplayer<long>? replayer = null) : ReplicaTestCluster<long, LongCodec>(options, replayer);
 
 // Tres replicas de una particion cableadas en memoria: el outbox entrega directo a la cola de la replica destino y un timer de
 // TickIntervalMs hace Tick a todas. Cut(id) aisla un nodo en ambos sentidos.
@@ -137,7 +168,7 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
     readonly Timer _ticker;
     int _faults;
 
-    public ReplicaTestCluster(PartitionOptions? options = null)
+    public ReplicaTestCluster(PartitionOptions? options = null, LogReplayer<TKey>? replayer = null)
     {
         Stores = new MemoryRaftStateStore[Voters.Length];
         Replicas = new PartitionReplica<TKey, TCodec, CounterState, CounterCodec>[Voters.Length];
@@ -145,7 +176,7 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
         {
             Stores[i] = new MemoryRaftStateStore();
             Replicas[i] = new(Unit, Partition, i + 1, Voters, ClusterTestKit.Raft, options ?? new PartitionOptions(), Stores[i], new Outbox(this, i + 1),
-                publishesEvents: true);
+                publishesEvents: true, replayer: replayer);
             Replicas[i].Faulted += _ => Interlocked.Increment(ref _faults);
         }
 
@@ -200,7 +231,7 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
 
     /// <summary>Reintenta en el lider hasta una respuesta final (Ok, Failed o Expired), con plazo.</summary>
     public async Task<(int Id, GrainReply Reply)> InvokeOnLeaderAsync(
-        ulong client, TKey key, long seq, bool durable, GrainHandler<TKey, CounterState> handler, int timeoutMs = 10_000)
+        ulong client, TKey key, long seq, bool durable, GrainHandler<TKey, CounterState> handler, int timeoutMs = 10_000, ReadOnlyMemory<byte> args = default, int op = 0)
     {
         long deadline = Environment.TickCount64 + ClusterTime.Ms(timeoutMs);
         int probe = 0;
@@ -212,7 +243,7 @@ public class ReplicaTestCluster<TKey, TCodec> : IAsyncDisposable
                 id = probe++ % Replicas.Length + 1;
             }
 
-            GrainReply reply = await this[id].InvokeAsync(new CallRequest<TKey>(client, key, seq, seq - 1, durable), handler, default, default);
+            GrainReply reply = await this[id].InvokeAsync(new CallRequest<TKey>(client, key, seq, seq - 1, durable), handler, args, default, op);
             if (reply.Status is CallStatus.Ok or CallStatus.Failed or CallStatus.Expired)
             {
                 return (id, reply);

@@ -117,6 +117,17 @@ public class GeneratorTest
         Assert.DoesNotContain("__grains_", r.Host);
     }
 
+    // Una unidad [Grain] sin operaciones no tiene clave que enrutar: no genera tabla (antes salia "GrainTable<, ...>", un error de
+    // compilacion dentro del codigo generado).
+    [Fact]
+    public void GrainWithoutOperationsCompiles()
+    {
+        var r = Run(Source(contract: "", impl: ""));
+
+        NoErrors(r);
+        Assert.DoesNotContain("GrainTable<,", r.Host);
+    }
+
     static void Rejected(string source, string id)
     {
         var r = Run(source);
@@ -365,6 +376,8 @@ public class GeneratorTest
         Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
         Assert.Contains("__node.AddUnit<long, __grains_Counter_Key, global::Probe.CounterState, __grains_Counter_State>(", node);
         Assert.Contains("new() { Partitions = 16, Replicas = 3, Durability = global::SourceCrafter.LiteSpeedLink.GrainDurability.LocalLog }, new() { DedupRetentionMs = 600000 }", node);
+        // P4d: restauracion (solo si el setup la pide) y subida, entre las unidades y el arranque.
+        Assert.Matches(@"(?s)AddUnit<.*if \(__setup\.RestoreSnapshots\) await __node\.RestoreSnapshotsAsync\(__snapshots\).*__node\.ExportSnapshotsTo\(__snapshots, .*__node\.StartAsync\(token\)", node);
         // (id de operacion de LSL, handler, [Durable]); las constantes de id las escribe WriteMembers en el host.
         Assert.Contains("new(__grains_Counter_Add_0_Id, __grains_Counter_Add_0, false),", node);
         Assert.Contains("new(__grains_Counter_AddAndGet_1_Id, __grains_Counter_AddAndGet_1, true),", node);
@@ -594,6 +607,72 @@ public class GeneratorTest
         "LSLGR010");
 
     [Fact]
+    public void ReplicatedEventStreamGeneratesClientAndHost()
+    {
+        var r = RunReplicated(Replicated(
+            stateType: "CounterState, long",
+            contract: """
+                ValueTask Add([GrainKey] long id, int n);
+                [Durable] IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id, CancellationToken token);
+                """,
+            impl: """
+                public ValueTask Add(long id, int n) { Publish(n); return default; }
+                public IAsyncEnumerable<GrainEvent<long>> Watch(long id, CancellationToken token) => Subscription();
+                """));
+        NoErrors(r);
+        Assert.Contains("Stream: true", Generated(r, "Host.grains"));
+        Assert.Contains("GrainStreamCallSite.Of<", string.Concat(r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal)).Select(s => s.Value)));
+    }
+
+    [Fact]
+    public void ReplicatedEventStreamWithoutTokenGeneratesClientAndHost()
+    {
+        var r = RunReplicated(Replicated(
+            stateType: "CounterState, long",
+            contract: "IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id);",
+            impl: "public IAsyncEnumerable<GrainEvent<long>> Watch(long id) => Subscription();"));
+        NoErrors(r);
+        Assert.Contains("Stream: true", Generated(r, "Host.grains"));
+        Assert.Contains("GrainStreamCallSite.Of<", string.Concat(r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal)).Select(s => s.Value)));
+    }
+
+    [Fact]
+    public void StreamEventMustMatchHostGrainEvent()
+    {
+        RejectedReplicated(Replicated(
+            stateType: "CounterState, int",
+            contract: "IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id);",
+            impl: "public IAsyncEnumerable<GrainEvent<long>> Watch(long id) => throw new System.NotSupportedException();"),
+            "LSLGR010", contract: false);
+    }
+
+    [Fact]
+    public void StreamCannotHaveExtraArguments()
+    {
+        RejectedReplicated(Replicated(
+            stateType: "CounterState, long",
+            contract: "IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id, int filter);",
+            impl: "public IAsyncEnumerable<GrainEvent<long>> Watch(long id, int filter) => Subscription();"),
+            "LSLGR031");
+    }
+
+    [Fact]
+    public void StreamsOfTheSameGrainMustShareEventType()
+    {
+        RejectedReplicated(Replicated(
+            stateType: "CounterState, long",
+            contract: """
+                IAsyncEnumerable<GrainEvent<long>> Watch([GrainKey] long id);
+                IAsyncEnumerable<GrainEvent<int>> Other([GrainKey] long id);
+                """,
+            impl: """
+                public IAsyncEnumerable<GrainEvent<long>> Watch(long id) => Subscription();
+                public IAsyncEnumerable<GrainEvent<int>> Other(long id) => throw new System.NotSupportedException();
+                """),
+            "LSLGR010");
+    }
+
+    [Fact]
     public void MissingGrainStateReportsLSLGR011() => RejectedReplicated(Replicated(withState: false), "LSLGR011", contract: false);
 
     // Una union de eventos con un caso valor (spec 6.9): cada Publish lo encajonaria; aviso informativo, sin bloquear. Union escrita a mano
@@ -688,6 +767,70 @@ public class GeneratorTest
         Assert.Contains($"Durability = global::SourceCrafter.LiteSpeedLink.GrainDurability.{expected} }}", string.Concat(r.Sources.Values));
     }
 
+    // P3e (spec 6.1, 6.11): Replication = Log va en las opciones de la unidad y el grain ve el Clock y el Random de la llamada.
+    const string LogGrain = "[Grain(Replicas = 3, Partitions = 16, Replication = GrainReplication.Log)]";
+
+    [Fact]
+    public void LogReplicationIsEmittedAndGrainsSeeTheCall()
+    {
+        var r = RunReplicated(Replicated(grain: LogGrain, impl: """
+            public ValueTask Add(long id, int n) { State.Value += n + Clock + Random.Next(3); return default; }
+            public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+            public long Get(long id) => State.Value;
+            """));
+        NoErrors(r);
+        string all = string.Concat(r.Sources.Values);
+        Assert.Contains("Replication = global::SourceCrafter.LiteSpeedLink.GrainReplication.Log", all);
+        Assert.Contains("__state.Context = __call;", all);
+        Assert.False(r.HasDiagnostic("LSLGR033"), string.Join("\n", r.All));
+        Assert.DoesNotContain("GrainReplication", string.Concat(RunReplicated(Replicated()).Sources.Values));
+    }
+
+    // Aviso sintactico (la unidad se genera): cada llamada no determinista comun una vez por operacion, solo en unidades Log.
+    [Fact]
+    public void NonDeterministicCallsInALogGrainReportLSLGR033()
+    {
+        const string impl = """
+            public ValueTask Add(long id, int n)
+            {
+                State.Value += System.DateTime.UtcNow.Ticks + new System.Random().Next() + System.Random.Shared.Next() + System.Guid.NewGuid().GetHashCode()
+                    + System.Diagnostics.Stopwatch.GetTimestamp() + System.DateTime.UtcNow.Ticks;
+                return default;
+            }
+            public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+            public long Get(long id) => State.Value;
+            """;
+        var r = RunReplicated(Replicated(grain: LogGrain, impl: impl));
+        NoErrors(r);
+        string[] found = [.. r.All.Where(d => d.Id == "LSLGR033").Select(d => d.GetMessage())];
+        Assert.Equal(5, found.Length);
+        foreach (string what in new[] { "System.DateTime.UtcNow", "new Random()", "System.Random.Shared", "System.Guid.NewGuid", "System.Diagnostics.Stopwatch.GetTimestamp" })
+            Assert.Contains(found, m => m.Contains($"'{what}'", StringComparison.Ordinal));
+        Assert.False(RunReplicated(Replicated(impl: impl)).HasDiagnostic("LSLGR033"), "State units may use the machine's clock");
+    }
+
+    [Fact]
+    public void AsyncOperationOfALogGrainReportsLSLGR034() =>
+        RejectedReplicated(Replicated(grain: LogGrain, impl: """
+            public async ValueTask Add(long id, int n) { await System.Threading.Tasks.Task.Yield(); State.Value += n; }
+            public ValueTask<long> AddAndGet(long id, int n) => new(State.Value += n);
+            public long Get(long id) => State.Value;
+            """), "LSLGR034", contract: false);
+
+    [Fact]
+    public void LogOnANonReplicatedUnitReportsLSLGR035() =>
+        Assert.True(RunReplicated(Replicated(grain: "[Grain(Replicas = 1, Replication = GrainReplication.Log)]")).HasDiagnostic("LSLGR035"));
+
+    // P4c: MaxReplicas va a las opciones de la unidad en el host; par, menor que Replicas o en una unidad no replicada es LSLGR036.
+    [Fact]
+    public void MaxReplicasReachesTheHostOrReportsLSLGR036()
+    {
+        var r = RunReplicated(Replicated(grain: "[Grain(Replicas = 3, MaxReplicas = 5)]"));
+        NoErrors(r);
+        Assert.Contains("Replicas = 3, MaxReplicas = 5,", string.Concat(r.Sources.Values));
+        foreach (string bad in new[] { "[Grain(Replicas = 3, MaxReplicas = 4)]", "[Grain(Replicas = 5, MaxReplicas = 3)]", "[Grain(Replicas = 1, MaxReplicas = 3)]" })
+            Assert.True(RunReplicated(Replicated(grain: bad)).HasDiagnostic("LSLGR036"), bad);
+    }
     [Fact]
     public void ExplicitIdIsTheUnitIdOnHostAndClient()
     {

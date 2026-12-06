@@ -49,6 +49,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     private CompletionBatch? _batch, _spareBatch;
     // Aviso de conexion perdida (StreamConnection.ConnectionLost): solo al acabar el bucle de lectura, sin coste por llamada.
     private readonly Action<Exception>? _lost;
+    private readonly int _maxStreamBufferBytes;
     private volatile bool _disposing;
 
     // Tope de reintentos por llamada: cada uno exige una trama de cierre (130 s de ociosidad) o una conexion caida antes de enviar.
@@ -63,9 +64,10 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 
     public MultiplexedChannel(PipeReader reader, PipeWriter writer, string remote, bool coalesce = false, Func<long, int>? maxMessageSize = null,
         Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.PerRead,
-        Action<Exception>? lost = null)
+        Action<Exception>? lost = null, int maxStreamBufferBytes = 0)
     {
         _lost = lost;
+        _maxStreamBufferBytes = maxStreamBufferBytes;
         _coalesce = coalesce;
         _reader = reader;
         _writer = writer;
@@ -234,24 +236,38 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         private int _armed;
         private bool _waiting;
         private Exception? _error;
+        private long _bufferedBytes;
 
         public void Arm(int id)
         {
             lock (_items) _armed = id;
         }
 
-        public bool TryWrite(int id, Response response)
+        public bool TryWrite(int id, Response response, int maxBytes, out bool overflow)
         {
+            bool delivered, wake;
             lock (_items)
             {
+                overflow = false;
                 if (_armed != id || _error is not null) return false;
-                _items.Enqueue(response);
-                if (!_waiting) return true;
+                long cost = response.Body.Length + 32L;
+                delivered = maxBytes == 0 || _bufferedBytes + cost <= maxBytes;
+                if (delivered)
+                {
+                    _items.Enqueue(response);
+                    _bufferedBytes += cost;
+                }
+                else
+                {
+                    _error = new StreamBufferOverflowException();
+                    overflow = true;
+                }
+                wake = _waiting;
                 _waiting = false;
             }
 
-            _core.SetResult(true);
-            return true;
+            if (wake) _core.SetResult(delivered);
+            return delivered;
         }
 
         public void TryFail(int id, Exception ex)
@@ -276,7 +292,11 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         {
             lock (_items)
             {
-                if (_items.TryDequeue(out response)) return true;
+                if (_items.TryDequeue(out response))
+                {
+                    _bufferedBytes -= response.Body.Length + 32L;
+                    return true;
+                }
                 if (_error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
                 _core.Reset();
                 _waiting = true;
@@ -286,7 +306,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 
         public ValueTask<bool> WaitAsync() => new(this, _core.Version);
 
-        public void Disarm()
+        public void Disarm(bool trim)
         {
             lock (_items)
             {
@@ -294,6 +314,8 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
                 _waiting = false;
                 _error = null;
                 while (_items.TryDequeue(out var left)) left.Dispose();
+                _bufferedBytes = 0;
+                if (trim) _items.TrimExcess();
             }
         }
 
@@ -429,7 +451,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
             _sink = null;
             _cancel.Dispose();
             channel.Unregister(_id, sink);
-            sink.Disarm();
+            sink.Disarm(channel._maxStreamBufferBytes != 0);
             channel._streams.Add(sink);
         }
 
@@ -501,7 +523,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
                 // Abandonado antes del final (break, cancelacion, fallo local): el productor del host para.
                 if (!_ended) channel.CancelStream(_id);
                 channel.Unregister(_id, sink);
-                sink.Disarm();
+                sink.Disarm(channel._maxStreamBufferBytes != 0);
                 channel._streams.Add(sink);
             }
 
@@ -817,9 +839,10 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
     private void Deliver(int id, Response response)
     {
         // Una respuesta sin destinatario pertenece a una llamada ya cancelada.
+        bool overflow = false;
         bool delivered = Volatile.Read(ref _pending[id & SlotMask]) switch
         {
-            StreamSink stream => stream.TryWrite(id, response),
+            StreamSink stream => stream.TryWrite(id, response, _maxStreamBufferBytes, out overflow),
             UnarySink sink => _continuations switch
             {
                 ClientContinuations.PerRead => sink.TryClaim(id) && AddToBatch(sink, response),
@@ -830,6 +853,7 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         };
 
         if (!delivered) response.Dispose();
+        if (overflow) CancelStream(id);
     }
 
     private bool AddToBatch(UnarySink sink, Response response)

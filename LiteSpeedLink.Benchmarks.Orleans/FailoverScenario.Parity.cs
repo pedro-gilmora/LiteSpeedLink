@@ -177,7 +177,7 @@ public static partial class FailoverScenario
         }
     }
 
-    static string? Ask(Process child, string question)
+    internal static string? Ask(Process child, string question)
     {
         child.StandardInput.WriteLine(question);
         child.StandardInput.Flush();
@@ -197,7 +197,72 @@ public static partial class FailoverScenario
         var listener = ReplicatedBenchHost.Start(0);
         ReplicatedBenchHost host = ReplicatedBenchHost.Last ?? throw new InvalidOperationException("The host did not start.");
         Console.WriteLine($"READY {((System.Net.IPEndPoint)listener.LocalEndpoint).Port}");
+        using var gc = new GcWatch();
         while (await Console.In.ReadLineAsync() is { } line)
             if (line == "led") Console.WriteLine(host.GrainsNode?.LedPartitions ?? -1);
+            else if (line == "gc") Console.WriteLine(gc.TakeReport());
+            else if (line == "full")
+            {
+                // Memoria viva tras un GC completo: lo que sobrevive entre filas (una fuga crece de fila en fila).
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Console.WriteLine($"live {GC.GetTotalMemory(forceFullCollection: true) / 1024} KB");
+            }
     }
+}
+
+/// <summary>
+/// GCs del proceso desde el ultimo <see cref="TakeReport"/>: colecciones por generacion, pausa total (exacta) y maxima, y KB promovidos por GC
+/// (muestreados cada ~1 ms: dos GCs en la misma muestra cuentan como una para el maximo y lo promovido).
+/// </summary>
+public sealed class GcWatch : IDisposable
+{
+    readonly Thread _poller;
+    volatile bool _stopped;
+    readonly Lock _lock = new();
+    long _lastIndex = GC.GetGCMemoryInfo(GCKind.Any).Index, _promoted, _sampled;
+    double _maxPause;
+    int _gen0 = GC.CollectionCount(0), _gen1 = GC.CollectionCount(1), _gen2 = GC.CollectionCount(2);
+    TimeSpan _paused = GC.GetTotalPauseDuration();
+
+    public GcWatch()
+    {
+        _poller = new Thread(Poll) { IsBackground = true, Name = "gc-watch" };
+        _poller.Start();
+    }
+
+    void Poll()
+    {
+        while (!_stopped)
+        {
+            GCMemoryInfo info = GC.GetGCMemoryInfo(GCKind.Any);
+            lock (_lock)
+            {
+                if (info.Index != _lastIndex)
+                {
+                    _lastIndex = info.Index;
+                    _sampled++;
+                    _promoted += info.PromotedBytes;
+                    _maxPause = Math.Max(_maxPause, info.PauseDurations[0].TotalMilliseconds);
+                }
+            }
+
+            Thread.Sleep(1);
+        }
+    }
+
+    public string TakeReport()
+    {
+        lock (_lock)
+        {
+            int gen0 = GC.CollectionCount(0), gen1 = GC.CollectionCount(1), gen2 = GC.CollectionCount(2);
+            TimeSpan paused = GC.GetTotalPauseDuration();
+            string report = $"gc {gen0 - _gen0}/{gen1 - _gen1}/{gen2 - _gen2} pausa {(paused - _paused).TotalMilliseconds:F0} ms (max {_maxPause:F1} ms, promovido {(_sampled == 0 ? 0 : _promoted / _sampled / 1024)} KB/gc, heap {GC.GetGCMemoryInfo(GCKind.Any).HeapSizeBytes / (1024 * 1024)} MB)";
+            (_gen0, _gen1, _gen2, _paused, _maxPause, _promoted, _sampled) = (gen0, gen1, gen2, paused, 0, 0, 0);
+            return report;
+        }
+    }
+
+    public void Dispose() => _stopped = true;
 }

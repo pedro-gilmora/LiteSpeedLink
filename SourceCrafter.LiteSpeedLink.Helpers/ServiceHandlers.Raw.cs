@@ -166,11 +166,15 @@ public partial class ServiceHandlersGenerator
     private static readonly DiagnosticDescriptor CacheIgnored = new("SCLSL017", "Cache ignored",
         "'{0}': [{1}] is ignored because {2}", "LiteSpeedLink", DiagnosticSeverity.Warning, true);
 
+    private static readonly DiagnosticDescriptor DistributedCacheMissing = new("SCLSL030", "Distributed cache not registered",
+        "'{0}': [ServerCache(Distributed = true)] needs Microsoft.Extensions.Caching.Distributed.IDistributedCache registered in '{1}' (e.g. [Singleton<IDistributedCache, T>] or [Hosted<IDistributedCache>])",
+        "LiteSpeedLink", DiagnosticSeverity.Error, true);
+
     /// <summary>
     /// [ClientCache]/[ServerCache](durationMs, capacity) efectivo (lectura posicional, como <see cref="ReadRetry"/>);
     /// null si no lo lleva o no aplica, con SCLSL017: stream, sin resultado (comando), out/ref, o argumentos no positivos.
     /// </summary>
-    private static (int DurationMs, int Capacity)? GetCache(IMethodSymbol method, bool server, PartialContribution contribution)
+    private static (int DurationMs, int Capacity, bool Distributed)? GetCache(IMethodSymbol method, bool server, PartialContribution contribution)
     {
         var attrName = server ? ServerCacheAttr : ClientCacheAttr;
 
@@ -179,6 +183,7 @@ public partial class ServiceHandlersGenerator
         bool hasRet = method.ReturnType.TryGetAsyncType(out _, out var awaitedHasRet, out _) ? awaitedHasRet : !method.ReturnsVoid;
         int duration = attr.ConstructorArguments is [{ Value: int d }, ..] ? d : 0,
             capacity = attr.ConstructorArguments is [_, { Value: int c }] ? c : 0;
+        bool distributed = attr.NamedArguments.Any(n => n is { Key: "Distributed", Value.Value: true });
 
         string? why = IsStream(method.ReturnType) ? "streamed results have no single response"
             : !hasRet ? "it has no result (a command: caching would suppress its effects)"
@@ -186,7 +191,7 @@ public partial class ServiceHandlersGenerator
             : duration <= 0 || capacity <= 0 ? "durationMs and capacity must be positive"
             : null;
 
-        if (why is null) return (duration, capacity);
+        if (why is null) return (duration, capacity, distributed);
 
         contribution.ReportDiagnostic(Diagnostic.Create(CacheIgnored, attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? method.Locations.FirstOrDefault(),
             method.Name, server ? "ServerCache" : "ClientCache", why));

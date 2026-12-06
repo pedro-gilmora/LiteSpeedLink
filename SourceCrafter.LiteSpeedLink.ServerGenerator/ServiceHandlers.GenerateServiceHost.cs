@@ -283,7 +283,8 @@ public partial class ServiceHandlersGenerator
             hostCode.Blank().Line("public global::System.IServiceProvider? HostServices { get; init; }");
 
         if (hostable)
-            AppendHostedEndpoint(hostCode, container, typeName!, connectionType, isLocal, certNullability, awaitKeyword is not null);
+            AppendHostedEndpoint(hostCode, container, typeName!, connectionType, isLocal, certNullability, awaitKeyword is not null,
+                [.. aspects.Stoppers.Where(s => s.BeforeServices).Reverse().Select(s => s.Awaitable)]);
 
         // Un metodo por operacion: async (pooled) solo si algo de su camino espera (ver EndOperation).
         var pooled = PooledBuilder(true);
@@ -618,6 +619,7 @@ public partial class ServiceHandlersGenerator
                 var serverKey = serverCache is null ? null : GetCacheKey(method, keyRoots, compilation, false, contribution);
                 if (serverKey is null) serverCache = null;
                 bool typedKey = serverKey is { Explicit: true };
+                (string Cache, string KeyBytes, long Op, int DurationMs)? l2 = null;
 
                 if (serverCache is { } sc)
                 {
@@ -633,10 +635,35 @@ public partial class ServiceHandlersGenerator
 
                     EmitWriter(policyTypes, "__Res" + opSuffix,
                         [serverPost.Count > 0 ? serverPost[serverPost.Count - 1].Out : isAwaitable ? awaitedType! : method.ReturnType]);
+
+                    // L2: el IDistributedCache del contenedor; sin el, error y queda solo L1. Con [CacheKey], la clave de L2 son
+                    // los bytes de la clave tipada (misma identidad que L1); sin el, los de la peticion.
+                    if (sc.Distributed)
+                    {
+                        var l2Type = compilation.GetTypeByMetadataName("Microsoft.Extensions.Caching.Distributed.IDistributedCache");
+                        // [Hosted<IDistributedCache>] no expone miembro: el contenedor implementa IHostedProvider<T> (solo para tipos declarados).
+                        string? l2Cache = l2Type is null ? null
+                            : FindService(container, l2Type) is { } l2Service ? Resolve(l2Service, "", true)
+                            : serviceHost.GetAttributes().Any(a => a.AttributeClass is { IsGenericType: true } ac && ac.ConstructedFrom.ToDisplayString() == HostedAttr
+                                && SymbolEqualityComparer.Default.Equals(ac.TypeArguments[0], l2Type))
+                                ? "(((global::SourceCrafter.DependencyInjection.IHostedProvider<global::Microsoft.Extensions.Caching.Distributed.IDistributedCache>)this).GetHostedService() ?? throw new global::System.InvalidOperationException(\"IDistributedCache is not available in HostServices.\"))"
+                            : null;
+
+                        if (l2Cache is not null)
+                        {
+                            if (typedKey) EmitWriter(policyTypes, "__L2Key" + opSuffix, [.. serverKey!.Leaves.Select(l => l.Type)]);
+
+                            l2 = (l2Cache,
+                                typedKey ? "__L2Key" + opSuffix + "(" + string.Join(", ", serverKey!.Leaves.Select(l => l.Expr)) + ")" : "__context.Body",
+                                serviceId, sc.DurationMs);
+                        }
+                        else
+                            contribution.ReportDiagnostic(Diagnostic.Create(DistributedCacheMissing, method.Locations.FirstOrDefault(), method.Name, serviceHost.ToDisplayString()));
+                    }
                 }
 
                 // Con param processors (p.ej. autorizacion) la consulta va despues: un acierto no puede saltarselos.
-                if (serverCache != null && applyPreStages == null && !typedKey) OpenServerCache(hostCode, opSuffix, "__context.Body");
+                if (serverCache != null && applyPreStages == null && !typedKey) OpenServerCache(hostCode, opSuffix, "__context.Body", l2);
 
                 // WriteRequestRead: la sentencia que deserializa la peticion y su lector __ReqX (en todas las operaciones;
                 // vacio sin parametros en la peticion). Reemplazarla sin base quita los dos.
@@ -654,7 +681,7 @@ public partial class ServiceHandlersGenerator
 
                 applyPreStages?.Invoke();
 
-                if (serverCache != null && (applyPreStages != null || typedKey)) OpenServerCache(hostCode, opSuffix, typedKey ? serverKey!.Expr : "__context.Body");
+                if (serverCache != null && (applyPreStages != null || typedKey)) OpenServerCache(hostCode, opSuffix, typedKey ? serverKey!.Expr : "__context.Body", l2);
 
                 // WriteBeforeCall: tras ambito, lectura, processors y consulta de cache; antes del middleware y fuera del reintento.
                 // En el cuerpo del manejador siempre se puede esperar (EndOperation lo vuelve async); no cambia mwAsync.
@@ -746,7 +773,7 @@ public partial class ServiceHandlersGenerator
                     ApplyStages(hostCode, "___result", serverPost, true, provider, HostReject(connectionType > 0));
 
                 if (serverCache != null)
-                    CloseServerCache(hostCode, opSuffix, serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result");
+                    CloseServerCache(hostCode, opSuffix, serverPost.Count > 0 ? StageVar("___result", serverPost.Count - 1) : "___result", l2);
 
                 bool isStream = connectionType != 1 && returnsType && IsStream(method.ReturnType),
                     // Memory responde escribiendo en memoria compartida (sync); solo su stream async se espera.
@@ -861,7 +888,8 @@ public partial class ServiceHandlersGenerator
     /// el resto espera sus bytes). Ningun lock abarca el await del handler.
     /// </summary>
     /// Deja abierto el cuerpo del try (dos bloques), que <see cref="CloseServerCache"/> cierra junto con el case.
-    private static void OpenServerCache(CodeBuilder code, string suffix, string key)
+    /// Con <paramref name="l2"/> el lider consulta antes el segundo nivel y abre un bloque mas: el handler solo corre si falla.
+    private static void OpenServerCache(CodeBuilder code, string suffix, string key, (string Cache, string KeyBytes, long Op, int DurationMs)? l2)
     {
         code.Line("var __cache = __Cache").Append(suffix).Append(';')
             .Line("var __cacheKey = ").Append(key).Append(';')
@@ -870,18 +898,39 @@ public partial class ServiceHandlersGenerator
             .Line("if (!__cache.TryLead(__cacheKey, out var __flight))")
             .Line("__cached = await __flight.Task.WaitAsync(__token).ConfigureAwait(false);", 1)
             .Open("else try");
+
+        if (l2 is not { } d) return;
+
+        code.Line("var __l2Key = global::SourceCrafter.LiteSpeedLink.DistributedServerCache.Key(").Append(d.Op).Append(", ").Append(d.KeyBytes).Append(");")
+            .Line("var __l2 = await global::SourceCrafter.LiteSpeedLink.DistributedServerCache.GetAsync(").Append(d.Cache).Append(", __l2Key, __token).ConfigureAwait(false);")
+            .Blank()
+            .Open("if (__l2 is null)");
     }
 
     /// <summary>
     /// <c>THost.Endpoint</c> para <c>AddLiteSpeedLink</c> en cualquier <c>IHost</c>. Lo que el transporte y el TLS exigen es <c>required</c>
     /// (puerto o nombre, certificado), asi que falta en compilacion; con <c>[JsonSetting]</c> el endpoint es opcional y en ejecucion se
     /// toma de la configuracion de la app (si esta cargada) y si no del contenedor. El struct no hereda en el contenedor de DI.
+    /// <paramref name="drain"/>: los stoppers de parciales que van antes de liberar los servicios (p. ej. las llamadas de grains en curso),
+    /// en el orden en que se esperan. Con ellos, el <c>StopAsync</c> de la app los espera tras dejar de escuchar: el <c>onFinalize</c> del
+    /// servidor tambien los lanza, pero en segundo plano y sin que nadie lo espere.
     /// </summary>
-    private static void AppendHostedEndpoint(CodeBuilder code, ServiceProviderInfo container, string typeName, int connectionType, bool isLocal, string? certNullability, bool isAsync)
+    private static void AppendHostedEndpoint(CodeBuilder code, ServiceProviderInfo container, string typeName, int connectionType, bool isLocal, string? certNullability, bool isAsync,
+        IReadOnlyList<string> drain)
     {
         bool remote = connectionType is 1 or 2 or 3;
         string? settings = EndpointSettings(container, remote, out var section);
         string member = remote ? "Port" : "Name";
+        bool drains = drain.Count > 0;
+
+        if (drains)
+        {
+            code.Blank().Line("private static async global::System.Threading.Tasks.ValueTask __Drain(").Append(typeName).Append(" provider)").Open();
+
+            foreach (var stopper in drain) code.Line("await ").Append(stopper).Append(".ConfigureAwait(false);");
+
+            code.Close();
+        }
 
         code.Blank().Line("/// <summary>Endpoint de este host para <c>services.AddLiteSpeedLink(new ").Append(typeName).Append(".Endpoint { ... })</c> (paquete Hosting).</summary>")
             .Line("public readonly struct Endpoint : global::SourceCrafter.LiteSpeedLink.IHostedEndpoint<").Append(typeName).Append('>')
@@ -893,7 +942,8 @@ public partial class ServiceHandlersGenerator
 
         code.Blank().Line("public ").Append(typeName).Append(" Create(global::System.IServiceProvider services) => new() { HostServices = services };")
             .Blank().Line("public ").Append(isAsync ? "async " : null).Append("global::System.Threading.Tasks.ValueTask<global::System.IAsyncDisposable> StartAsync(").Append(typeName).Append(" host, global::System.Threading.CancellationToken token)")
-            .Line("=> ", 1).Append(isAsync ? "await " : "new(").Append(isLocal || isAsync ? null : "new global::SourceCrafter.LiteSpeedLink.LocalHost(").Append("__Start").Append(isAsync ? "Async" : null).Append("(host, ");
+            .Line("=> ", 1).Append(isAsync ? null : "new(").Append(drains ? "new global::SourceCrafter.LiteSpeedLink.DrainingHost(" : null).Append(isAsync ? "await " : null)
+            .Append(isLocal || isAsync ? null : "new global::SourceCrafter.LiteSpeedLink.LocalHost(").Append("__Start").Append(isAsync ? "Async" : null).Append("(host, ");
 
         if (settings is null) code.Append(member);
         else code.Append(member).Append(" ?? global::SourceCrafter.LiteSpeedLink.HostSettings.").Append(member).Append("(host.HostServices, \"").Append(section).Append("\") ?? host.").Append(settings).Append('.').Append(member);
@@ -905,7 +955,10 @@ public partial class ServiceHandlersGenerator
                 : ", Certificate");
 
         code.Append(", token)")
-            .Append(isAsync ? ".ConfigureAwait(false)" : isLocal ? ")" : "))").Append(';')
+            .Append(isAsync ? ".ConfigureAwait(false)" : null)
+            .Append(isLocal || isAsync ? null : ")")
+            .Append(drains ? ", () => __Drain(host))" : null)
+            .Append(isAsync ? null : ")").Append(';')
             .Close();
     }
 
@@ -924,11 +977,19 @@ public partial class ServiceHandlersGenerator
     }
 
     /// <summary>Guarda los bytes tras los return processors; fallo o rechazo no se cachean (Fail es idempotente). La respuesta la escribe WriteResponse.</summary>
-    private static void CloseServerCache(CodeBuilder code, string suffix, string result)
+    /// Con <paramref name="l2"/> los guarda tambien en el segundo nivel (esperado: otra instancia ya los ve) o toma los de su acierto.
+    private static void CloseServerCache(CodeBuilder code, string suffix, string result, (string Cache, string KeyBytes, long Op, int DurationMs)? l2)
     {
         code.TrimEnd().Blank()
-            .Line("__cached = __Res").Append(suffix).Append('(').Append(result).Append(");")
-            .Line("__cache.Complete(__cacheKey, __flight, __cached);")
+            .Line("__cached = __Res").Append(suffix).Append('(').Append(result).Append(");");
+
+        if (l2 is { } d)
+            code.Line("await global::SourceCrafter.LiteSpeedLink.DistributedServerCache.SetAsync(").Append(d.Cache).Append(", __l2Key, __cached, ").Append(d.DurationMs).Append(", __token).ConfigureAwait(false);")
+                .Close()
+                .Line("else __cached = __l2;")
+                .Blank();
+
+        code.Line("__cache.Complete(__cacheKey, __flight, __cached);")
             .Close()
             .Line("catch (global::System.Exception __cacheError)")
             .Open().Line("__cache.Fail(__cacheKey, __flight, __cacheError);").Line("throw;").Close()

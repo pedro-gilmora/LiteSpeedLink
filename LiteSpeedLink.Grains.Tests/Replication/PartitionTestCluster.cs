@@ -7,19 +7,22 @@ namespace LiteSpeedLink.Grains.Tests;
 public sealed class PartitionTestCluster
 {
     readonly IStagedStateSource<long>? _source;
+    readonly LogReplayer<long>? _replayer;
 
     // source: el mismo para todas las maquinas (solo el lider serializa, en Flush).
     public PartitionTestCluster(
-        PartitionOptions? options = null, Func<int, long>? clockOffset = null, RaftOptions? raftOptions = null, IStagedStateSource<long>? source = null)
+        PartitionOptions? options = null, Func<int, long>? clockOffset = null, RaftOptions? raftOptions = null, IStagedStateSource<long>? source = null,
+        LogReplayer<long>? replayer = null)
     {
         Options = options ?? new();
         _source = source;
+        _replayer = replayer;
         Raft = new RaftTestCluster(options: raftOptions, clockOffset: clockOffset);
         Machines = new PartitionMachine<long, LongCodec>[Raft.Nodes.Length];
         Publications = new List<Publication>[Raft.Nodes.Length];
         for (int i = 0; i < Machines.Length; i++)
         {
-            Machines[i] = new PartitionMachine<long, LongCodec>(Raft.Nodes[i], Options, source);
+            Machines[i] = new PartitionMachine<long, LongCodec>(Raft.Nodes[i], Options, source) { Replayer = replayer };
             Publications[i] = new List<Publication>();
         }
 
@@ -52,7 +55,7 @@ public sealed class PartitionTestCluster
     public PartitionMachine<long, LongCodec> Restart(int id)
     {
         Publications[id - 1] = new List<Publication>();
-        return Machines[id - 1] = new PartitionMachine<long, LongCodec>(Raft.Restart(id), Options, _source);
+        return Machines[id - 1] = new PartitionMachine<long, LongCodec>(Raft.Restart(id), Options, _source) { Replayer = _replayer };
     }
 
     // Avanza hasta que un lider (distinto de except) pasa CanServeLeaseRead.

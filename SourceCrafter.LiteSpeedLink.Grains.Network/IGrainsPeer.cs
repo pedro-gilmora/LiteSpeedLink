@@ -20,6 +20,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// Basta un certificado valido del cluster; un epoch distinto lanza (el router lo trata como perdida).</item>
 /// <item><see cref="Read"/>: lectura <c>[ReadOnly]</c> de una unidad replicada, cuerpo <c>[clave][id de op, 4 bytes LE][argumentos]</c> (sin
 /// prefijo de sesion) y respuesta de <see cref="Cluster.GrainWire"/>. Una op que no es de lectura responde Failed y no se ejecuta.</item>
+/// <item><see cref="Subscribe"/>: suscripcion a una operacion stream; el primer elemento es una respuesta de admision de
+/// <see cref="Cluster.GrainWire"/> y los siguientes son eventos o elementos terminales. La cancelacion libera la suscripcion.</item>
 /// </list>
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -33,6 +35,9 @@ public interface IGrainsPeer : IServiceUnit
 
     [MaxMessageSize(Framing.MaxMessageSize)]
     ValueTask<byte[]> Read(long epoch, int unit, byte[] body);
+
+    [MaxMessageSize(Framing.MaxMessageSize), Stream(Batch = 0)]
+    IAsyncEnumerable<ReadOnlyMemory<byte>> Subscribe(long epoch, int unit, byte[] body, CancellationToken token);
 }
 
 /// <summary>
@@ -71,9 +76,9 @@ public sealed partial class GrainsPeerLink
     internal static GrainsPeerLink Connect(string address, ClusterCredentials credentials)
     {
         (string host, int port) = GrainsAddress.Parse(address);
-        return new(new Client.TcpConnection(new DnsEndPoint(host, port), credentials.Certificate, tls: credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, check: CertificateCheck.Chain,
+        return new(new Client.TcpConnection(new DnsEndPoint(host, port), credentials.Certificate, coalesceStreams: false, tls: credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, check: CertificateCheck.Chain,
             maxMessageSize: static id => __MaxMessageSize(id), chainPolicy: credentials.Plaintext ? null : ClusterTrust.Policy(credentials.ClusterCa!),
-            connectTimeoutMs: credentials.ConnectTimeoutMs) { KeepAlive = credentials.KeepAlive });
+            connectTimeoutMs: credentials.ConnectTimeoutMs) { KeepAlive = credentials.KeepAlive, MaxStreamBufferBytes = Framing.MaxFrameSize + 32, FailFastOnRefused = true });
     }
 }
 
@@ -139,16 +144,32 @@ internal sealed class PeerEndpoint(GrainsPeerHost host) : IGrainsPeer
 
     public ValueTask<byte[]> Read(long epoch, int unit, byte[] body) => Session().Sink.OnReadAsync(epoch, unit, body);
 
+    public IAsyncEnumerable<ReadOnlyMemory<byte>> Subscribe(long epoch, int unit, byte[] body, CancellationToken token) =>
+        Session().Sink.OnSubscribe(epoch, unit, body, token);
+
     PeerSession Session() => host.Root.Session ?? throw new InvalidOperationException("GrainsPeerHost is served by GrainsNode only.");
 }
 
-// Peer: indice de topologia del certificado del par, o -1 si no es el de ningun host (un cliente).
-internal sealed record PeerSession(IPeerSink Sink, int Peer);
+// Peer: indice de topologia del certificado del par, o -1 si no es el de ningun host (un cliente). P4: sin identidad se vuelve a buscar en
+// cada uso, con la lista vigente: un host anadido que conecto antes de que este host aplicara la lista nueva se reconoce despues.
+internal sealed class PeerSession(IPeerSink sink, Func<int> identify)
+{
+    int _peer = identify();
 
-// byte[][] sin MakeGenericType (Native AOT): el formateador se registra antes de usar el contrato en cualquiera de los dos lados.
+    public IPeerSink Sink => sink;
+
+    public int Peer => _peer >= 0 ? _peer : _peer = identify();
+}
+
+// Formateadores del contrato sin MakeGenericType (Native AOT), registrados antes de usarlo en cualquiera de los dos lados.
 internal static class PeerWire
 {
-    static PeerWire() => MemoryPack.MemoryPackFormatterProvider.Register(new MemoryPack.Formatters.ArrayFormatter<byte[]>());
+    static PeerWire()
+    {
+        MemoryPack.MemoryPackFormatterProvider.Register(new MemoryPack.Formatters.ArrayFormatter<byte[]>());
+        MemoryPack.MemoryPackFormatterProvider.Register(new MemoryPack.Formatters.ValueTupleFormatter<long, int, byte[]>());
+        MemoryPack.MemoryPackFormatterProvider.Register(new MemoryPack.Formatters.ReadOnlyMemoryFormatter<byte>());
+    }
 
     internal static void Ensure()
     {
@@ -162,4 +183,6 @@ internal interface IPeerSink
     ValueTask<byte[]> OnInvokeAsync(long epoch, int unit, byte[] body);
 
     ValueTask<byte[]> OnReadAsync(long epoch, int unit, byte[] body);
+
+    IAsyncEnumerable<ReadOnlyMemory<byte>> OnSubscribe(long epoch, int unit, byte[] body, CancellationToken token);
 }

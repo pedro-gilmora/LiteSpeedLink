@@ -283,7 +283,7 @@ public class RaftReplicationTest
         // El par 2 confirma el 10 y cae sin que nadie mas lo tenga.
         Respond(2, 10, round);
         node.CommitIndex.Should().Be(1);
-        node.Compact(1, new byte[] { 1 });
+        node.Compact(1, (byte[])[.. node.SnapshotHeader(1), 1]);
         Take(node);
 
         // Reinicia vacio: rechaza el prev actual y recibe el snapshot; el append siguiente se pierde.
@@ -358,7 +358,7 @@ public class RaftReplicationTest
         RaftMessage first = electionAppend;
         if (bySnapshot)
         {
-            leader.Compact(5, new byte[] { 5 });
+            leader.Compact(5, (byte[])[.. leader.SnapshotHeader(5), 5]);
             now += 200;
             leader.Tick(now);
             first = ToPeer4();
@@ -459,7 +459,7 @@ public class RaftReplicationTest
 
         cluster.Run(1000);
         leader.AppliedIndex.Should().BeGreaterThanOrEqualTo(50);
-        leader.Compact(40, new byte[] { 40 });
+        leader.Compact(40, (byte[])[.. leader.SnapshotHeader(40), 40]);
         leader.Log.FirstIndex.Should().Be(41);
 
         cluster.Drop = m =>
@@ -494,12 +494,14 @@ public class RaftReplicationTest
         }
 
         cluster.Run(1000);
-        leader.Compact(40, snapshot ?? new byte[] { 40 });
+        leader.Compact(40, snapshot ?? [.. leader.SnapshotHeader(40), 40]);
         leader.Log.FirstIndex.Should().Be(41);
         return (leader, lagging);
     }
 
-    static readonly byte[] TenBytes = [.. Enumerable.Range(1, 10).Select(i => (byte)i)];
+    // Snapshot de 10 bytes: la cabecera de configuracion (votantes 1-3, 6 bytes) y 4 de datos, los que se instalan.
+    static readonly byte[] TenBytesBody = [1, 2, 3, 4];
+    static readonly byte[] TenBytes = [.. new RaftConfig(0, [1, 2, 3]).Encode(), .. TenBytesBody];
 
     // Trozos de 4 bytes: 0-4, 4-8, 8-10. Cada confirmacion envia el siguiente en el acto (la entrega es inmediata: todo en el mismo tick).
     [Fact]
@@ -518,7 +520,7 @@ public class RaftReplicationTest
 
         chunks.Select(c => (c.Offset, c.Size, c.Length)).Should().Equal((0L, 10L, 4), (4L, 10L, 4), (8L, 10L, 2));
         chunks.Select(c => c.At).Distinct().Should().ContainSingle();
-        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytesBody);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
         leader.MatchIndexOf(lagging.Id).Should().Be(leader.Log.LastIndex);
     }
@@ -542,7 +544,7 @@ public class RaftReplicationTest
         chunks.Select(c => c.Offset).Should().Equal(0, 4, 4, 8);
         (chunks[2].At - chunks[1].At).Should().BeInRange(
             cluster.Options.HeartbeatIntervalMs, 2 * cluster.Options.HeartbeatIntervalMs);
-        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytesBody);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
     }
 
@@ -581,7 +583,7 @@ public class RaftReplicationTest
         answers.Should().Equal(0, 4, 4, 0, 8, 10);
         var installed = cluster.Installed[follower.Id - 1].Should().ContainSingle().Subject;
         installed.LastIndex.Should().Be(lastIndex);
-        installed.Data.ToArray().Should().Equal(TenBytes);
+        installed.Data.ToArray().Should().Equal(TenBytesBody);
         follower.CommitIndex.Should().Be(lastIndex);
     }
 
@@ -621,7 +623,7 @@ public class RaftReplicationTest
 
         injected.Should().BeTrue();
         offsets.Should().Equal(0, 0, 4, 8, 8);
-        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytes);
+        cluster.Installed[lagging.Id - 1].Should().ContainSingle().Which.Data.ToArray().Should().Equal(TenBytesBody);
         lagging.CommitIndex.Should().Be(leader.CommitIndex);
     }
 
@@ -640,13 +642,13 @@ public class RaftReplicationTest
         });
 
         FirstChunk(leader.CommitIndex + 2);
-        follower.PartialSnapshotBytes.Should().Be(10);
+        follower.PartialSnapshotBytes.Should().Be(4, "the partial buffer holds what arrived, not the declared size");
         for (byte i = 0; i < 3; i++) leader.Propose(new[] { i }, cluster.Now).Should().BeTrue();
         cluster.Run(500);
         follower.PartialSnapshotBytes.Should().Be(0);
 
         FirstChunk(leader.CommitIndex + 100);
-        follower.PartialSnapshotBytes.Should().Be(10);
+        follower.PartialSnapshotBytes.Should().Be(4);
         cluster.Isolated.Add(leader.Id);
         cluster.Run(5000);
         follower.Term.Should().BeGreaterThan(leader.Term);
@@ -672,6 +674,23 @@ public class RaftReplicationTest
 
         answers.Should().Be(0);
         cluster.Installed[follower.Id - 1].Should().BeEmpty();
+    }
+
+    // El total del snapshot lo declara el par: el buffer a medias crece con lo recibido, no se reserva por adelantado. Un trozo de 4 B que
+    // declaraba 64 MB reservaba 64 MB (y una trama con un trozo asi por particion lo multiplicaba).
+    [Fact]
+    public void PartialSnapshotGrowsWithWhatArrives()
+    {
+        var cluster = new RaftTestCluster();
+        var leader = ElectLeader(cluster);
+        var follower = Follower(cluster, leader);
+        cluster.Deliver(new RaftMessage
+        {
+            Type = RaftMessageType.Snapshot, From = leader.Id, To = follower.Id, Term = leader.Term,
+            Snapshot = new RaftSnapshot(leader.CommitIndex + 10, leader.Term, new byte[] { 1, 2, 3, 4 }), Offset = 0, Size = 64L << 20,
+        });
+
+        follower.PartialSnapshotBytes.Should().BeInRange(4, 1 << 20);
     }
 
     // Sin respuesta, un trozo se repite como mucho una vez por latido (como un Append), no en cada mensaje.

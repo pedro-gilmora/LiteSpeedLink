@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace SourceCrafter.LiteSpeedLink.Replication;
 
 /// <summary>
@@ -22,7 +24,9 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         public long Watermark;
         public bool FullReplay;
         public bool RetryMarks;
+        // Entries desde Head (ListHead): descartar el prefijo cubierto es O(1) por respuesta.
         public readonly List<Entry> Buffer = new();
+        public int Head;
     }
 
     private readonly record struct Entry(CallRequest<TKey> Request, ReadOnlyMemory<byte> Payload, bool Received, bool Retry);
@@ -90,7 +94,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
                 if (IsBuffered(channel, seq))
                 {
                     channel.Buffer[Index(channel, seq)] = channel.Buffer[Index(channel, seq)] with { Received = true, Retry = false };
-                    while (channel.Received < channel.Last && channel.Buffer[(int)(channel.Received - channel.Dropped)].Received)
+                    while (channel.Received < channel.Last && channel.Buffer[Index(channel, channel.Received + 1)].Received)
                         channel.Received++;
                 }
                 break;
@@ -101,7 +105,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         int count = (int)(limit - channel.Dropped);
         if (count > 0)
         {
-            channel.Buffer.RemoveRange(0, count);
+            ListHead.Drop(channel.Buffer, ref channel.Head, count);
             channel.Dropped = limit;
         }
     }
@@ -134,7 +138,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         if (!_channels.TryGetValue(key, out KeyChannel? channel)) return;
 
         long ack = AckOf(channel);
-        for (int i = 0; i < channel.Buffer.Count; i++)
+        for (int i = channel.Head; i < channel.Buffer.Count; i++)
         {
             Entry entry = channel.Buffer[i];
             bool answerable = !entry.Received || entry.Request.Seq > channel.Watermark;
@@ -147,7 +151,7 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         channel.RetryMarks = false;
     }
 
-    public int Buffered(TKey key) => _channels.TryGetValue(key, out KeyChannel? channel) ? channel.Buffer.Count : 0;
+    public int Buffered(TKey key) => _channels.TryGetValue(key, out KeyChannel? channel) ? channel.Buffer.Count - channel.Head : 0;
 
     /// <summary>
     /// Compacta el canal de una clave sin nada bufferado (todo recibido y cubierto por el watermark) en un registro magro con su
@@ -172,5 +176,26 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     // Un seq fuera de (Dropped, Last] se ignora: ya se descarto (recibido y cubierto) o es un error del llamador.
     private static bool IsBuffered(KeyChannel channel, long seq) => seq > channel.Dropped && seq <= channel.Last;
 
-    private static int Index(KeyChannel channel, long seq) => (int)(seq - channel.Dropped - 1);
+    private static int Index(KeyChannel channel, long seq) => channel.Head + (int)(seq - channel.Dropped - 1);
+}
+
+// Cola sobre una List<T> con indice de cabeza: soltar la cabeza es O(1) amortizado. Los huecos pasan a default (no retienen payloads),
+// la lista se limpia al vaciarse (Count == 0 sigue significando vacia) y el prefijo consumido se compacta al pasar de la mitad.
+internal static class ListHead
+{
+    public static void Drop<T>(List<T> list, ref int head, int count)
+    {
+        CollectionsMarshal.AsSpan(list).Slice(head, count).Clear();
+        head += count;
+        if (head == list.Count)
+        {
+            list.Clear();
+            head = 0;
+        }
+        else if (head >= 32 && head * 2 >= list.Count)
+        {
+            list.RemoveRange(0, head);
+            head = 0;
+        }
+    }
 }

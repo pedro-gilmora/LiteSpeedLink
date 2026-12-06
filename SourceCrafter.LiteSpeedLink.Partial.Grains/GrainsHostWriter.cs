@@ -211,13 +211,20 @@ public sealed class GrainsHostWriter : LslHostWriter
 
             code.Append("                __node.AddUnit<").Append(u.KeyFullName).Append(", ").Append(u.Field).Append("_Key, ").Append(u.StateFullName).Append(", ")
                 .Append(u.Field).Append("_State>(").Append(u.UnitId).Append(", new() { Partitions = ").Append(u.Partitions).Append(", Replicas = ").Append(u.Replicas)
+                .Append(u.MaxReplicas == 0 ? "" : ", MaxReplicas = " + u.MaxReplicas)
                 .Append(", Durability = ").Append(u.DurabilityExpression)
+                .Append(u.Replication == 1 ? ", Replication = global::SourceCrafter.LiteSpeedLink.GrainReplication.Log" : "")
+                .Append(u.EventType is null ? "" : ", PublishesEvents = true")
                 .Append(" }, new() { DedupRetentionMs = ").Append(DedupRetentionMs).Append(" },\n                [\n");
 
             // (id de operacion de LSL, handler, [Durable][, [ReadOnly] y su MaxStalenessMs]): el nodo despacha por id; uno desconocido responde Failed.
             foreach (var op in u.Operations)
             {
-                code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ").Append(Handler(u, op)).Append(", ").Append(op.Durable ? "true" : "false");
+                code.Append("                    new(").Append(Handler(u, op)).Append("_Id, ");
+                if (op.StreamEvent is not null) code.Append("static (_, _, _) => throw new global::System.NotSupportedException(), ");
+                else code.Append(Handler(u, op)).Append(", ");
+                code.Append(op.Durable ? "true" : "false");
+                if (op.StreamEvent is not null) code.Append(", Stream: true");
                 if (op.ReadStalenessMs >= 0) code.Append(", ReadOnly: true, MaxStalenessMs: ").Append(op.ReadStalenessMs);
                 code.Append("),\n");
             }
@@ -226,6 +233,12 @@ public sealed class GrainsHostWriter : LslHostWriter
         }
 
         code.Append($$"""
+                            if (__setup.Snapshots is { } __snapshots)
+                            {
+                                if (__setup.RestoreSnapshots) await __node.RestoreSnapshotsAsync(__snapshots).ConfigureAwait(false);
+                                if (__setup.SnapshotExportMs > 0) __node.ExportSnapshotsTo(__snapshots, global::System.TimeSpan.FromMilliseconds(__setup.SnapshotExportMs));
+                            }
+
                             await __node.StartAsync(token).ConfigureAwait(false);
                         }
                         catch
@@ -328,6 +341,7 @@ public sealed class GrainsHostWriter : LslHostWriter
     {
         foreach (var op in u.Operations)
         {
+            if (op.StreamEvent is not null) continue;
             var name = Handler(u, op);
             var wire = op.Wire.ToList();
             var single = wire.Count == 1;
@@ -440,20 +454,42 @@ public sealed class GrainsHostWriter : LslHostWriter
             // dependencias, y cualquier campo suyo seria estado sin replicar.
             code.Append("        var __grain = ").Append(u.MemberCall).Append(";\n")
                 .Append("        var __state = (").Append(state).Append(")__grain;\n")
-                .Append("        __state.State = __call.State;\n\n        try\n        {\n");
+                .Append("        __state.State = __call.State;\n")
+                .Append("        __state.Context = __call;\n");
+
+            var publishes = u.EventType is not null && op.ReadStalenessMs < 0;
+            if (publishes)
+                code.Append("        var __eventGrain = (global::SourceCrafter.LiteSpeedLink.Grain<").Append(u.StateFullName).Append(", ")
+                    .Append(u.EventFullName).Append(">)__grain;\n")
+                    .Append("        var __events = new global::System.Collections.Generic.List<").Append(u.EventFullName).Append(">();\n")
+                    .Append("        __eventGrain.PublishedEvents = __events;\n");
+            code.Append("\n        try\n        {\n");
 
             var done = isAsync ? "" : "new(";
             var doneEnd = isAsync ? "" : ")";
 
             if (op.Result is not null)
-                code.Append("            var __result = ").Append(invoke).Append(";\n            return ").Append(done).Append(name).Append("_Result(__result)").Append(doneEnd).Append(";\n");
+                code.Append("            var __result = ").Append(invoke).Append(";\n            return ").Append(done).Append("__call.Replaying ? default : ").Append(name).Append("_Result(__result)").Append(doneEnd).Append(";\n");
             else
                 code.Append("            ").Append(invoke).Append(";\n            return default;\n");
 
             code.Append("        }\n        finally\n        {\n            __call.State = __state.State;\n");
 
+            if (publishes)
+            {
+                code.Append("            __eventGrain.PublishedEvents = null;\n");
+                if (u.Disposal != 0) code.Append("            try\n            {\n");
+                code.Append("            if (!__call.Replaying)\n            foreach (var __event in __events)\n            {\n")
+                    .Append("                var __buffer = new global::System.Buffers.ArrayBufferWriter<byte>();\n")
+                    .Append("                ").Append(u.Field).Append("_Event.Write(__buffer, __event);\n")
+                    .Append("                __call.AddEvent(__buffer.WrittenSpan.ToArray());\n")
+                    .Append("            }\n");
+                if (u.Disposal != 0) code.Append("            }\n            finally\n            {\n");
+            }
+
             if (u.Disposal == 2) code.Append("            await ((global::System.IAsyncDisposable)__grain).DisposeAsync().ConfigureAwait(false);\n");
             else if (u.Disposal == 1) code.Append("            ((global::System.IDisposable)__grain).Dispose();\n");
+            if (publishes && u.Disposal != 0) code.Append("            }\n");
 
             code.Append("        }\n    }\n");
         }

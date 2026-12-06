@@ -32,8 +32,11 @@ public class GrainTableTest
         public async ValueTask DisposeAsync()
         {
             await Task.Yield();
+            await Hold;
             _disposal.TrySetResult();
         }
+
+        public Task Hold { get; init; } = Task.CompletedTask;
     }
 
     sealed class SyncProbe : IDisposable
@@ -224,6 +227,24 @@ public class GrainTableTest
         held.Grain.Disposed.Should().BeTrue();
     }
 
+    // El servidor drena la tabla en segundo plano al parar y el contenedor la vuelve a liberar: la segunda llamada volvia al instante y la app
+    // seguia (liberando sus servicios) con una llamada aun dentro.
+    [Fact]
+    public async Task ASecondDisposeAsyncWaitsForTheFirst()
+    {
+        var table = Table();
+        var held = await Enter(table, 1);
+
+        var first = table.DisposeAsync().AsTask();
+        var second = table.DisposeAsync().AsTask();
+        await Task.Delay(100);
+        second.IsCompleted.Should().BeFalse("the first disposal is still waiting for the running turn");
+
+        held.Dispose();
+        await Task.WhenAll(first, second).WaitAsync(Wait);
+        held.Grain.Disposed.Should().BeTrue();
+    }
+
     [Fact]
     public async Task EnterAfterDisposeThrows()
     {
@@ -233,6 +254,40 @@ public class GrainTableTest
         var enter = async () => { using var _ = await Enter(table, 1); };
 
         await enter.Should().ThrowAsync<ObjectDisposedException>();
+        table.Count.Should().Be(0);
+    }
+
+    // Una llamada que choca con el cierre (aqui, la liberacion empieza mientras la llamada crea su instancia, y la llamada en curso de la
+    // clave 1 la retiene) no se queda la instancia: la liberacion de la tabla la libera y la espera, como a las demas. Antes la llamada
+    // la liberaba por su cuenta y la tabla terminaba con ese DisposeAsync aun en curso. La clave 0 cae detras del recorrido en curso
+    // (cubeta anterior a la de la clave 1): la recoge la pasada siguiente.
+    [Fact]
+    public async Task AnInstanceCreatedDuringDisposalIsAwaitedByIt()
+    {
+        var table = Table();
+        var held = await Enter(table, 1);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? disposal = null;
+        Probe? late = null;
+
+        var enter = async () =>
+        {
+            using var _ = await table.EnterAsync(0L, 0, _ =>
+            {
+                disposal = table.DisposeAsync().AsTask();
+                return late = new Probe { Hold = hold.Task };
+            }, true, default);
+        };
+        await enter.Should().ThrowAsync<ObjectDisposedException>();
+
+        held.Dispose();
+        await Task.Delay(100);
+        disposal!.IsCompleted.Should().BeFalse("the late instance is still disposing");
+
+        hold.SetResult();
+        await disposal.WaitAsync(Wait);
+        late!.Disposed.Should().BeTrue();
+        held.Grain.Disposed.Should().BeTrue();
         table.Count.Should().Be(0);
     }
 

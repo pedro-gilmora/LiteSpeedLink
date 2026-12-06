@@ -143,7 +143,6 @@ public class RaftLogFilesTest
     {
         using var dir = new TestDirectory();
         string segment = Path.Combine(LogDir(dir), "wal-00000000.log");
-        var ends = new List<long>();
         await using (var store = new FileRaftStateStore(dir.File))
         {
             Fresh(store, (1, 0));
@@ -152,11 +151,14 @@ public class RaftLogFilesTest
                 // Cada commit: dos entries de tamanos distintos (el segundo cruza bytes de varint de longitud).
                 store.StageEntries(1, 0, 2 * c + 1, [E(1, 2 * c + 1, 3), E(1, 2 * c + 2, 130)], sync: true);
                 await CommitAsync(store);
-                ends.Add(new FileInfo(segment).Length);
             }
         }
 
         byte[] full = File.ReadAllBytes(segment);
+        // Un frame por commit: [len u32][crc u32][crc cabecera u32][payload].
+        var ends = new List<long>();
+        for (long pos = 0; pos < full.Length; ends.Add(pos)) pos += 12 + BitConverter.ToUInt32(full, (int)pos);
+        ends.Should().HaveCount(6);
         byte[] state = File.ReadAllBytes(dir.File);
         for (int cut = 0; cut <= full.Length; cut++)
         {
@@ -179,6 +181,42 @@ public class RaftLogFilesTest
                 Entries(again.LoadLog(1, 0)!)[^1].Should().Be((2 * complete + 1, 2, 77));
             }
         }
+    }
+
+    // El segmento cabeza nace con su tamano fijado: una escritura nunca lo extiende, y el fsync del intervalo (por otro handle) no la
+    // bloquea. Tras una caida sin cierre, la cola sin usar (ceros) se recorta al reabrir y lo escrito se recupera.
+    [Fact]
+    public async Task CrashWithAPreallocatedHeadRecoversWhatWasWritten()
+    {
+        using var dir = new TestDirectory();
+        using var copy = new TestDirectory();
+        const int SegmentBytes = 1 << 20;
+        await using (var store = new FileRaftStateStore(dir.File, 0, SegmentBytes))
+        {
+            Fresh(store, (1, 0));
+            store.StageEntries(1, 0, 1, [E(1, 1), E(1, 2)], sync: true);
+            await CommitAsync(store);
+            byte[] head;
+            using (var stream = new FileStream(Path.Combine(LogDir(dir), "wal-00000000.log"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                head = new byte[stream.Length];
+                stream.ReadExactly(head);
+            }
+
+            head.Length.Should().Be(SegmentBytes);
+            Directory.CreateDirectory(LogDir(copy));
+            File.WriteAllBytes(Path.Combine(LogDir(copy), "wal-00000000.log"), head);
+        }
+
+        await using (var reopened = new FileRaftStateStore(copy.File, 0, SegmentBytes))
+        {
+            Entries(reopened.LoadLog(1, 0)!).Should().Equal((1, 1, 1), (2, 1, 2));
+            reopened.StageEntries(1, 0, 3, [E(1, 3)], sync: true);
+            await CommitAsync(reopened);
+        }
+
+        await using var again = new FileRaftStateStore(copy.File, 0, SegmentBytes);
+        Entries(again.LoadLog(1, 0)!).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
     }
 
     [Fact]
@@ -255,13 +293,51 @@ public class RaftLogFilesTest
         }
 
         maxSegments.Should().BeLessThanOrEqualTo(5);
-        Directory.GetFiles(LogDir(dir), "snap-*").Should().ContainSingle("only the copy-forward writes compaction snapshots, replacing the previous file");
+        Directory.GetFiles(LogDir(dir), "snap-*").Should().BeEmpty("small compaction snapshots go inside the copy-forward frame, without a file and its fsync");
         await using var reopened = new FileRaftStateStore(dir.File);
         Entries(reopened.LoadLog(1, 1)!).Should().Equal((1, 1, 1), (2, 1, 2), (3, 1, 3));
         var busy = reopened.LoadLog(1, 0)!;
         busy.Snapshot!.LastIndex.Should().BeLessThanOrEqualTo(398);
+        // Cada snapshot en index - 2 lleva el byte c = index - 1.
+        busy.Snapshot.Data.ToArray().Should().Equal((byte)(busy.Snapshot.LastIndex + 1));
         busy.LastIndex.Should().Be(400);
         Entries(busy)[^2..].Should().Equal((399, 1, (byte)(399 % 200)), (400, 1, (byte)(400 % 200)));
+    }
+
+    // El copy-forward guardaba cada snapshot en su fichero con su fsync: ~3 ms por particion activa, con el commit del WAL parado (91
+    // particiones = 260 ms sin confirmar nada). Los pequenos van ahora en el frame; uno grande sigue en fichero.
+    [Fact]
+    public async Task CopyForwardKeepsOnlyLargeSnapshotsInFiles()
+    {
+        using var dir = new TestDirectory();
+        byte[] large = Enumerable.Range(0, 20_000).Select(i => (byte)i).ToArray();
+        long index = 10;
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 4096))
+        {
+            Fresh(store, (1, 0), (1, 1));
+            // (1, 0): snapshot instalado del lider (sustituye el log, en su fichero).
+            store.StageSnapshot(1, 0, new RaftSnapshot(10, 1, "xyz"u8.ToArray()), sync: false);
+            store.StageEntries(1, 1, 1, [E(1, 1), E(1, 2), E(1, 3)], sync: false);
+            store.StageSnapshot(1, 1, new RaftSnapshot(2, 1, large), sync: false);
+            await CommitAsync(store);
+            Directory.GetFiles(LogDir(dir), "snap-*").Select(Path.GetFileName).Should().Equal("snap-1-0-10.bin");
+
+            for (int c = 0; c < 200; c++)
+            {
+                store.StageEntries(1, 0, ++index, [E(1, (int)(index % 200), 200)], sync: false);
+                if (index % 10 == 0) store.StageSnapshot(1, 0, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
+                await CommitAsync(store);
+            }
+        }
+
+        Directory.GetFiles(LogDir(dir), "snap-*").Select(Path.GetFileName).Should().Equal("snap-1-1-2.bin");
+        await using var reopened = new FileRaftStateStore(dir.File);
+        var quiet = reopened.LoadLog(1, 1)!;
+        quiet.Snapshot!.Data.ToArray().Should().Equal(large);
+        Entries(quiet).Should().Equal((3, 1, 3));
+        var busy = reopened.LoadLog(1, 0)!;
+        busy.Snapshot!.LastIndex.Should().BeGreaterThan(10);
+        busy.LastIndex.Should().Be(index);
     }
 
     // Revision: un log que no tiene todo lo que la replica confirmo (aprendiz a medias, unidad que fue Memory) no se entrega.

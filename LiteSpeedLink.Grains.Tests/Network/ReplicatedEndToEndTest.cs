@@ -40,6 +40,208 @@ public sealed class ReplicatedEndToEndTest
     }
 
     [NetworkTest.LoopbackAliasFact]
+    public async Task GeneratedEventGrainCanPublish()
+    {
+        int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
+        TestDirectory[] dirs = [new(), new(), new()];
+        var hosts = new (TcpListener Listener, RoomHost Host)?[3];
+        GrainsOptions Options(int? self) => new()
+        {
+            Epoch = 1,
+            Self = self,
+            StatePath = self is int i ? dirs[i].File : null,
+            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+        };
+
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                RoomHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca)
+                {
+                    Raft = Raft,
+                    Host = new GrainsHostOptions { TickIntervalMs = TickIntervalMs },
+                };
+                TcpListener listener = RoomHost.Start(0);
+                hosts[i] = (listener, RoomHost.Last!);
+            }
+
+            await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using var link = new RoomLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            using var timeout = new CancellationTokenSource(ClusterTime.Ms(15_000));
+            Assert.Equal(1, await link.Room.LeaveAsync(7, 42, timeout.Token));
+            GrainCallException error = await Assert.ThrowsAsync<GrainCallException>(() => link.Room.FailAsync(7, 43, timeout.Token).AsTask());
+            Assert.Equal("room failed", error.Message);
+
+            var recorded = new RecordingRoomCall();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await hosts[0]!.Value.Host.TestFail(recorded, MemoryPackSerializer.Serialize((7L, 43L))));
+            Assert.Equal(1, recorded.State.Count);
+            RoomEvent published = RoomHost.__grains_RoomGrain_Event.Read(Assert.Single(recorded.Events).Span);
+            Assert.Equal(new RoomLeft(43), published.Value);
+        }
+        finally
+        {
+            foreach (var host in hosts)
+            {
+                if (host is not { } h) continue;
+                h.Listener.Stop();
+                Eventually(() => h.Host.GrainsNode is null);
+            }
+            foreach (TestDirectory dir in dirs) dir.Dispose();
+            RoomHost.Next = null;
+            RoomHost.Last = null;
+        }
+    }
+
+    [NetworkTest.LoopbackAliasFact]
+    public async Task GeneratedEventStreamSurvivesLeaderFailover()
+    {
+        int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
+        TestDirectory[] dirs = [new(), new(), new()];
+        var hosts = new (TcpListener Listener, RoomHost Host)?[3];
+        GrainsOptions Options(int? self) => new()
+        {
+            Epoch = 1,
+            Self = self,
+            StatePath = self is int i ? dirs[i].File : null,
+            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+        };
+
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                RoomHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca)
+                {
+                    Raft = Raft,
+                    Host = new GrainsHostOptions { TickIntervalMs = TickIntervalMs },
+                };
+                TcpListener listener = RoomHost.Start(0);
+                hosts[i] = (listener, RoomHost.Last!);
+            }
+
+            await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using var link = new RoomLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            using var timeout = new CancellationTokenSource(ClusterTime.Ms(20_000));
+            await using var stream = link.Room.Watch(7, timeout.Token).GetAsyncEnumerator(timeout.Token);
+            Task<bool> next = stream.MoveNextAsync().AsTask();
+            long written = 0;
+            try
+            {
+                while (!next.IsCompleted)
+                    await link.Room.LeaveAsync(7, written++, timeout.Token);
+            }
+            finally
+            {
+                if (!next.IsCompleted)
+                {
+                    timeout.Cancel();
+                    try { await next; } catch (OperationCanceledException) { }
+                }
+            }
+
+            Assert.True(await next);
+            Assert.False(stream.Current.IsRewind);
+            long expected = Assert.IsType<RoomLeft>(stream.Current.Value.Value).Who + 1;
+
+            int leader = link.RoomLeader;
+            Assert.InRange(leader, 0, 2);
+            hosts[leader]!.Value.Listener.Stop();
+            Eventually(() => hosts[leader]!.Value.Host.GrainsNode is null);
+
+            await link.Room.LeaveAsync(7, -1, timeout.Token);
+            do
+            {
+                Assert.True(await stream.MoveNextAsync());
+                Assert.False(stream.Current.IsRewind);
+                var delivered = Assert.IsType<RoomLeft>(stream.Current.Value.Value);
+                if (delivered.Who == -1) break;
+                Assert.Equal(expected++, delivered.Who);
+            } while (true);
+            Assert.Equal(written, expected);
+        }
+        finally
+        {
+            foreach (var host in hosts)
+            {
+                if (host is not { } h) continue;
+                h.Listener.Stop();
+                Eventually(() => h.Host.GrainsNode is null);
+            }
+            foreach (TestDirectory dir in dirs) dir.Dispose();
+            RoomHost.Next = null;
+            RoomHost.Last = null;
+        }
+    }
+
+    sealed class RecordingRoomCall() : GrainCall<long, RoomState>(7, new RoomState(), 0, 0, 1)
+    {
+        public List<ReadOnlyMemory<byte>> Events { get; } = [];
+        public override void AddEvent(ReadOnlyMemory<byte> data) => Events.Add(data);
+    }
+
+    // P3e: una unidad Log generada sobrevive a la caida del lider. El nuevo lider materializa el estado reaplicando el log, y lo que el lider
+    // caido calculo con Clock y Random sale igual: ninguna replica diverge.
+    [NetworkTest.LoopbackAliasFact]
+    public async Task GeneratedLogGrainReplaysTheSameStateAfterLeaderLoss()
+    {
+        int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
+        TestDirectory[] dirs = [new(), new(), new()];
+        var hosts = new (TcpListener Listener, RoomHost Host)?[3];
+        GrainsOptions Options(int? self) => new()
+        {
+            Epoch = 1,
+            Self = self,
+            StatePath = self is int i ? dirs[i].File : null,
+            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+        };
+
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                RoomHost.Next = new GrainsSetup(Options(i), HostCerts[i], Ca)
+                {
+                    Raft = Raft,
+                    Host = new GrainsHostOptions { TickIntervalMs = TickIntervalMs },
+                };
+                TcpListener listener = RoomHost.Start(0);
+                hosts[i] = (listener, RoomHost.Last!);
+            }
+
+            await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
+            await using var link = new TallyLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            using var timeout = new CancellationTokenSource(ClusterTime.Ms(20_000));
+            for (int n = 0; n < 5; n++) await link.Tally.AddAsync(9, 1, timeout.Token);
+            long stamped = await link.Tally.StampAsync(9, timeout.Token);
+            Assert.NotEqual(0, stamped);
+
+            int leader = link.TallyLeader;
+            Assert.InRange(leader, 0, 2);
+            hosts[leader]!.Value.Listener.Stop();
+            Eventually(() => hosts[leader]!.Value.Host.GrainsNode is null);
+
+            Assert.Equal(5, await link.Tally.CountOfAsync(9, timeout.Token));
+            Assert.Equal(stamped, await link.Tally.MixOfAsync(9, timeout.Token));
+            Assert.NotEqual(leader, link.TallyLeader);
+            foreach (var host in hosts.Where((_, i) => i != leader)) Assert.Equal(0, host!.Value.Host.GrainsNode!.LogDivergences);
+        }
+        finally
+        {
+            foreach (var host in hosts)
+            {
+                if (host is not { } h) continue;
+                h.Listener.Stop();
+                Eventually(() => h.Host.GrainsNode is null);
+            }
+            foreach (TestDirectory dir in dirs) dir.Dispose();
+            RoomHost.Next = null;
+            RoomHost.Last = null;
+        }
+    }
+
+    [NetworkTest.LoopbackAliasFact]
     public async Task ReplicatedEndToEnd()
     {
         int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];

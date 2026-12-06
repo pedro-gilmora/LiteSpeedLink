@@ -1,6 +1,7 @@
 namespace SourceCrafter.LiteSpeedLink.Raft;
 
-public enum RaftEntryKind : byte { Normal, Noop }
+// Config (P4): datos = RaftConfig completa; vigente desde que se anade al log (comprometida o no).
+public enum RaftEntryKind : byte { Normal, Noop, Config }
 
 public readonly record struct RaftEntry(long Term, long Index, RaftEntryKind Kind, ReadOnlyMemory<byte> Data);
 
@@ -104,6 +105,22 @@ public sealed class RaftMessage
         {
             Array.Clear(_owned);
         }
+
+        if (_block is not null)
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(_block);
+            _block = null;
+        }
+    }
+
+    // Datos de los entries leidos del cable, de ArrayPool: solo los usa Step (el log los copia a sus bloques), y vuelven al pool en Reset.
+    // Un mensaje que no vuelve al pool deja el array al GC.
+    byte[]? _block;
+
+    internal byte[] RentBlock(int size)
+    {
+        if (_block is not null) System.Buffers.ArrayPool<byte>.Shared.Return(_block);
+        return _block = System.Buffers.ArrayPool<byte>.Shared.Rent(size);
     }
 }
 

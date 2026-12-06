@@ -30,6 +30,12 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
     // ponytail: tope fijo de sentencias por tanda; con mas escrituras en cola van en la siguiente.
     const int MaxBatch = 256;
 
+    /// <summary>
+    /// Tope de la clave (sus bytes): la clave entra en la clave primaria y el indice btree no admite filas de mas de ~2,7 KB. Una sentencia que
+    /// falla tumba su tanda entera (las escrituras de otros grains), asi que una clave mayor se rechaza antes (<see cref="ArgumentException"/>).
+    /// </summary>
+    public const int MaxKeyBytes = 2048;
+
     readonly NpgsqlDataSource _source;
     readonly string _create, _read, _insert, _update, _clear, _version;
     readonly SemaphoreSlim _schemaGate = new(1, 1);
@@ -66,6 +72,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
     public async ValueTask<(byte[]? State, string? Etag)> ReadAsync(string unit, ReadOnlyMemory<byte> key)
     {
+        CheckKey(key);
         await EnsureSchemaAsync().ConfigureAwait(false);
 
         await using var command = Command(_read, unit, key);
@@ -78,6 +85,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
     public async ValueTask<string> WriteAsync(string unit, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> state, string? etag)
     {
+        CheckKey(key);
         var expected = Version(unit, etag);
 
         await EnsureSchemaAsync().ConfigureAwait(false);
@@ -171,6 +179,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
     public async ValueTask<string?> ClearAsync(string unit, ReadOnlyMemory<byte> key, string? etag)
     {
+        CheckKey(key);
         var expected = Version(unit, etag);
 
         await EnsureSchemaAsync().ConfigureAwait(false);
@@ -226,6 +235,13 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
         : throw new GrainStateConflictException(unit, null, etag);
 
     static string Etag(long version) => version.ToString(CultureInfo.InvariantCulture);
+
+    // La clave la elige el cliente del grain (entrada no confiable): ver MaxKeyBytes.
+    static void CheckKey(ReadOnlyMemory<byte> key)
+    {
+        if (key.Length > MaxKeyBytes)
+            throw new ArgumentException($"The grain key takes {key.Length} bytes; PostgresGrainStorage accepts at most {MaxKeyBytes}.", nameof(key));
+    }
 
     async ValueTask EnsureSchemaAsync()
     {

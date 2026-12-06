@@ -14,6 +14,13 @@ public sealed class GrainAttribute : Attribute
     /// <summary>1 (un host, sin Raft), 3 o 5. Con mas de 1 la clase deriva de <see cref="Grain{TState}"/>.</summary>
     public int Replicas { get; set; } = 1;
 
+    /// <summary>
+    /// Solo en el contrato, con <see cref="Replicas"/> &gt; 1: votantes como mucho (impar, &gt;= <see cref="Replicas"/>; 0 = Replicas). Con
+    /// mas hosts disponibles, el lider de cada particion crece hasta aqui con cambios de membresia de un servidor (P4c); Replicas es el
+    /// minimo y la configuracion de arranque. Mas votantes toleran mas caidas y hacen cada escritura algo mas lenta (mayoria mayor).
+    /// </summary>
+    public int MaxReplicas { get; set; }
+
     /// <summary>Particiones de la unidad replicada, de 1 a 65536 (fijadas en compilacion en host y cliente).</summary>
     public int Partitions { get; set; } = 1024;
 
@@ -34,14 +41,34 @@ public sealed class GrainAttribute : Attribute
     /// Solo en el contrato, con <c>Replicas</c> &gt; 1: donde guarda cada replica su log Raft. Ver <see cref="GrainDurability"/>.
     /// </summary>
     public GrainDurability Durability { get; set; }
+
+    /// <summary>
+    /// Solo en el contrato, con <c>Replicas</c> &gt; 1: que replica el log (spec 6.1). Ver <see cref="GrainReplication"/>.
+    /// </summary>
+    public GrainReplication Replication { get; set; }
+}
+
+/// <summary>Que lleva cada entry del log de una unidad replicada (fijado en compilacion).</summary>
+public enum GrainReplication
+{
+    /// <summary>El estado serializado de la clave, una vez por clave y lote. Los handlers pueden ser cualquier codigo.</summary>
+    State,
+
+    /// <summary>
+    /// La llamada (operacion, reloj y args), sin serializar el estado: cada replica lo materializa al necesitarlo reaplicando los handlers.
+    /// Los handlers deben ser deterministas y sincronos: usar <c>Clock</c> y <c>Random</c> del grain, nunca el reloj, el azar ni la E/S
+    /// de la maquina (el generador avisa de los casos comunes).
+    /// </summary>
+    Log,
 }
 
 /// <summary>Durabilidad del log Raft de una unidad replicada en cada host (fijada en compilacion).</summary>
 public enum GrainDurability
 {
     /// <summary>
-    /// Log y snapshots en el WAL del host (<c>StatePath</c>), escritos antes de que salga ningun mensaje y con fsync cada
-    /// <c>LocalLogFlushMs</c>. Un reinicio (incluido el del cluster entero) conserva el estado y la replica vuelve como votante. Ventana
+    /// Log y snapshots en el WAL del host (<c>StatePath</c>), escritos antes de que salga ningun mensaje y con fsync periodico
+    /// programado cada <c>LocalLogFlushMs</c>. La ejecucion del timer y el fsync pueden retrasarse: no es un limite estricto de la
+    /// ventana de perdida. Un reinicio (incluido el del cluster entero) conserva el estado y la replica vuelve como votante. Ventana
     /// de perdida: un corte de luz en un host junto con perder otra replica de la misma particion antes del siguiente fsync.
     /// </summary>
     LocalLog,
@@ -99,12 +126,39 @@ public sealed class ReadOnlyAttribute : Attribute
 public abstract class Grain<TState>
 {
     public TState State { get; set; } = default!;
+
+    /// <summary>Del codigo generado: la llamada en curso.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IGrainCallContext? Context { get; set; }
+
+    /// <summary>
+    /// Reloj de la llamada en tiempo de log (ms): el sello de su admision, nunca menor que el de una llamada anterior de la particion. En una
+    /// unidad <see cref="GrainReplication.Log"/>, la reaplicacion ve el mismo valor: usarlo en vez de <see cref="DateTime.UtcNow"/> (spec 6.11).
+    /// </summary>
+    protected long Clock => (Context ?? throw new InvalidOperationException("Clock is only valid while the grain's handler runs.")).Clock;
+
+    /// <summary>Azar determinista de la llamada: la reaplicacion de una unidad <see cref="GrainReplication.Log"/> ve la misma secuencia.</summary>
+    protected Random Random => (Context ?? throw new InvalidOperationException("Random is only valid while the grain's handler runs.")).Random;
+}
+
+/// <summary>Lo que un grain replicado ve de la llamada en curso (spec 6.11).</summary>
+public interface IGrainCallContext
+{
+    long Clock { get; }
+
+    Random Random { get; }
 }
 
 /// <summary>
 /// Grain replicado que publica eventos a los suscriptores de su clave (spec 6.9). Los eventos van en la misma entrada del log que el
 /// estado de la llamada: se comprometen o se pierden con el. <typeparamref name="TEvent"/> es <c>[MemoryPackable]</c>, una union de
 /// C# 15 o un <c>[MemoryPackUnion]</c>; con varios tipos de evento, una union.
+/// Una suscripcion del contrato devuelve <c>IAsyncEnumerable&lt;GrainEvent&lt;TEvent&gt;&gt;</c> y solo recibe la clave y un
+/// <see cref="CancellationToken"/> opcional. Su implementacion devuelve <see cref="Subscription"/>. Con <see cref="DurableAttribute"/>
+/// solo recibe eventos comprometidos; sin el tambien puede recibir eventos tentativos y avisos <see cref="GrainEvent{TEvent}.IsRewind"/>.
+/// Al agotarse la ventana de replay, la enumeracion lanza <see cref="Cluster.GrainStreamLostException"/>: leer el estado y suscribirse
+/// de nuevo. La frontera inicial se conoce despues de admitir la suscripcion: si la conexion cae antes de esa admision, no se garantiza
+/// conservar eventos anteriores a la reconexion.
 /// </summary>
 public abstract class Grain<TState, TEvent> : Grain<TState>
 {

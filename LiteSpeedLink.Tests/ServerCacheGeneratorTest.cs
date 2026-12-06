@@ -81,6 +81,82 @@ public class ServerCacheGeneratorTest
         Case(host, "Plain").Should().NotContain("__cache");
     }
 
+    const string DistributedSource = """
+        using Microsoft.Extensions.Caching.Distributed;
+        using SourceCrafter.DependencyInjection.Attributes;
+        using SourceCrafter.LiteSpeedLink;
+
+        namespace Probe;
+
+        public sealed partial record Query(int Sku, string Note);
+
+        public interface IContract : IServiceUnit
+        {
+            [ServerCache(5000, Distributed = true)] int Hit(int n);
+            [ServerCache(5000, Distributed = true)] string Quote([CacheKey(nameof(Query.Sku))] Query q);
+            [ServerCache(5000)] int Local(int n);
+        }
+
+        public sealed class Impl : IContract
+        {
+            public int Hit(int n) => n;
+            public string Quote(Query q) => q.Note;
+            public int Local(int n) => n;
+        }
+
+        public sealed class L2 : IDistributedCache
+        {
+            public byte[]? Get(string key) => null;
+            public System.Threading.Tasks.Task<byte[]?> GetAsync(string key, System.Threading.CancellationToken token = default) => System.Threading.Tasks.Task.FromResult<byte[]?>(null);
+            public void Set(string key, byte[] value, DistributedCacheEntryOptions options) { }
+            public System.Threading.Tasks.Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, System.Threading.CancellationToken token = default) => System.Threading.Tasks.Task.CompletedTask;
+            public void Refresh(string key) { }
+            public System.Threading.Tasks.Task RefreshAsync(string key, System.Threading.CancellationToken token = default) => System.Threading.Tasks.Task.CompletedTask;
+            public void Remove(string key) { }
+            public System.Threading.Tasks.Task RemoveAsync(string key, System.Threading.CancellationToken token = default) => System.Threading.Tasks.Task.CompletedTask;
+        }
+
+        [ServiceHost(ServiceConnectionType.Memory)]
+        [ServiceProvider]
+        REGISTRATION
+        [Scoped<IContract, Impl>]
+        public partial class Host;
+        """;
+
+    [Theory]
+    [InlineData("[Singleton<IDistributedCache, L2>]")]
+    [InlineData("[Hosted<IDistributedCache>]")]
+    public void DistributedLeaderConsultsL2BeforeTheHandlerAndStoresAfter(string registration)
+    {
+        var r = GeneratorHarness.Run(DistributedSource.Replace("REGISTRATION", registration));
+
+        r.Errors.Should().BeEmpty();
+        var host = r.Sources.Single(s => s.Key.Contains(".host")).Value;
+
+        var hit = Case(host, "Hit");
+        int lead = hit.IndexOf("__cache.TryLead("), get = hit.IndexOf("DistributedServerCache.GetAsync("),
+            call = hit.IndexOf(".Hit("), set = hit.IndexOf("DistributedServerCache.SetAsync("), complete = hit.IndexOf("__cache.Complete(");
+        lead.Should().BePositive();
+        get.Should().BeGreaterThan(lead, "solo el lider del single-flight consulta L2");
+        call.Should().BeGreaterThan(get);
+        set.Should().BeGreaterThan(call).And.BeLessThan(complete, "la escritura en L2 se espera antes de responder");
+        hit.Should().Contain("DistributedServerCache.Key(").And.Contain("__context.Body");
+        if (registration.Contains("Hosted")) hit.Should().Contain("IHostedProvider<global::Microsoft.Extensions.Caching.Distributed.IDistributedCache>)this).GetHostedService()");
+
+        // Con [CacheKey], la clave de L2 son los bytes de la clave tipada, no los de la peticion.
+        Case(host, "Quote").Should().Contain("DistributedServerCache.Key(").And.Contain("__L2Key");
+        Case(host, "Local").Should().NotContain("DistributedServerCache");
+    }
+
+    [Fact]
+    public void DistributedWithoutABackendIsACompileError()
+    {
+        var r = GeneratorHarness.Run(DistributedSource.Replace("REGISTRATION", ""));
+
+        r.All.Where(d => d.Id == "SCLSL030").Select(d => d.GetMessage()).Should().HaveCount(2)
+            .And.OnlyContain(m => m.Contains("IDistributedCache"));
+    }
+
     [Fact]
     public void IgnoredCachesWarn()
     {

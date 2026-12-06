@@ -13,6 +13,7 @@ using Microsoft.Extensions.Configuration;
 
 using SourceCrafter.DependencyInjection.Attributes;
 using SourceCrafter.DependencyInjection.MsConfiguration.Metadata;
+using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Grains.Network;
 using SourceCrafter.LiteSpeedLink.Raft;
@@ -43,7 +44,7 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     static readonly X509Certificate2 Ca = TestCertificates.CreateAuthority("CN=Grains Test CA");
-    static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, 3).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
+    static readonly X509Certificate2[] HostCerts = [.. Enumerable.Range(0, 4).Select(i => TestCertificates.CreateLeaf(Ca, $"host-{i}", Ip(i)))];
     static readonly X509Certificate2 ClientCert = TestCertificates.CreateClient(Ca, "client", "grains-client");
 
     // Op 0: Add (input); op 1: AddAndGet ([Durable], devuelve la cuenta); op 2: Blob ([Durable], suma 1 y devuelve tantos bytes como pida);
@@ -95,6 +96,436 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         var writer = new ArrayBufferWriter<byte>();
         RaftWire.WriteBatch(writer, [new RaftEnvelope(Unit, 0, new RaftMessage { Type = RaftMessageType.PreVote, From = nodeFrom, To = nodeTo, Term = 1 })]);
         return writer.WrittenSpan.ToArray();
+    }
+
+    static byte[] SubscribeBody(long key, int op, GrainPosition? after = null, long committed = 0, GrainPosition? start = null)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        LongCodec.Write(writer, key);
+        BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), op);
+        writer.Advance(sizeof(int));
+        GrainWire.WriteSubscribeCursor(writer, after, committed, start);
+        return writer.WrittenSpan.ToArray();
+    }
+
+    [LoopbackAliasFact]
+    public async Task NetworkSubscriptionResumesBeforeItsFirstEvent()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: false, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        await using var link = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(10_000));
+
+        static GrainHandler<long, CounterState> Publish(byte value) => (call, _, _) =>
+        {
+            call.AddEvent(new byte[] { value });
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        };
+
+        (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true), Publish(1), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        await using var initial = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+        (await initial.MoveNextAsync()).Should().BeTrue();
+        GrainReply admission = GrainWire.ReadResponse(initial.Current);
+        admission.Status.Should().Be(CallStatus.Ok);
+        ReadOnlySpan<byte> result = admission.Result.Span;
+        GrainWire.ReadSubscribeStart(ref result, out GrainPosition start, out long committed);
+        await initial.DisposeAsync();
+
+        (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 2, 1, true), Publish(2), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        await using var resumed = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6, committed: committed, start: start), limit.Token).GetAsyncEnumerator(limit.Token);
+        (await resumed.MoveNextAsync()).Should().BeTrue();
+        GrainWire.ReadResponse(resumed.Current).Status.Should().Be(CallStatus.Ok);
+        (await resumed.MoveNextAsync()).Should().BeTrue();
+        StreamItem next = GrainWire.ReadStreamItem(resumed.Current);
+        next.Kind.Should().Be(StreamItemKind.Event);
+        next.Data.ToArray().Should().Equal(2);
+    }
+
+    [LoopbackAliasFact]
+    public async Task SubscriptionDeliversEventsAndEnforcesItsAdmissionLimit()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (call, _, _) =>
+            {
+                call.State.Value += 1000;
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }, Durable: false, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true, maxSubscriptions: 1);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        await using var link = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(10_000));
+
+        var write = new ArrayBufferWriter<byte>();
+        GrainWire.WriteRequestPrefix(write, 43, 1, 0);
+        LongCodec.Write(write, key);
+        BinaryPrimitives.WriteInt32LittleEndian(write.GetSpan(sizeof(int)), 6);
+        write.Advance(sizeof(int));
+        GrainReply forbidden = GrainWire.ReadResponse(await link.GrainsPeer.InvokeAsync(cluster.Id, Unit, write.WrittenSpan.ToArray(), limit.Token));
+        forbidden.Status.Should().Be(CallStatus.Failed, "a stream operation must never execute as a write");
+
+        byte[] malformed = SubscribeBody(key, 6);
+        malformed[^2] = 2;
+        await using (IAsyncEnumerator<ReadOnlyMemory<byte>> bad = link.GrainsPeer.Subscribe(cluster.Id, Unit, malformed, limit.Token).GetAsyncEnumerator(limit.Token))
+            await FluentActions.Awaiting(async () => await bad.MoveNextAsync()).Should().ThrowAsync<InvalidOperationException>();
+        cluster.Nodes[leader]!.RejectedCalls.Should().BeGreaterThan(0);
+
+        await using (IAsyncEnumerator<ReadOnlyMemory<byte>> invalid = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 0), limit.Token).GetAsyncEnumerator(limit.Token))
+        {
+            (await invalid.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadResponse(invalid.Current).Status.Should().Be(CallStatus.Failed);
+        }
+
+        await using IAsyncEnumerator<ReadOnlyMemory<byte>> first = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+        (await first.MoveNextAsync()).Should().BeTrue();
+        GrainWire.ReadResponse(first.Current).Status.Should().Be(CallStatus.Ok);
+
+        await using (IAsyncEnumerator<ReadOnlyMemory<byte>> capped = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token))
+        {
+            (await capped.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadResponse(capped.Current).Status.Should().Be(CallStatus.Failed);
+        }
+
+        GrainReply reply = await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true),
+            static (call, _, _) =>
+            {
+                call.AddEvent(new byte[] { 17 });
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }, default, limit.Token);
+        reply.Status.Should().Be(CallStatus.Ok);
+        (await first.MoveNextAsync()).Should().BeTrue();
+        StreamItem item = GrainWire.ReadStreamItem(first.Current);
+        item.Kind.Should().Be(StreamItemKind.Event);
+        item.Data.ToArray().Should().Equal(17);
+
+        await first.DisposeAsync();
+        bool recovered = false;
+        while (!recovered)
+        {
+            await using IAsyncEnumerator<ReadOnlyMemory<byte>> replacement = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+            (await replacement.MoveNextAsync()).Should().BeTrue();
+            CallStatus status = GrainWire.ReadResponse(replacement.Current).Status;
+            status.Should().BeOneOf(CallStatus.Ok, CallStatus.Failed);
+            recovered = status == CallStatus.Ok;
+            if (!recovered) await Task.Delay(20, limit.Token);
+        }
+    }
+
+    [LoopbackAliasFact]
+    public async Task NetworkSubscriptionResumesAfterLeaderLoss()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: true, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true, handoff: false);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        await using var link = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(20_000));
+        await using IAsyncEnumerator<ReadOnlyMemory<byte>> first = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+        (await first.MoveNextAsync()).Should().BeTrue();
+        GrainWire.ReadResponse(first.Current).Status.Should().Be(CallStatus.Ok);
+
+        static GrainHandler<long, CounterState> Publish(byte value) => (call, _, _) =>
+        {
+            call.AddEvent(new byte[] { value });
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        };
+
+        GrainReply reply = await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true), Publish(1), default, limit.Token);
+        reply.Status.Should().Be(CallStatus.Ok);
+        (await first.MoveNextAsync()).Should().BeTrue();
+        StreamItem seen = GrainWire.ReadStreamItem(first.Current);
+        seen.Data.ToArray().Should().Equal(1);
+
+        await cluster.StopAsync(leader);
+        Eventually(() => Enumerable.Range(0, 3).Any(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true }));
+        int successor = Enumerable.Range(0, 3).Single(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true });
+        int successorPort = int.Parse(cluster.Options(successor).Hosts[successor].Address.Split(':')[1]);
+        await using var nextLink = new GrainsPeerLink(Ip(successor), successorPort, ClientCert, TestCertificates.TrustOnly(Ca));
+        IAsyncEnumerator<ReadOnlyMemory<byte>>? resumed = null;
+        try
+        {
+            while (resumed is null)
+            {
+                IAsyncEnumerator<ReadOnlyMemory<byte>> attempt = nextLink.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6, seen.Position, seen.Committed), limit.Token).GetAsyncEnumerator(limit.Token);
+                (await attempt.MoveNextAsync()).Should().BeTrue();
+                CallStatus status = GrainWire.ReadResponse(attempt.Current).Status;
+                if (status == CallStatus.Ok) resumed = attempt;
+                else
+                {
+                    status.Should().BeOneOf(CallStatus.NotLeader, CallStatus.Electing);
+                    await attempt.DisposeAsync();
+                    await Task.Delay(20, limit.Token);
+                }
+            }
+
+            reply = await cluster.Units[successor]!.InvokeAsync(new CallRequest<long>(42, key, 2, 1, true), Publish(2), default, limit.Token);
+            reply.Status.Should().Be(CallStatus.Ok);
+            (await resumed.MoveNextAsync()).Should().BeTrue();
+            StreamItem next = GrainWire.ReadStreamItem(resumed.Current);
+            next.Kind.Should().Be(StreamItemKind.Event);
+            next.Data.ToArray().Should().Equal(2);
+            next.Position.Index.Should().BeGreaterThan(seen.Position.Index);
+        }
+        finally
+        {
+            if (resumed is not null) await resumed.DisposeAsync();
+        }
+    }
+
+    [LoopbackAliasFact]
+    public async Task RouterSubscriptionResumesBeforeFirstEventAfterLeaderLoss()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: true, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true, handoff: false);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(30_000));
+        await using var subscription = router.SubscribeAsync(key, 6, null, limit.Token).GetAsyncEnumerator(limit.Token);
+        Task<bool> next = subscription.MoveNextAsync().AsTask();
+        try
+        {
+            Eventually(() => router.CachedLeader(partition) == leader);
+            await cluster.StopAsync(leader);
+            Eventually(() => Enumerable.Range(0, 3).Any(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true }));
+            int successor = Enumerable.Range(0, 3).Single(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true });
+            Eventually(() => cluster.Units[successor]!.Replica(partition)!.ReadAsync(key, 0).GetAwaiter().GetResult().Reply.Status == CallStatus.Ok);
+            GrainReply reply = await cluster.Units[successor]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true),
+                static (call, _, _) =>
+                {
+                    call.AddEvent(new byte[] { 1 });
+                    return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+                }, default, limit.Token);
+            reply.Status.Should().Be(CallStatus.Ok);
+            (await next).Should().BeTrue();
+            subscription.Current.Kind.Should().Be(StreamItemKind.Event);
+            subscription.Current.Data.ToArray().Should().Equal(1);
+        }
+        finally
+        {
+            if (!next.IsCompleted)
+            {
+                limit.Cancel();
+                try { await next; } catch (OperationCanceledException) { }
+            }
+        }
+    }
+
+    [LoopbackAliasFact]
+    public async Task RouterResumesRepeatedReplayOverflowsAfterLeaderLoss()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: true, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(
+            partitionOptions: new PartitionOptions { SubscriberBuffer = 2 },
+            operations: operations, publishesEvents: true, handoff: false);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(30_000));
+        await using var subscription = router.SubscribeAsync(key, 6, null, limit.Token).GetAsyncEnumerator(limit.Token);
+        Task<bool> next = subscription.MoveNextAsync().AsTask();
+        Eventually(() => router.CachedLeader(partition) == leader);
+
+        static GrainHandler<long, CounterState> Publish(byte value) => (call, _, _) =>
+        {
+            call.AddEvent(new byte[] { value });
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        };
+
+        (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true), Publish(1), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        (await next).Should().BeTrue();
+        StreamItem first = subscription.Current;
+        first.Data.ToArray().Should().Equal(1);
+
+        await cluster.StopAsync(leader);
+        Eventually(() => Enumerable.Range(0, 3).Any(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true }));
+        int successor = Enumerable.Range(0, 3).Single(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true });
+        Eventually(() => cluster.Units[successor]!.Replica(partition)!.ReadAsync(key, 0).GetAwaiter().GetResult().Reply.Status == CallStatus.Ok);
+        for (byte value = 2; value <= 6; value++)
+            (await cluster.Units[successor]!.InvokeAsync(new CallRequest<long>(42, key, value, value - 1, true), Publish(value), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+
+        int port = int.Parse(cluster.Options(successor).Hosts[successor].Address.Split(':')[1]);
+        await using (var link = new GrainsPeerLink(Ip(successor), port, ClientCert, TestCertificates.TrustOnly(Ca)))
+        await using (var replay = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6, first.Position, first.Committed), limit.Token).GetAsyncEnumerator(limit.Token))
+        {
+            (await replay.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadResponse(replay.Current).Status.Should().Be(CallStatus.Ok);
+            (await replay.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadStreamItem(replay.Current).Data.ToArray().Should().Equal(2);
+            (await replay.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadStreamItem(replay.Current).Data.ToArray().Should().Equal(3);
+            (await replay.MoveNextAsync()).Should().BeTrue();
+            GrainWire.ReadStreamItem(replay.Current).Kind.Should().Be(StreamItemKind.Overflow);
+        }
+
+        for (byte expected = 2; expected <= 6; expected++)
+        {
+            (await subscription.MoveNextAsync()).Should().BeTrue();
+            subscription.Current.Kind.Should().Be(StreamItemKind.Event);
+            subscription.Current.Data.ToArray().Should().Equal(expected);
+        }
+    }
+
+    [LoopbackAliasFact]
+    public async Task RouterResumesAfterRealTransportBufferOverflow()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: true, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(
+            partitionOptions: new PartitionOptions { SnapshotMinBytes = 1 << 30 },
+            operations: operations, publishesEvents: true, maxSubscriptions: 1);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        await using var probe = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(60_000));
+        await using var subscription = router.SubscribeAsync(key, 6, null, limit.Token).GetAsyncEnumerator(limit.Token);
+        Task<bool> next = subscription.MoveNextAsync().AsTask();
+        Eventually(() => router.CachedLeader(partition) == leader);
+
+        static GrainHandler<long, CounterState> Publish(byte value, int size) => (call, _, _) =>
+        {
+            byte[] data = new byte[size];
+            data[0] = value;
+            call.AddEvent(data);
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        };
+
+        (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true), Publish(1, 1), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        (await next).Should().BeTrue();
+        subscription.Current.Data.Span[0].Should().Be(1);
+
+        async Task<CallStatus> Admission()
+        {
+            await using var attempt = probe.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+            (await attempt.MoveNextAsync()).Should().BeTrue();
+            return GrainWire.ReadResponse(attempt.Current).Status;
+        }
+
+        (await Admission()).Should().Be(CallStatus.Failed, "the original subscription occupies the only slot");
+        for (byte value = 2; value <= 18; value++)
+            (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, value, value - 1, true), Publish(value, 1 << 20), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+
+        CallStatus status;
+        while ((status = await Admission()) != CallStatus.Ok)
+        {
+            status.Should().Be(CallStatus.Failed);
+            await Task.Delay(20, limit.Token);
+        }
+        cluster.Units[leader]!.Replica(partition)!.IsLeader.Should().BeTrue();
+
+        for (byte expected = 2; expected <= 18; expected++)
+        {
+            (await subscription.MoveNextAsync()).Should().BeTrue();
+            subscription.Current.Kind.Should().Be(StreamItemKind.Event);
+            subscription.Current.Data.Length.Should().Be(1 << 20);
+            subscription.Current.Data.Span[0].Should().Be(expected);
+        }
+    }
+
+    [LoopbackAliasFact]
+    public async Task RouterSubscriptionResumesAutomaticallyAfterLeaderLoss()
+    {
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: true, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true, handoff: false);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(30_000));
+        await using var subscription = router.SubscribeAsync(key, 6, null, limit.Token).GetAsyncEnumerator(limit.Token);
+        Task<bool> next = subscription.MoveNextAsync().AsTask();
+        Eventually(() => router.CachedLeader(partition) == leader);
+
+        static GrainHandler<long, CounterState> Publish(byte value) => (call, _, _) =>
+        {
+            call.AddEvent(new byte[] { value });
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        };
+
+        (await cluster.Units[leader]!.InvokeAsync(new CallRequest<long>(42, key, 1, 0, true), Publish(1), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        (await next).Should().BeTrue();
+        subscription.Current.Data.ToArray().Should().Equal(1);
+        next = subscription.MoveNextAsync().AsTask();
+
+        await cluster.StopAsync(leader);
+        Eventually(() => Enumerable.Range(0, 3).Any(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true }));
+        int successor = Enumerable.Range(0, 3).Single(i => cluster.Units[i]?.Replica(partition) is { IsLeader: true });
+        Eventually(() => cluster.Units[successor]!.Replica(partition)!.ReadAsync(key, 0).GetAwaiter().GetResult().Reply.Status == CallStatus.Ok);
+        (await cluster.Units[successor]!.InvokeAsync(new CallRequest<long>(42, key, 2, 1, true), Publish(2), default, limit.Token)).Status.Should().Be(CallStatus.Ok);
+        (await next).Should().BeTrue();
+        subscription.Current.Kind.Should().Be(StreamItemKind.Event);
+        subscription.Current.Data.ToArray().Should().Equal(2);
     }
 
     [LoopbackAliasFact]
@@ -155,32 +586,34 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         node.UnidentifiedFrames.Should().Be(1);
     }
 
+    // La huella de genesis (fundadores, zonas, MaxHosts) viaja en lugar del epoch: otro cluster se descarta; el mismo con otro epoch se
+    // atiende (P4: una lista nueva se aplica host a host).
     [LoopbackAliasFact]
-    public async Task FrameFromOtherEpochIsDropped()
+    public async Task FrameFromAnotherClusterIsDropped()
     {
         await using var cluster = new NetworkCluster();
         GrainsNode node = await cluster.StartAsync(0);
 
-        await using (var stale = new LslRaftTransport(cluster.Topology(epoch: 2), 1, HostCerts[1], Ca))
+        await using (var foreign = new LslRaftTransport(cluster.Topology(epoch: 1, capacity: 4), 1, HostCerts[1], Ca))
         {
-            stale.Bind(1, static (_, _) => { });
-            await stale.SendAsync(0, PreVote(2, 1), default);
+            foreign.Bind(1, static (_, _) => { });
+            await foreign.SendAsync(0, PreVote(2, 1), default);
             Eventually(() => node.EpochMismatchFrames == 1);
         }
 
         cluster.Units[0]!.LiveReplicas.Should().Be(0);
 
-        await using (var current = new LslRaftTransport(cluster.Topology(epoch: 1), 1, HostCerts[1], Ca))
+        await using (var newer = new LslRaftTransport(cluster.Topology(epoch: 2), 1, HostCerts[1], Ca))
         {
-            current.Bind(1, static (_, _) => { });
-            await current.SendAsync(0, PreVote(2, 1), default);
+            newer.Bind(1, static (_, _) => { });
+            await newer.SendAsync(0, PreVote(2, 1), default);
             Eventually(() => cluster.Units[0]!.LiveReplicas == 1);
         }
 
         node.EpochMismatchFrames.Should().Be(1);
 
-        // Un cliente de otro epoch se rechaza: su llamada nunca se sirve.
-        await using GrainsClient client = GrainsClient.Create(cluster.Options(null, epoch: 2), ClientCert, Ca);
+        // Un cliente de otro cluster se rechaza: su llamada nunca se sirve.
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null, capacity: 4), ClientCert, Ca);
         await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions { AttemptTimeoutMs = 300 });
         using var abandon = new CancellationTokenSource();
         Task<ReadOnlyMemory<byte>> call = router.CallAsync(1, false, Args(0, 1), abandon.Token).AsTask();
@@ -190,6 +623,69 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         await abandoned.Should().ThrowAsync<OperationCanceledException>();
     }
 
+    // P4 por red (TCP + TLS mutuo): un host anadido toma particiones y uno quitado las suelta y se para, sin perder ni repetir escrituras:
+    // por clave, cada [Durable] Add(1) devuelve exactamente la cuenta anterior + 1.
+    [LoopbackAliasFact]
+    public async Task HostsJoinAndLeaveOverTheNetwork()
+    {
+        await using var cluster = new NetworkCluster(maxHosts: 4);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, cluster.Partitions, 3, new GrainRouterOptions());
+
+        long[] keys = [.. Enumerable.Range(1, 16).Select(i => (long)i)];
+        var counts = new long[keys.Length];
+        using var stop = new CancellationTokenSource();
+        Task[] loops = [.. keys.Select((key, k) => Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                long value = Decode(await router.CallAsync(key, true, Args(1, 1), default));
+                value.Should().Be(Volatile.Read(ref counts[k]) + 1, $"key {key}: each [Durable] add applies exactly once");
+                Volatile.Write(ref counts[k], value);
+            }
+        }))];
+        Eventually(() => counts.All(c => Volatile.Read(ref c) > 0), 30_000);
+
+        await cluster.GrowAsync(client);
+        Eventually(() => Enumerable.Range(0, cluster.Partitions).Any(p =>
+            cluster.Units.Any(u => u?.Replica(p) is { IsLeader: true } r && r.Configuration.IsVoter(4) && r.Configuration.Learners.Count == 0)), 30_000);
+
+        cluster.Remove(0, client);
+        Eventually(() => cluster.Nodes[0]!.LiveReplicas == 0, 30_000);
+        await cluster.StopAsync(0);
+
+        long[] before = [.. counts];
+        Eventually(() => Enumerable.Range(0, keys.Length).All(k => Volatile.Read(ref counts[k]) > before[k]), 30_000);
+        stop.Cancel();
+        await Task.WhenAll(loops);
+        cluster.Nodes.Where(n => n is not null).Sum(n => n!.EpochMismatchFrames).Should().Be(0);
+    }
+    // P4: lo que fija la configuracion de arranque (genesis, y particiones y replicas de cada unidad) no cambia entre arranques del host:
+    // con otro valor calcularia otros votantes de arranque.
+    [Fact]
+    public async Task HostRefusesToStartWithAnotherGenesis()
+    {
+        using var dir = new TestDirectory();
+        int[] ports = [FreePort(Ip(0)), 1001, 1002];
+        async Task StartAsync(int partitions, int? maxHosts = null)
+        {
+            var options = new GrainsOptions
+            {
+                Self = 0, StatePath = dir.File, MaxHosts = maxHosts, HandoffTimeoutMs = 0,
+                Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+            };
+            await using GrainsNode node = GrainsNode.Create(options, HostCerts[0], Ca, ClusterTestKit.Raft);
+            node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3 }, new PartitionOptions(), Operations);
+            await node.StartAsync();
+        }
+
+        await StartAsync(4);
+        await StartAsync(4);
+        Func<Task> otherPartitions = () => StartAsync(8), otherCapacity = () => StartAsync(4, maxHosts: 4);
+        await otherPartitions.Should().ThrowAsync<InvalidOperationException>().WithMessage("*unit*");
+        await otherCapacity.Should().ThrowAsync<InvalidOperationException>().WithMessage("*genesis*");
+    }
     [LoopbackAliasFact]
     public async Task StuckPeerDoesNotDelayOthers()
     {
@@ -208,10 +704,10 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         Eventually(cluster.AllLed);
 
         // Cada plazo vencido libera la conexion atascada (y su socket) antes de abrir otra: el par atascado no acumula sockets
-        // (uno abierto por emisor, hosts 0 y 2).
+        // (uno abierto por emisor, hosts 0 y 2). La conexion siguiente al tercer plazo se abre de forma asincrona: se espera, no se lee ya.
         Eventually(() => node.PeerStats(1).Timeouts >= 3, 20_000);
+        Eventually(() => stuck.Accepted >= 4);
         Eventually(() => stuck.Open <= 2);
-        stuck.Accepted.Should().BeGreaterThanOrEqualTo(4);
         node.PeerStats(1).Sent.Should().Be(0);
         node.PeerStats(2).Failed.Should().Be(0);
     }
@@ -362,8 +858,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             Phase($"all led");
             await cluster.StartAsync(i);
             GrainUnit<long, LongCodec, CounterState, CounterCodec> back = cluster.Units[i]!;
-            // De vuelta = cada replica sigue a un lider en esta encarnacion (sus enlaces estan arriba). Con LocalLog ya vota al arrancar, pero
-            // parar otro antes haria que un handoff hacia ella esperase a la reconexion del par (ConnectTimeoutMs).
+            // De vuelta = cada replica sigue a un lider en esta encarnacion. Con LocalLog ya vota al arrancar; los pares reconectan en su
+            // siguiente envio (un connect a un host aun caido falla en el acto, SendToAStoppedPeerFailsAtOnce).
             Eventually(() => Enumerable.Range(0, partitions).All(p => back.Replica(p) is { Recovering: false, Leader: not 0 }), 60_000);
             Phase($"host {i} back");
         }
@@ -385,6 +881,22 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         double maxMs = maxTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         output.WriteLine($"calls {calls}, failures {failures}, longest call during the restarts {maxMs:F1} ms");
         maxMs.Should().BeLessThan(ClusterTime.Ms(ClusterTestKit.Raft.ElectionTimeoutMinMs), "a planned stop pays a round trip, not an election timeout");
+    }
+
+    // Windows reintenta ~2 s un SYN rechazado: un envio a un par parado debe fallar ya y no retener su cola (un solo Deliver en vuelo)
+    // hasta ConnectTimeoutMs, o un host que vuelve de un reinicio no recibe nada de ese par hasta que vence el connect empezado mientras
+    // estaba caido (reinicio rodante: un lider recien transferido a el esperaba asi ~300 ms el ack del tercer host).
+    [LoopbackAliasFact]
+    public async Task SendToAStoppedPeerFailsAtOnce()
+    {
+        var topology = new GrainTopology(1, [new GrainHostInfo($"{Ip(0)}:{FreePort(Ip(0))}", null), new GrainHostInfo($"{Ip(1)}:{FreePort(Ip(1))}", null)]);
+        await using var transport = new LslRaftTransport(topology, 0, HostCerts[0], Ca, connectTimeoutMs: 5_000);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await transport.SendAsync(1, new byte[] { 1 }, default);
+        while (transport.Stats(1) is { Failed: 0 } && watch.ElapsedMilliseconds < 10_000) await Task.Delay(5);
+
+        transport.Stats(1).Should().Match<PeerSendStats>(s => s.Failed == 1 && s.Timeouts == 0);
+        watch.ElapsedMilliseconds.Should().BeLessThan(500, "a refused connect fails at once instead of holding the peer's queue");
     }
 
     // P3b: con LocalLog (por defecto) el cluster entero parado y vuelto conserva el estado, y sus particiones eligen lider sin esperar a una llamada.
@@ -422,6 +934,112 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             BinaryPrimitives.ReadInt64LittleEndian(value.Span).Should().Be(key % 3 + 1, $"key {key}");
         }
     }
+
+    // P4d: los lideres suben sus snapshots; un cluster con todo el estado perdido (directorios nuevos) arranca desde ellos. Con Memory, ademas,
+    // un reinicio completo pierde el estado: la restauracion es la unica forma de recuperarlo.
+    [LoopbackAliasFact]
+    public Task ExportedSnapshotsRestoreAWipedLocalLogCluster() => RestoresAWipedCluster(GrainDurability.LocalLog);
+
+    [LoopbackAliasFact]
+    public Task ExportedSnapshotsRestoreAWipedMemoryCluster() => RestoresAWipedCluster(GrainDurability.Memory);
+
+    static async Task RestoresAWipedCluster(GrainDurability durability)
+    {
+        // Pocas claves: quedan particiones sin datos (ni snapshot) que tras restaurar deben arrancar vacias y votar.
+        const int keys = 4;
+        var storage = new MemoryGrainStorage();
+        // Umbrales por defecto (1024 entradas): con pocas escrituras solo hay snapshot porque la exportacion lo pide.
+        await using var cluster = new NetworkCluster(durability: durability);
+        cluster.BeforeStart = node =>
+        {
+            node.ExportSnapshotsTo(storage, TimeSpan.FromMilliseconds(20));
+            return Task.CompletedTask;
+        };
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        int[] used = [.. Enumerable.Range(0, keys).Select(k => cluster.Units[0]!.PartitionOf(k)).Distinct()];
+
+        await using (GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca))
+        await using (GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions()))
+        {
+            for (long key = 0; key < keys; key++)
+            {
+                for (int n = 0; n <= key % 3; n++) await router.CallAsync(key, true, Args(1, 1), default);
+            }
+
+            // Las respuestas [Durable] llegan con lo aplicado en el lider: el almacen tiene todas las escrituras cuando cubre su indice aplicado.
+            foreach (int p in used)
+            {
+                var leader = cluster.Units.Select(u => u!.Replica(p)).Single(r => r is { IsLeader: true })!;
+                Eventually(() => leader.AppliedIndex > 0 && StoredIndex(storage, cluster.Id, p) >= leader.AppliedIndex, 10_000);
+            }
+        }
+
+        for (int i = 0; i < 3; i++) await cluster.StopAsync(i);
+        for (int i = 0; i < 3; i++) cluster.Wipe(i);
+
+        // Restaurar exige ExistingCluster (un host vaciado sin restaurar vuelve como aprendiz).
+        cluster.BeforeStart = node => node.RestoreSnapshotsAsync(storage);
+        await FluentActions.Awaiting(() => cluster.StartAsync(0)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*ExistingCluster*");
+        cluster.Wipe(0);
+        cluster.Existing = true;
+        var restored = new List<int>();
+        cluster.BeforeStart = async node => restored.Add(await node.RestoreSnapshotsAsync(storage));
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        restored.Should().HaveCount(3).And.AllSatisfy(n => n.Should().BeGreaterThanOrEqualTo(used.Length));
+        for (int i = 0; i < 3; i++)
+        {
+            foreach (int p in used) cluster.Units[i]!.Replica(p).Should().NotBeNull().And.Match<PartitionReplica<long, LongCodec, CounterState, CounterCodec>>(r => !r.Recovering);
+        }
+
+        Eventually(() => used.All(p => cluster.Units.Any(u => u!.Replica(p) is { IsLeader: true })), 30_000);
+        await using (GrainsClient again = GrainsClient.Create(cluster.Options(null), ClientCert, Ca))
+        await using (GrainRouter<long, LongCodec> reader = again.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions()))
+        {
+            for (long key = 0; key < keys; key++)
+            {
+                ReadOnlyMemory<byte> value = await reader.CallAsync(key, true, Args(1, 0), default);
+                BinaryPrimitives.ReadInt64LittleEndian(value.Span).Should().Be(key % 3 + 1, $"key {key}");
+            }
+
+            long empty = Enumerable.Range(0, 1000).First(k => !used.Contains(cluster.Units[0]!.PartitionOf(k)));
+            BinaryPrimitives.ReadInt64LittleEndian((await reader.CallAsync(empty, true, Args(1, 5), default)).Span).Should().Be(5, "a partition without a snapshot starts empty and elects a leader");
+        }
+
+        // Solo sobre un estado vacio: un host con estado no se restaura (y arranca sin tocar nada).
+        await cluster.StopAsync(0);
+        cluster.BeforeStart = node => node.RestoreSnapshotsAsync(storage);
+        await FluentActions.Awaiting(() => cluster.StartAsync(0)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*empty*");
+
+        // Un registro de otro cluster (o alterado) se rechaza antes de escribir nada.
+        cluster.Wipe(0);
+        byte[] key0 = ExternalSnapshots.Key(cluster.Id, Unit, used[0]);
+        byte[] tampered = (await storage.ReadAsync(ExternalSnapshots.StorageUnit, key0)).State!;
+        tampered[1] ^= 1;
+        await storage.WriteAsync(ExternalSnapshots.StorageUnit, key0, tampered, (await storage.ReadAsync(ExternalSnapshots.StorageUnit, key0)).Etag);
+        await FluentActions.Awaiting(() => cluster.StartAsync(0)).Should().ThrowAsync<InvalidDataException>();
+    }
+
+    // P4d: la subida nunca sustituye un snapshot mas nuevo del almacen (un lider depuesto con uno viejo); uno mas viejo, de otro cluster o
+    // mal formado, si.
+    [Fact]
+    public async Task ExportNeverReplacesANewerStoredSnapshot()
+    {
+        var storage = new MemoryGrainStorage();
+        RaftSnapshot Snapshot(long index) => new(index, 1, new RaftConfig(1, [1, 2, 3]).Encode());
+
+        (await ExternalSnapshots.ExportAsync(storage, 7, Unit, 0, Snapshot(10))).Should().Be(10);
+        (await ExternalSnapshots.ExportAsync(storage, 7, Unit, 0, Snapshot(5))).Should().Be(10);
+        StoredIndex(storage, 7, 0).Should().Be(10);
+        (await ExternalSnapshots.ExportAsync(storage, 7, Unit, 0, Snapshot(12))).Should().Be(12);
+        StoredIndex(storage, 7, 0).Should().Be(12);
+
+        await storage.WriteAsync(ExternalSnapshots.StorageUnit, ExternalSnapshots.Key(7, Unit, 1), new byte[] { 9, 9, 9 }, null);
+        (await ExternalSnapshots.ExportAsync(storage, 7, Unit, 1, Snapshot(3))).Should().Be(3);
+        StoredIndex(storage, 7, 1).Should().Be(3);
+    }
+    static long StoredIndex(MemoryGrainStorage storage, long cluster, int partition) =>
+        storage.ReadAsync(ExternalSnapshots.StorageUnit, ExternalSnapshots.Key(cluster, Unit, partition)).AsTask().Result.State is { Length: >= 25 } blob
+            ? BinaryPrimitives.ReadInt64LittleEndian(blob.AsSpan(9)) : 0;
 
     // P3b: un host que vuelve con su log vota en cuanto arranca (no es un aprendiz vacio): parado otro, el que vuelve completa la mayoria.
     [LoopbackAliasFact]
@@ -742,33 +1360,83 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
-        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, bool handoff = true) : IAsyncDisposable
+        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, bool handoff = true,
+        GrainOperation<long, CounterState>[]? operations = null, bool publishesEvents = false, int maxSubscriptions = 10_000, int? maxHosts = null, GrainDurability durability = GrainDurability.LocalLog) : IAsyncDisposable
     {
-        readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2))];
-        readonly TestDirectory[] _dirs = [new(), new(), new()];
+        readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2)), FreePort(Ip(3))];
+        readonly TestDirectory[] _dirs = [new(), new(), new(), new()];
 
-        public GrainsNode?[] Nodes { get; } = new GrainsNode?[3];
+        // P4: lista vigente (hosts y quitados) y su epoch; Grow/Remove la cambian y la aplican a los nodos vivos.
+        int _hosts = 3;
+        long _epoch = 1;
+        readonly HashSet<int> _removed = new();
 
-        public GrainUnit<long, LongCodec, CounterState, CounterCodec>?[] Units { get; } = new GrainUnit<long, LongCodec, CounterState, CounterCodec>?[3];
+        public GrainsNode?[] Nodes { get; } = new GrainsNode?[maxHosts ?? 3];
 
-        public GrainsOptions Options(int? self, long epoch = 1) => new()
+        public GrainUnit<long, LongCodec, CounterState, CounterCodec>?[] Units { get; } = new GrainUnit<long, LongCodec, CounterState, CounterCodec>?[maxHosts ?? 3];
+
+        // capacity: MaxHosts (forma parte de la genesis: otro valor es otro cluster). Sin epoch: la lista vigente.
+        public GrainsOptions Options(int? self, long? epoch = null, int? capacity = null) => new()
         {
-            Epoch = epoch,
+            Epoch = epoch ?? _epoch,
+            MaxHosts = capacity ?? maxHosts,
+            Founders = maxHosts is null ? null : 3,
             Self = self,
             StatePath = self is int i ? _dirs[i].File : null,
             ConnectTimeoutMs = connectTimeoutMs,
+            MaxSubscriptions = maxSubscriptions,
+            ExistingCluster = Existing,
             // Sin handoff, parar un host es una caida para el cluster.
             HandoffTimeoutMs = handoff ? new GrainsOptions().HandoffTimeoutMs : 0,
-            Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}" })],
+            Hosts = [.. Enumerable.Range(0, _hosts).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{_ports[i]}", Removed = _removed.Contains(i) })],
         };
 
-        public GrainTopology Topology(long epoch) => new(epoch, [.. Enumerable.Range(0, 3).Select(i => new GrainHostInfo($"{Ip(i)}:{_ports[i]}", null))]);
+        // P4: anade el host 3 (lo arranca con la lista nueva) y la aplica a los demas y al cliente.
+        public async Task GrowAsync(GrainsClient client)
+        {
+            _hosts = 4;
+            _epoch++;
+            ApplyToAll(client);
+            await StartAsync(3);
+        }
+
+        // P4: quita el host i de la lista en todos (el sigue sirviendo hasta que sus replicas salen).
+        public void Remove(int i, GrainsClient client)
+        {
+            _removed.Add(i);
+            _epoch++;
+            ApplyToAll(client);
+        }
+
+        void ApplyToAll(GrainsClient client)
+        {
+            for (int i = 0; i < Nodes.Length; i++) Nodes[i]?.ApplyTopology(Options(i));
+            client.ApplyTopology(Options(null));
+        }
+
+        // Huella de genesis del cluster: va en el campo epoch de tramas y llamadas (P4).
+        public long Id => (long)new GrainTopology(1, [.. Enumerable.Range(0, 3).Select(i => new GrainHostInfo($"{Ip(i)}:{_ports[i]}", null))],
+            maxHosts is null ? null : 3, maxHosts).Genesis;
+
+        public GrainTopology Topology(long epoch, int? capacity = null) =>
+            new(epoch, [.. Enumerable.Range(0, 3).Select(i => new GrainHostInfo($"{Ip(i)}:{_ports[i]}", null))], capacity: capacity);
 
         public async Task<GrainsNode> StartAsync(int i)
         {
             GrainsNode node = GrainsNode.Create(Options(i), HostCerts[i], Ca, ClusterTestKit.Raft, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs });
-            Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3 }, partitionOptions ?? new PartitionOptions(), Operations);
-            await node.StartAsync();
+            Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3, PublishesEvents = publishesEvents, Durability = durability }, partitionOptions ?? new PartitionOptions(), operations ?? Operations);
+            try
+            {
+                if (BeforeStart is not null) await BeforeStart(node);
+                await node.StartAsync();
+            }
+            catch
+            {
+                Units[i] = null;
+                await node.DisposeAsync();
+                throw;
+            }
+
             return Nodes[i] = node;
         }
 
@@ -794,6 +1462,21 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
 
         public bool AllLed() => Enumerable.Range(0, partitions).All(p => Units.Any(u => u?.Replica(p) is { IsLeader: true }));
+
+        public int Partitions => partitions;
+
+        // P4: el cluster ya arranco (GrainsOptions.ExistingCluster) en los hosts que se arranquen despues.
+        public bool Existing { get; set; }
+
+        // P4d: entre AddUnit y StartAsync de cada host (exportar o restaurar snapshots).
+        public Func<GrainsNode, Task>? BeforeStart { get; set; }
+
+        // P4d: un host parado pierde todo su estado (directorio nuevo).
+        public void Wipe(int i)
+        {
+            _dirs[i].Dispose();
+            _dirs[i] = new TestDirectory();
+        }
 
         // Pierde el WAL de un host parado (el archivo de estado duro queda): como actualizar desde Memory.
         public void DeleteLog(int i) => Directory.Delete(_dirs[i].File + ".log", recursive: true);

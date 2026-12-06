@@ -38,7 +38,10 @@ public sealed class GrainsClientWriter : LslClientWriter
         if (op.Unit.Contract.Symbol is { } contract
             && models.TryGetValue(contract, out var model) && model is { IsValid: true }
             && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed)
-            w.Append(model.IsPlaced
+            w.Append(routed.StreamEvent is { } eventType
+                ? Network + "GrainStreamCallSite.Of<" + model.KeyFullName + ", " + model.Field + "_Key, " + Wire.Name(eventType) + ">("
+                    + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + model.Field + "_Event.Read, " + w.Lower + ")"
+                : model.IsPlaced
                 ? Network + "PlacedCallSite.Of(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + w.Lower + ")"
                 : routed.ReadStalenessMs >= 0
                 ? Network + "GrainCallSite.OfRead(" + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", "
@@ -147,6 +150,7 @@ public sealed class GrainsClientWriter : LslClientWriter
                     """);
 
             Wire.KeyCodec(code, u.Field + "_Key", u.KeyType!);
+            if (u.StreamEventType is { } eventType) Wire.EventCodec(code, u.Field + "_Event", eventType);
         }
 
         return code.Append("}\n").ToString().Replace("\r\n", "\n");

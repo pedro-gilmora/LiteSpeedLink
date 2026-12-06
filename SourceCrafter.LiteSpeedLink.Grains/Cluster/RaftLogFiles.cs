@@ -19,14 +19,19 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// reescribe cada particion anclada en el (copy-forward: Reset con su snapshot actual mas el sufijo vivo).
 /// <para>
 /// Un snapshot que el log contiene (compactacion, o uno instalado que coincide) no se escribe: el WAL ya tiene esos entries, asi que se
-/// guarda de forma perezosa en el copy-forward (una vez por rotacion de segmento, no cada SnapshotEveryEntries). Solo uno que sustituye
-/// el log (instalacion de un seguidor atrasado) se escribe en la barrera, con fsync del fichero y del registro.
+/// guarda de forma perezosa en el copy-forward (una vez por rotacion de segmento, no cada SnapshotEveryEntries): si es pequeno, dentro del
+/// propio frame (InlineSnapshot, un solo fsync para todas las particiones); si no, en su fichero. Solo uno que sustituye el log
+/// (instalacion de un seguidor atrasado) se escribe en la barrera, con fsync del fichero y del registro.
 /// </para>
 /// </summary>
 internal sealed class RaftLogFiles : IDisposable
 {
     const byte EntriesKind = 3;
     const byte SnapshotKind = 4;
+    // Snapshot con su contenido en el propio registro (copy-forward de uno pequeno): sin fichero, cubierto por el CRC y el fsync del frame.
+    const byte InlineSnapshotKind = 5;
+    // Tope por snapshot para ir en el frame; y, por copy-forward, un cuarto del segmento para todos: el frame no llena el segmento que libera.
+    const int InlineSnapshotMax = 16 * 1024;
     const byte ResetFlag = 1;
     // El log en disco de la particion esta completo (todo lo que la replica confirmo esta aqui): solo entonces se entrega a una replica.
     const byte TrustedFlag = 2;
@@ -58,8 +63,12 @@ internal sealed class RaftLogFiles : IDisposable
     ArrayBufferWriter<byte> _payload = new();
 
     // Guardado por _fileLock: el segmento cabeza y lo escrito frente a lo sincronizado (el timer hace fsync fuera del cerrojo).
+    // Dos handles del segmento cabeza: _head escribe y _headFlush solo hace fsync. Windows serializa la E/S de un handle sincrono, asi
+    // que con uno solo cada escritura esperaba al fsync del intervalo (20-130 ms en un portatil, con el commit parado); y el segmento
+    // nace con su tamano fijado (SetLength), porque una escritura que extiende el fichero tambien espera al fsync de los metadatos.
     readonly object _fileLock = new();
     SafeFileHandle _head;
+    SafeFileHandle _headFlush;
     long _headLength;
     long _writeSeq;
     long _syncedSeq;
@@ -82,6 +91,8 @@ internal sealed class RaftLogFiles : IDisposable
         // Solo al abrir: hubo registros antes del primer Reset (muertos si luego aparece uno).
         public bool Anchored;
         public bool Skipped;
+        // Solo al abrir: el snapshot vigente vino en un registro en linea (su contenido ya esta en el log espejo, no en un fichero).
+        public bool Inline;
     }
 
     // Marker != 0: cambio de confianza (y, con Reset, log vaciado) sin entries.
@@ -110,12 +121,14 @@ internal sealed class RaftLogFiles : IDisposable
         if (_segments.Count == 0)
         {
             _segments.Add(0);
-            _head = CreateSegment(0);
+            (_head, _headFlush) = CreateSegment(0);
         }
         else
         {
-            _head = File.OpenHandle(SegmentPath(_segments[^1]), FileMode.Open, FileAccess.Write, FileShare.Read);
+            // Replay ya recorto lo que siga al ultimo frame valido: la longitud es lo escrito.
+            (_head, _headFlush) = OpenHead(SegmentPath(_segments[^1]), FileMode.Open);
             _headLength = RandomAccess.GetLength(_head);
+            Preallocate();
         }
 
         if (flushMs > 0) _timer = new Timer(static s => ((RaftLogFiles)s!).FlushTick(), this, flushMs, flushMs);
@@ -343,11 +356,17 @@ internal sealed class RaftLogFiles : IDisposable
             _disposed = true;
             try
             {
-                if (_fault is null && _writeSeq != _syncedSeq) RandomAccess.FlushToDisk(_head);
+                // Cierre limpio: sin la cola preasignada (al reabrir no hay que recortarla).
+                if (_fault is null)
+                {
+                    RandomAccess.SetLength(_head, _headLength);
+                    RandomAccess.FlushToDisk(_headFlush);
+                }
             }
             finally
             {
                 _head.Dispose();
+                _headFlush.Dispose();
             }
         }
     }
@@ -375,10 +394,11 @@ internal sealed class RaftLogFiles : IDisposable
     }
 
     // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra. Aqui se guarda el snapshot
-    // de una particion que solo lo tenia en memoria.
+    // de una particion que solo lo tenia en memoria: en el frame si es pequeno (un fsync para todos), si no en su fichero (con el suyo).
     void FreeOldest()
     {
         long oldest = _segments[0];
+        long inlineBudget = _segmentBytes / 4;
         StartPayload();
         _anchored.Clear();
         foreach (var (key, part) in _parts)
@@ -389,8 +409,20 @@ internal sealed class RaftLogFiles : IDisposable
             log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
             if (log.Snapshot is { } snapshot)
             {
-                if (part.FileIndex != snapshot.LastIndex) PersistSnapshot(part, key, snapshot);
-                AppendSnapshot(part, reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                if (snapshot.Data.Length <= InlineSnapshotMax && snapshot.Data.Length <= inlineBudget)
+                {
+                    inlineBudget -= snapshot.Data.Length;
+                    AppendInlineSnapshot(part, key, snapshot);
+                    // El fichero anterior deja de hacer falta cuando este frame es durable (DeleteObsolete va tras el Sync).
+                    if (part.FileIndex >= 0) _obsolete.Add(SnapshotPath(key.Unit, key.Partition, part.FileIndex));
+                    part.FileIndex = -1;
+                }
+                else
+                {
+                    if (part.FileIndex != snapshot.LastIndex) PersistSnapshot(part, key, snapshot);
+                    AppendSnapshot(part, reset: true, key, snapshot.LastIndex, snapshot.LastTerm, part.SnapshotLength, part.SnapshotCrc);
+                }
+
                 AppendEntries(part, reset: false, key, log.FirstIndex, CollectionsMarshal.AsSpan(_slice));
             }
             else
@@ -438,19 +470,19 @@ internal sealed class RaftLogFiles : IDisposable
         }
     }
 
-    // Con _fileLock: el segmento lleno queda sincronizado antes de abrir el siguiente, asi un tail roto solo puede estar en el ultimo.
+    // Con _fileLock: el segmento lleno queda sincronizado antes de abrir el siguiente, asi un tail roto solo puede estar en el ultimo; y
+    // sin su cola preasignada (recortada y durable antes de crear el siguiente), asi que un segmento que no es el ultimo acaba en un frame.
     void Roll()
     {
-        if (_writeSeq != _syncedSeq)
-        {
-            RandomAccess.FlushToDisk(_head);
-            Interlocked.Increment(ref _fsyncs);
-            _syncedSeq = _writeSeq;
-        }
+        RandomAccess.SetLength(_head, _headLength);
+        RandomAccess.FlushToDisk(_headFlush);
+        Interlocked.Increment(ref _fsyncs);
+        _syncedSeq = _writeSeq;
 
         _head.Dispose();
+        _headFlush.Dispose();
         long next = _segments[^1] + 1;
-        _head = CreateSegment(next);
+        (_head, _headFlush) = CreateSegment(next);
         _segments.Add(next);
         _headLength = 0;
     }
@@ -462,7 +494,7 @@ internal sealed class RaftLogFiles : IDisposable
         lock (_fileLock)
         {
             if (_writeSeq == _syncedSeq) return;
-            head = _head;
+            head = _headFlush;
             mark = _writeSeq;
         }
 
@@ -479,7 +511,7 @@ internal sealed class RaftLogFiles : IDisposable
         lock (_fileLock)
         {
             if (_disposed || _fault is not null || _writeSeq == _syncedSeq) return;
-            head = _head;
+            head = _headFlush;
             mark = _writeSeq;
         }
 
@@ -502,11 +534,33 @@ internal sealed class RaftLogFiles : IDisposable
         lock (_fileLock) _syncedSeq = Math.Max(_syncedSeq, mark);
     }
 
-    SafeFileHandle CreateSegment(long n)
+    (SafeFileHandle Write, SafeFileHandle Flush) CreateSegment(long n)
     {
-        var handle = File.OpenHandle(SegmentPath(n), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+        var handles = OpenHead(SegmentPath(n), FileMode.CreateNew);
         if (!OperatingSystem.IsWindows()) FileRaftStateStore.SyncDirectory(_dir);
-        return handle;
+        RandomAccess.SetLength(handles.Write, _segmentBytes);
+        return handles;
+    }
+
+    // Uno escribe y el otro solo hace fsync (FlushFileBuffers vacia el fichero, no un handle): asi el fsync no retiene las escrituras.
+    static (SafeFileHandle Write, SafeFileHandle Flush) OpenHead(string path, FileMode mode)
+    {
+        var write = File.OpenHandle(path, mode, FileAccess.Write, FileShare.ReadWrite);
+        try
+        {
+            return (write, File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite));
+        }
+        catch
+        {
+            write.Dispose();
+            throw;
+        }
+    }
+
+    // Cabeza reabierta: vuelve a tener su tamano fijado (lo escrito no cambia: _headLength).
+    void Preallocate()
+    {
+        if (_headLength < _segmentBytes) RandomAccess.SetLength(_head, _segmentBytes);
     }
 
     uint WriteSnapshotFile(int unit, int partition, RaftSnapshot snapshot)
@@ -546,6 +600,16 @@ internal sealed class RaftLogFiles : IDisposable
         Varint.Write(_payload, crc);
     }
 
+    // Siempre con Reset: solo lo escribe el copy-forward, que reancla la particion.
+    void AppendInlineSnapshot(Part part, (int Unit, int Partition) key, RaftSnapshot snapshot)
+    {
+        AppendHead(InlineSnapshotKind, reset: true, part.Trusted, key);
+        Varint.Write(_payload, (ulong)snapshot.LastIndex);
+        Varint.Write(_payload, (ulong)snapshot.LastTerm);
+        Varint.Write(_payload, (ulong)snapshot.Data.Length);
+        _payload.Write(snapshot.Data.Span);
+    }
+
     // Cada registro lleva la confianza actual de su particion: al reabrir manda la del ultimo aplicado (sobrevive al copy-forward).
     void AppendHead(byte kind, bool reset, bool trusted, (int Unit, int Partition) key)
     {
@@ -556,7 +620,7 @@ internal sealed class RaftLogFiles : IDisposable
     }
 
     // Frames hasta el primero malo. Malo con otro valido detras, o fuera del ultimo segmento: corrupcion (un corte no la produce,
-    // y cada segmento se sincroniza antes de abrir el siguiente). Si no, tail roto: se trunca.
+    // y cada segmento se sincroniza antes de abrir el siguiente). Si no, tail roto o la cola preasignada (ceros): se trunca.
     void Replay(long segment, bool last)
     {
         string path = SegmentPath(segment);
@@ -566,7 +630,8 @@ internal sealed class RaftLogFiles : IDisposable
         {
             if (!TryReadFrame(ref source, out var payload))
             {
-                if (!last || HasFrameAfter(source)) throw new InvalidDataException($"Corrupcion en mitad del WAL de Raft ({Path.GetFileName(path)}).");
+                // Una cola de ceros no puede contener un frame (su cabecera tendria longitud 0): sin recorrerla byte a byte.
+                if (!last || (source.IndexOfAnyExcept((byte)0) >= 0 && HasFrameAfter(source))) throw new InvalidDataException($"Corrupcion en mitad del WAL de Raft ({Path.GetFileName(path)}).");
                 using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write);
                 RandomAccess.SetLength(handle, bytes.Length - source.Length);
                 RandomAccess.FlushToDisk(handle);
@@ -608,7 +673,7 @@ internal sealed class RaftLogFiles : IDisposable
                     {
                         long term = ReadLong(ref payload);
                         byte entryKind = Varint.ReadByte(ref payload);
-                        if (entryKind > (byte)RaftEntryKind.Noop) throw new InvalidDataException("Tipo de entry desconocido en el WAL.");
+                        if (entryKind > (byte)RaftEntryKind.Config) throw new InvalidDataException("Tipo de entry desconocido en el WAL.");
                         int length = ReadInt(ref payload);
                         if (length > payload.Length) throw new InvalidDataException("Entry del WAL truncado.");
                         _slice.Add(new RaftEntry(term, 0, (RaftEntryKind)entryKind, payload[..length].ToArray()));
@@ -640,8 +705,25 @@ internal sealed class RaftLogFiles : IDisposable
                     {
                         part.SnapshotLength = snapshotLength;
                         part.SnapshotCrc = (uint)crc;
+                        part.Inline = false;
                     }
 
+                    break;
+                case InlineSnapshotKind:
+                    long inlineIndex = ReadLong(ref payload);
+                    long inlineTerm = ReadLong(ref payload);
+                    int inlineLength = ReadInt(ref payload);
+                    if (inlineLength > payload.Length) throw new InvalidDataException("Snapshot del WAL truncado.");
+                    byte[] inlineData = payload[..inlineLength].ToArray();
+                    payload = payload[inlineLength..];
+                    if (!part.Anchored)
+                    {
+                        part.Skipped = true;
+                        break;
+                    }
+
+                    part.Log.Restore(new RaftSnapshot(inlineIndex, inlineTerm, inlineData));
+                    if (part.Log.Snapshot!.LastIndex == inlineIndex) part.Inline = true;
                     break;
                 default:
                     throw new InvalidDataException("Tipo de registro desconocido en el WAL.");
@@ -661,7 +743,12 @@ internal sealed class RaftLogFiles : IDisposable
 
             var mirror = part.Log;
             var log = new RaftLog();
-            if (mirror.Snapshot is { } placeholder)
+            if (mirror.Snapshot is { } inline && part.Inline)
+            {
+                log.Restore(inline);
+                part.FileIndex = -1;
+            }
+            else if (mirror.Snapshot is { } placeholder)
             {
                 string path = SnapshotPath(key.Unit, key.Partition, placeholder.LastIndex);
                 if (!File.Exists(path)) throw new InvalidDataException($"Falta el snapshot {Path.GetFileName(path)} del WAL de Raft.");

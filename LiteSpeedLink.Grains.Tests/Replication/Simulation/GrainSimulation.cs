@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
+using SourceCrafter.LiteSpeedLink;
+using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
 
@@ -20,7 +22,8 @@ public sealed record GrainSimulationSettings(
 public sealed record GrainSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
     long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
-    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0, int AsyncSnapshots = 0, int AsyncSnapshotsDropped = 0);
+    int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0, int AsyncSnapshots = 0, int AsyncSnapshotsDropped = 0,
+    long SubEvents = 0, long SubRewinds = 0, long SubLosts = 0, long SubOverflows = 0, long SubResumes = 0, long LogReplays = 0);
 
 /// <summary>
 /// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
@@ -92,22 +95,49 @@ public sealed class GrainSimulation : IRaftSimulationApp
     readonly bool _asyncSnapshots;
     int _asyncSnapshots_completed, _asyncSnapshots_dropped;
 
+    // Semillas % 5 == 0: unidad Log (spec 6.1). Los entries llevan las llamadas, no el estado, y cada replica (y la referencia) lo
+    // materializa reaplicando el pliegue; una reaplicacion que no reproduce el fallo grabado es una divergencia.
+    readonly bool _log;
+    long _logReplays;
+
+    // Suscripciones (spec 6.9) sobre PartitionSubscriptions, el mismo codigo que la replica: una por nodo y suscriptores simulados que siguen
+    // pistas, aplican Rewind y reanudan. _canon: eventos comprometidos por clave, en orden del flujo canonico.
+    const int SubscribedKeys = 2;
+    readonly PartitionSubscriptions<long, LongCodec>?[] _subs;
+    readonly List<(GrainPosition Position, byte[] Data)>[] _canon = new List<(GrainPosition, byte[])>[Keys];
+    readonly SimSubscriber[] _subscribers = new SimSubscriber[2 * SubscribedKeys];
+    long _subEvents, _subRewinds, _subLosts, _subOverflows, _subResumes;
+
     public GrainSimulation(GrainSimulationSettings settings)
     {
         _s = settings;
         _n = settings.Voters;
-        _options = settings.ShortRetention ? new PartitionOptions { DedupRetentionMs = ShortRetentionMs, AsyncSnapshotMinBytes = 0 } : new PartitionOptions { AsyncSnapshotMinBytes = 0 };
+        // Una de cada cuatro semillas con un buffer de suscriptor de 3: ejercita el Overflow y su reanudacion. Otra con una ventana de 4
+        // eventos por clave: una reanudacion que ya no cubre termina en Lost.
+        int subscriberBuffer = settings.Seed % 4 == 1 ? 3 : 64;
+        int eventWindow = settings.Seed % 4 == 3 ? 4 : new PartitionOptions().EventWindow;
+        _options = settings.ShortRetention
+            ? new PartitionOptions { DedupRetentionMs = ShortRetentionMs, AsyncSnapshotMinBytes = 0, SubscriberBuffer = subscriberBuffer, EventWindow = eventWindow }
+            : new PartitionOptions { AsyncSnapshotMinBytes = 0, SubscriberBuffer = subscriberBuffer, EventWindow = eventWindow };
         _asyncSnapshots = settings.Seed % 2 == 0;
+        _log = settings.Seed % 5 == 0;
         _machines = new PartitionMachine<long, LongCodec>[_n];
         _tickets = new Dictionary<long, HostTicket>[_n];
         _activations = new Dictionary<long, (long, ulong)>[_n];
         _activationEpoch = new long[_n];
         _seen = new long[_n];
         _heldRequests = new Queue<Request>[_n];
-        _reference = new PartitionState<long, LongCodec>(_options);
+        _subs = new PartitionSubscriptions<long, LongCodec>?[_n];
+        _reference = new PartitionState<long, LongCodec>(_options) { Replayer = _log ? Replay : null };
         for (int k = 0; k < Keys; k++)
         {
             _history[k] = new() { (0, 0, FoldSeed) };
+            _canon[k] = new();
+        }
+
+        for (int s = 0; s < _subscribers.Length; s++)
+        {
+            _subscribers[s] = new SimSubscriber(s, s % SubscribedKeys, committedOnly: s >= SubscribedKeys);
         }
 
         for (int c = 0; c < Clients; c++)
@@ -131,7 +161,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         return new GrainSimulationResult(
             r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
             _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults,
-            r.DurableRestarts, _asyncSnapshots_completed, _asyncSnapshots_dropped);
+            r.DurableRestarts, _asyncSnapshots_completed, _asyncSnapshots_dropped, _subEvents, _subRewinds, _subLosts, _subOverflows, _subResumes, _logReplays);
     }
 
     public long Identity(RaftEntry entry)
@@ -156,8 +186,13 @@ public sealed class GrainSimulation : IRaftSimulationApp
         machine = new PartitionMachine<long, LongCodec>(node, _options)
         {
             SnapshotOffload = _asyncSnapshots ? job => _sim.Schedule(_sim.Now + _sim.Rng.Next(0, 60), new SnapshotDone(i, machine!, job)) : null,
+            Replayer = _log ? Replay : null,
+            EventsProposed = (key, term, index, events) => _subs[i]?.Push(key, term, index, events, committed: false),
+            EventsApplied = (key, term, index, events) => _subs[i]?.Push(key, term, index, events, committed: true),
         };
         _machines[i] = machine;
+        // Un reinicio sustituye la instancia: los suscriptores que seguian la anterior ven una conexion perdida.
+        _subs[i] = new PartitionSubscriptions<long, LongCodec>(node, machine, _options.SubscriberBuffer, (key, s) => _subs[i]?.Remove(key, s));
         _tickets[i] = new();
         _activations[i] = new();
         _activationEpoch[i] = _machines[i].ActivationEpoch;
@@ -171,6 +206,12 @@ public sealed class GrainSimulation : IRaftSimulationApp
         {
             client.Target = _sim.Rng.Next(_n);
             _sim.Schedule(_sim.Rng.Next(1, 31), new Pump(client.Index));
+        }
+
+        foreach (var subscriber in _subscribers)
+        {
+            subscriber.Target = _sim.Rng.Next(_n);
+            _sim.Schedule(_sim.Rng.Next(1, 200), new SubPump(subscriber.Index));
         }
     }
 
@@ -235,6 +276,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         }
 
         Publish(i, node, machine, now);
+        _subs[i]!.CheckLeadership();
         if (moved && !_sim.Failed)
         {
             CheckReplica(i, node, machine);
@@ -256,6 +298,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
                 break;
             case Reply reply:
                 OnReply(reply);
+                break;
+            case SubPump pump:
+                OnSubPump(_subscribers[pump.Subscriber]);
                 break;
         }
     }
@@ -398,13 +443,18 @@ public sealed class GrainSimulation : IRaftSimulationApp
             if (Fails(clientId, t.Seq, activation.Count))
             {
                 _failedCalls++;
-                recorded = machine.Record(ticket, false, default, ErrorOf(clientId, t.Seq, activation.Count), true, now);
+                recorded = _log
+                    ? machine.RecordLog(ticket, LogOp, ArgsOf(t.Seq), ErrorOf(clientId, t.Seq, activation.Count), true, now, [EventOf(t.Client, t.Seq)])
+                    : machine.Record(ticket, false, default, ErrorOf(clientId, t.Seq, activation.Count), true, now, [EventOf(t.Client, t.Seq)]);
             }
             else
             {
                 activation = (activation.Count + 1, Fold(activation.Hash, clientId, t.Seq));
-                recorded = machine.Record(
-                    ticket, true, Encode(activation.Count, activation.Hash), t.Durable ? CountBytes(activation.Count) : default, false, now);
+                recorded = _log
+                    ? machine.RecordLog(ticket, LogOp, ArgsOf(t.Seq), t.Durable ? CountBytes(activation.Count) : default, false, now, [EventOf(t.Client, t.Seq)])
+                    : machine.Record(
+                        ticket, true, Encode(activation.Count, activation.Hash), t.Durable ? CountBytes(activation.Count) : default, false, now,
+                        [EventOf(t.Client, t.Seq)]);
             }
 
             if (!recorded)
@@ -481,6 +531,12 @@ public sealed class GrainSimulation : IRaftSimulationApp
         {
             _sim.Fail($"entry {raft.Index} carries unknown key {entry.Key}");
             return;
+        }
+
+        ReadOnlySpan<ReadOnlyMemory<byte>> events = entry.Events.Span;
+        for (int e = 0; e < events.Length; e++)
+        {
+            _canon[entry.Key].Add((new GrainPosition(raft.Term, raft.Index, e), events[e].ToArray()));
         }
 
         var history = _history[entry.Key];
@@ -565,7 +621,8 @@ public sealed class GrainSimulation : IRaftSimulationApp
             }
         }
 
-        if (entry.HasState ? Decode(entry.State.Span) != (count, hash) : count != history[^1].Count)
+        // Un entry Log no lleva estado: lo que reaplica cada replica se comprueba en CheckReplica.
+        if (!entry.Log && (entry.HasState ? Decode(entry.State.Span) != (count, hash) : count != history[^1].Count))
         {
             _sim.Fail($"entry {raft.Index} for key {entry.Key} carries a state that is not the fold of the stream (count {count})");
             return;
@@ -949,6 +1006,42 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
     static byte[] ErrorOf(ulong clientId, long seq, long count) => new byte[] { 0xEE, (byte)clientId, (byte)seq, (byte)count };
 
+    const int LogOp = 1;
+
+    static byte[] ArgsOf(long seq) => [(byte)seq, (byte)(seq >> 8)];
+
+    // Reaplicacion Log: el mismo pliegue que el handler, desde el estado materializado. El fallo se recalcula y debe coincidir con el
+    // grabado; los relojes no retroceden y los args son los de la llamada.
+    ReadOnlyMemory<byte> Replay(long key, ReadOnlyMemory<byte> state, bool found, ReadOnlySpan<LoggedCall> calls)
+    {
+        (long count, ulong hash) = found ? Decode(state.Span) : (0, FoldSeed);
+        long clock = long.MinValue;
+        foreach (LoggedCall call in calls)
+        {
+            bool fails = Fails(call.ClientId, call.Seq, count);
+            if (fails != call.Failed || call.Op != LogOp || !call.Args.Span.SequenceEqual(ArgsOf(call.Seq)) || call.Clock < clock)
+            {
+                _sim.Fail($"log replay of key {key} seq {call.Seq} diverged: failed {fails}/{call.Failed}, op {call.Op}, clock {call.Clock} after {clock}");
+                break;
+            }
+
+            clock = call.Clock;
+            if (!fails) (count, hash) = (count + 1, Fold(hash, call.ClientId, call.Seq));
+            _logReplays++;
+        }
+
+        return Encode(count, hash);
+    }
+
+    // Evento de una llamada (tambien si falla: sus mutaciones y eventos quedan, spec 6.1): (cliente, seq), unico en el flujo.
+    static ReadOnlyMemory<byte> EventOf(int client, long seq)
+    {
+        var bytes = new byte[12];
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, client);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(4), seq);
+        return bytes;
+    }
+
     static byte[] CountBytes(long count)
     {
         var bytes = new byte[8];
@@ -973,6 +1066,148 @@ public sealed class GrainSimulation : IRaftSimulationApp
     // limite declarado (LastAppliedAt en tiempo real, LastFailed, LastResult).
     readonly record struct Outcome(
         long Index, long Timestamp, long LastAppliedAt, bool Failed, ReadOnlyMemory<byte> Result, bool LastFailed, ReadOnlyMemory<byte> LastResult);
+
+    // Suscriptor simulado (como GrainRouter.SubscribeAsync): se suscribe al nodo objetivo, sigue NotLeader, reanuda tras Overflow o
+    // conexion perdida con la ultima posicion, aplica Rewind y reinicia tras Lost. Cada evento comprueba el invariante (Check).
+    void OnSubPump(SimSubscriber s)
+    {
+        _sim.Mix(s.Index);
+        if (s.Subscription is not null && (_sim.NodeAt(s.Target) is null || !ReferenceEquals(_subs[s.Target], s.Owner)))
+        {
+            // Nodo caido o reiniciado: la conexion se perdio.
+            Detach(s);
+        }
+
+        if (s.Subscription is null && _sim.NodeAt(s.Target) is not null && !_sim.IsPaused(s.Target))
+        {
+            PartitionSubscriptions<long, LongCodec> owner = _subs[s.Target]!;
+            GrainSubscription subscription = owner.Subscribe(s.Key, s.After, s.Committed, s.CommittedOnly, s.Start, _sim.Local(s.Target));
+            _sim.Mix((long)subscription.Refusal.Status);
+            if (subscription.Refusal.Status != CallStatus.Ok)
+            {
+                int hint = subscription.Refusal.LeaderHint;
+                s.Target = hint > 0 && hint != s.Target + 1 ? hint - 1 : _sim.Rng.Next(_n);
+            }
+            else
+            {
+                if (s.Start is null && s.After is null)
+                {
+                    s.Start = subscription.Start;
+                    s.Committed = subscription.StartCommitted;
+                }
+
+                (s.Subscription, s.Owner) = (subscription, owner);
+                _subResumes++;
+            }
+        }
+
+        while (!_sim.Failed && s.Subscription is { } current && current.Items.TryRead(out StreamItem item))
+        {
+            _sim.Mix((long)item.Kind);
+            switch (item.Kind)
+            {
+                case StreamItemKind.Event:
+                    if (s.View.Count > 0 && !After(item.Position, s.View[^1].Position))
+                    {
+                        _sim.Fail($"subscriber {s.Index} (key {s.Key}) got {item.Position} after {s.View[^1].Position}");
+                        return;
+                    }
+
+                    s.View.Add((item.Position, item.Data.ToArray()));
+                    s.After = item.Position;
+                    s.Committed = Math.Max(s.Committed, item.Committed);
+                    _subEvents++;
+                    Check(s);
+                    break;
+                case StreamItemKind.Rewind:
+                    if (s.CommittedOnly)
+                    {
+                        _sim.Fail($"committed-only subscriber {s.Index} (key {s.Key}) got Rewind to {item.Position}");
+                        return;
+                    }
+
+                    s.View.RemoveAll(e => After(e.Position, item.Position));
+                    s.After = item.Position;
+                    (s.Verified, s.Cursor) = (0, 0);
+                    _subRewinds++;
+                    break;
+                case StreamItemKind.Lost:
+                    s.View.Clear();
+                    (s.After, s.Start, s.Committed, s.Verified, s.Cursor) = (null, null, 0, 0, 0);
+                    _subLosts++;
+                    Detach(s);
+                    break;
+                case StreamItemKind.NotLeader:
+                    s.Target = item.LeaderHint > 0 && item.LeaderHint != s.Target + 1 ? item.LeaderHint - 1 : _sim.Rng.Next(_n);
+                    Detach(s);
+                    break;
+                case StreamItemKind.Overflow:
+                    _subOverflows++;
+                    Detach(s);
+                    break;
+            }
+        }
+
+        if (!_sim.Failed)
+        {
+            _sim.Schedule(_sim.Now + _sim.Rng.Next(1, 40), new SubPump(s.Index));
+        }
+    }
+
+    static void Detach(SimSubscriber s)
+    {
+        s.Subscription?.Dispose();
+        (s.Subscription, s.Owner) = (null, null);
+    }
+
+    static bool After(GrainPosition a, GrainPosition b) => a.Index > b.Index || (a.Index == b.Index && a.Ordinal > b.Ordinal);
+
+    // Frontera inicial (PartitionState.IsAfterStart): un evento es posterior si es de un termino mayor, o del mismo con indice mayor.
+    static bool AfterStart(GrainPosition position, GrainPosition? start) =>
+        start is not { } frontier || position.Term > frontier.Term || (position.Term == frontier.Term && position.Index > frontier.Index);
+
+    // Invariante de suscripcion (spec 6.9): lo recibido hasta lo comprometido que el suscriptor conoce (acotado por el flujo canonico) es un
+    // prefijo exacto, sin huecos ni duplicados, de los eventos comprometidos de su clave tras su frontera. Lo ya verificado no se repite.
+    void Check(SimSubscriber s)
+    {
+        long bound = Math.Min(s.Committed, _stream);
+        List<(GrainPosition Position, byte[] Data)> canon = _canon[s.Key];
+        while (s.Verified < s.View.Count && s.View[s.Verified].Position.Index <= bound)
+        {
+            while (s.Cursor < canon.Count && !AfterStart(canon[s.Cursor].Position, s.Start)) s.Cursor++;
+            (GrainPosition seen, byte[] data) = s.View[s.Verified];
+            if (s.Cursor >= canon.Count || canon[s.Cursor].Position != seen || !canon[s.Cursor].Data.AsSpan().SequenceEqual(data))
+            {
+                string expected = s.Cursor < canon.Count ? canon[s.Cursor].Position.ToString() : "nothing";
+                _sim.Fail($"subscriber {s.Index} (key {s.Key}, committed-only {s.CommittedOnly}, start {s.Start}) has {seen} where the committed "
+                    + $"stream has {expected} (bound {bound})");
+                return;
+            }
+
+            s.Verified++;
+            s.Cursor++;
+        }
+    }
+
+    sealed class SimSubscriber(int index, long key, bool committedOnly)
+    {
+        public int Index => index;
+        public long Key => key;
+        public bool CommittedOnly => committedOnly;
+        public int Target;
+        public GrainSubscription? Subscription;
+        public PartitionSubscriptions<long, LongCodec>? Owner;
+        public GrainPosition? After;
+        public GrainPosition? Start;
+        public long Committed;
+        public readonly List<(GrainPosition Position, byte[] Data)> View = new();
+
+        // Prefijo de View ya comparado y la posicion siguiente en el flujo canonico de la clave.
+        public int Verified;
+        public int Cursor;
+    }
+
+    sealed record SubPump(int Subscriber);
 
     sealed record Pump(int Client);
 

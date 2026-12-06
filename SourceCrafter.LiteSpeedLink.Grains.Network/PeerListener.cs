@@ -24,9 +24,11 @@ internal sealed class PeerListener : IAsyncDisposable
     readonly TcpListener _listener;
     // Null en texto plano (GrainsOptions.Plaintext).
     readonly SslServerAuthenticationOptions? _tls;
-    readonly (string? Name, IPAddress? Ip)[] _hosts;
+    // Nombres e IPs de los hosts de la topologia vigente (P4: SetHosts los sustituye al crecer la lista).
+    (string? Name, IPAddress? Ip)[] _hosts = [];
     // Texto plano: IPs de cada host segun la configuracion (literal o resuelta al crear el nodo); la identidad de un par sale solo de aqui.
-    readonly IPAddress[][]? _hostAddresses;
+    IPAddress[][]? _hostAddresses;
+    readonly bool _plaintext;
     readonly IPeerSink _sink;
     readonly TcpKeepAlive? _keepAlive;
     readonly CancellationTokenSource _stop = new();
@@ -43,12 +45,12 @@ internal sealed class PeerListener : IAsyncDisposable
         (string host, int port) = GrainsAddress.Parse(topology.Hosts[selfIndex].Address);
         _listener = IPAddress.TryParse(host, out IPAddress? ip) ? new TcpListener(ip, port) : TcpListener.Create(port);
         _listener.Server.NoDelay = true;
-        _hosts = topology.Hosts.Select(h => ClusterTrust.NameOf(h.Address)).ToArray();
         _sink = sink;
         _keepAlive = credentials.KeepAlive;
+        _plaintext = credentials.Plaintext;
+        SetHosts(topology);
         if (credentials.Plaintext)
         {
-            _hostAddresses = Array.ConvertAll(_hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!));
             return;
         }
 
@@ -61,6 +63,14 @@ internal sealed class PeerListener : IAsyncDisposable
             CertificateChainPolicy = ClusterTrust.Policy(credentials.ClusterCa!),
             RemoteCertificateValidationCallback = static (_, remote, _, errors) => remote is not null && errors == SslPolicyErrors.None,
         };
+    }
+
+    /// <summary>P4: identidades de los hosts de la lista nueva (un host anadido se reconoce desde aqui). Los indices existentes no cambian.</summary>
+    internal void SetHosts(GrainTopology topology)
+    {
+        var hosts = topology.Hosts.Select(h => ClusterTrust.NameOf(h.Address)).ToArray();
+        if (_plaintext) Volatile.Write(ref _hostAddresses, Array.ConvertAll(hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!)));
+        Volatile.Write(ref _hosts, hosts);
     }
 
     // ponytail: un nombre se resuelve una vez, al crear el nodo; si su IP cambia, sus conexiones quedan sin identidad hasta reiniciar.
@@ -171,7 +181,8 @@ internal sealed class PeerListener : IAsyncDisposable
             if (_tls is null)
             {
                 // Texto plano: identidad solo por la configuracion (IP de origen -> host).
-                var plain = new GrainsPeerHost { Session = new PeerSession(_sink, IdentityOf((client.Client.RemoteEndPoint as IPEndPoint)?.Address)) };
+                IPAddress? remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                var plain = new GrainsPeerHost { Session = new PeerSession(_sink, () => IdentityOf(remote)) };
                 NetworkStream stream = client.GetStream();
                 await plain.ServeAsync(PipeReader.Create(stream), PipeWriter.Create(stream), token).ConfigureAwait(false);
                 return;
@@ -193,7 +204,8 @@ internal sealed class PeerListener : IAsyncDisposable
                     throw;
                 }
 
-                var host = new GrainsPeerHost { Session = new PeerSession(_sink, ClusterTrust.IdentityOf(ssl.RemoteCertificate, _hosts)) };
+                X509Certificate? certificate = ssl.RemoteCertificate;
+                var host = new GrainsPeerHost { Session = new PeerSession(_sink, () => ClusterTrust.IdentityOf(certificate, Volatile.Read(ref _hosts))) };
                 await host.ServeAsync(PipeReader.Create(ssl), PipeWriter.Create(ssl), token).ConfigureAwait(false);
             }
         }
@@ -215,10 +227,11 @@ internal sealed class PeerListener : IAsyncDisposable
         if (remote is null) return -1;
         if (remote.IsIPv4MappedToIPv6) remote = remote.MapToIPv4();
 
+        IPAddress[][] addresses = Volatile.Read(ref _hostAddresses)!;
         int found = -1;
-        for (int i = 0; i < _hostAddresses!.Length; i++)
+        for (int i = 0; i < addresses.Length; i++)
         {
-            if (!Array.Exists(_hostAddresses[i], a => (a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a).Equals(remote))) continue;
+            if (!Array.Exists(addresses[i], a => (a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a).Equals(remote))) continue;
             if (found >= 0) return -1;
             found = i;
         }

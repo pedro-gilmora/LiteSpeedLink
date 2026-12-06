@@ -25,6 +25,11 @@ public sealed class PartitionOptions
     // responde Expired (spec §8). Igual en todas las replicas: se aplica en el log.
     public int MaxStoredOutcomes { get; init; } = 1024;
 
+    // Llamadas aparcadas (seq por delante del siguiente esperado de su par, a la espera del hueco hasta GapWaitMs) por particion, entre todos
+    // los clientes. Pasado el tope, una llamada con hueco responde Pending (el cliente la reenvia tras un latido): un cliente que abriera
+    // huecos a proposito no llena la particion. Los huecos legitimos son raros (una repeticion o un failover en curso).
+    public int MaxParked { get; init; } = 1024;
+
     // Eventos comprometidos que cada clave recuerda para reanudar suscripciones (spec 6.9). Igual en todas las replicas: se aplica en el
     // log. Una reanudacion anterior al mas viejo responde Lost.
     public int EventWindow { get; init; } = 256;
