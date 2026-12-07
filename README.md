@@ -101,7 +101,7 @@ builder.Services.AddLiteSpeedLink(new ChatServer.Endpoint { Port = 5310 });
 - With `[JsonSetting<RemoteOptions|LocalOptions>("Section")]`, `Port`/`Name` become optional. At startup they're read from the app's configuration (`Section:Port`/`Section:Name`) if loaded, otherwise from the container's own settings. An invalid value fails the app's start.
 
 On Kestrel, `builder.WebHost.UseLiteSpeedLink<THost>(port, cert)` (`SourceCrafter.LiteSpeedLink.Kestrel`) serves Kestrel's own connections without HTTP. It takes Kestrel's configuration instead of its own:
-- TLS goes through Kestrel's HTTPS adapter, starting from `ConfigureHttpsDefaults` (certificate, protocols, handshake timeout), with the host's compile-time `Tls`/`Check`.
+- TLS goes through Kestrel's HTTPS adapter, starting from `ConfigureHttpsDefaults` (certificate, handshake timeout), with the host's compile-time `Tls`/`Check`/`MinTls` (the protocols always come from `MinTls`, see [TLS versions](#tls-versions)).
 - The connection cap is `Limits.MaxConcurrentConnections`.
 - The timeout for a half-received message is `Limits.RequestHeadersTimeout`.
 - Connections end when the client closes or when Kestrel asks them to close at shutdown.
@@ -130,6 +130,26 @@ TLS is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`. The generator
 On the client, `cert` is the pin and, with `Mutual`, also the client certificate. With `Server` + `Chain`, the client takes no certificate. Tcp clients with `Chain` or `ChainOrPinned` also take an optional `X509ChainPolicy? chainPolicy`: with `TrustMode = CustomRootTrust` and your CA in `CustomTrustStore`, the chain is checked against that CA instead of the machine store. Each Tcp (re)connection bounds connect + TLS handshake by `connectTimeoutMs` (default `TcpConnection.DefaultConnectTimeoutMs`, 10 s, the same as the host's handshake timeout; set it with `AsTcpConnection`/`new TcpConnection`, generated clients use the default) and throws `TimeoutException` when it expires; disposing a connection aborts a connect or handshake in progress.
 
 `Pinned` is the default because, on a `Mutual` host, `Chain` accepts a client certificate issued by any CA the machine trusts, public CAs included, so it only authenticates peers if the machine trusts nothing but your own CA.
+
+#### TLS versions
+
+Tcp hosts and clients, Kestrel and the grains peer port offer TLS 1.2 and 1.3; TLS 1.0 and 1.1 are never offered, even where the OS still allows them. The handshake picks the highest version both ends have, and TLS 1.3's downgrade protection stops anyone in between from forcing 1.2. Quic is always TLS 1.3.
+
+| One end runs on | Highest version |
+|---|---|
+| Windows 11, Windows Server 2022 or later | 1.3 |
+| Linux (OpenSSL 1.1.1 or later) | 1.3 |
+| Windows 10, Windows Server 2019 | 1.2 |
+| macOS, as a host | 1.2 (.NET has no server-side TLS 1.3 on macOS) |
+| macOS, as a client | 1.2; 1.3 only with .NET's opt-in `System.Net.Security.UseNetworkFramework` switch |
+
+`MinTls = TlsVersion.Tls13` on `[ServiceHost]`/`[ServiceClient]` offers TLS 1.3 only, so an end limited to 1.2 can't connect. Like `Tls` and `Check`, it is fixed at compile time; the grains peer port has no such setting and keeps 1.2 and 1.3.
+
+```csharp
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual, MinTls = TlsVersion.Tls13)]
+```
+
+The fallback to 1.2 was tested with one end forced to 1.2 on Windows 11 and Linux, not on Windows 10 or Windows Server 2019 themselves.
 
 Hosts bound what one peer can hold:
 - **Tcp, Uds and Quic:** at most 1024 simultaneous connections (`maxConnections`); further connections wait in the OS backlog (Quic: MsQuic's accept queue, then refused).
@@ -449,6 +469,7 @@ await using var link = new WalletLink("wallets.internal", 5000) { Grains = grain
 
 - `Start` (and `AddLiteSpeedLink`) starts the grains node before listening and stops it before disposing the container. A host served by `ServeAsync` (Kestrel) calls `StartGrainsAsync`/`StopGrainsAsync` from `IHostApplicationLifetime`.
 - Every host has its own certificate (SAN = its name or IP in `Hosts`, server and client EKU) signed by the cluster CA, the only trust root. `GrainsSetup.Plaintext`/`GrainsClient.CreatePlaintext` drop TLS for trusted networks only; all ends must agree (no negotiation).
+- Grains client certificates belong only to your own backend services (for example the gateway's API servers), one per service, loaded from a secret store and never baked into an image or a repository. Never ship one inside an app that runs on a device you don't control, signed or not: its owner can extract the key, call any operation on any key (grains don't authorize per operation; the service in front does) and send arbitrary bytes to the hosts' deserializer.
 - `Hosts` must be in the same order everywhere: a host's Raft id is its index + 1. Replicas of a partition prefer distinct zones.
 
 **Replicated grains:**

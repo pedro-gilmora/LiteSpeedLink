@@ -39,7 +39,13 @@ public static partial class ClientExtensions
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert = null, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
         Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead, X509ChainPolicy? chainPolicy = null,
-        int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs)
+        int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs, TlsVersion minTls = TlsVersion.Tls12)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs, minTls: minTls);
+
+    /// <summary>Firma anterior a <c>minTls</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert, TlsMode tls, CertificateCheck check, Func<long, int>? maxMessageSize, ClientContinuations continuations,
+        X509ChainPolicy? chainPolicy, int connectTimeoutMs)
         => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs);
 
     /// <summary>Firma anterior a <c>chainPolicy</c>/<c>connectTimeoutMs</c>, conservada por compatibilidad binaria.</summary>

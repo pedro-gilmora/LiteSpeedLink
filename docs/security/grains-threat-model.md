@@ -41,11 +41,12 @@ Fault model: Raft tolerates crashes, not lies. A process holding a valid **host*
 
 - Crash-fault tolerant only: a compromised host can corrupt the partitions it leads.
 - Several trusted CAs are accepted only during a rotation; any certificate of any trusted CA with the right EKU and SAN is a host.
-- Client certificates must stay in trusted services: call arguments are deserialized with MemoryPack, which its authors recommend for trusted data only.
-- The peer port offers TLS 1.2 only (ECDHE-ECDSA-AES256-GCM-SHA384 measured; TLS 1.3 refused, weak ciphers refused).
+- Client certificates must stay in trusted services: call arguments are deserialized with MemoryPack, which its authors recommend for trusted data only. Rule: one client certificate per backend service (the gateway's API servers), loaded from a secret store; never inside an app on a device you don't control, signed or not.
+- The peer port offers TLS 1.2 and 1.3 and negotiates 1.3 when both ends have it (measured on Linux with `openssl s_client`: TLS_AES_256_GCM_SHA384 by default, ECDHE-ECDSA-AES256-GCM-SHA384 when the client is limited to 1.2; TLS 1.0/1.1 refused by the host with a protocol-version alert; weak ciphers refused). A host on Windows 10, Windows Server 2019 or macOS negotiates 1.2. The 1.2 fallback on those systems themselves was not tested.
 
 ## Pre-pentest results (2026-12-07)
 
 - Mutation fuzzing (`WireFuzzTest`): 14 million malformed inputs over seven network decoders, all rejected with `InvalidDataException` or read, none over 1 s or 16 MB.
 - Certificates on the peer port: another CA, expired, not yet valid, a client certificate as a host, a certificate naming two hosts and the wrong identity are all rejected (tests in `NetworkTest`).
+- TLS 1.3 (2026-12-07): the same certificate tests pass with 1.3 negotiated, five runs in a row. Between .NET ends (Windows 11 and Linux), every reconnection validates the certificate again and the host always sees the peer's certificate, so a reconnecting host keeps its identity.
 - `testssl.sh` could not connect from the test environment; the external team should run it.

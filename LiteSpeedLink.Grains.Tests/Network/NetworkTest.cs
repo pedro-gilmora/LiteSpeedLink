@@ -1,7 +1,9 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -547,6 +549,30 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             node.MalformedFrames.Should().Be(0);
             node.DroppedMessages.Should().Be(0);
             Enumerable.Range(0, 3).Where(peer => peer != i).Sum(peer => node.PeerStats(peer).Sent).Should().BeGreaterThan(0, $"host {i}");
+        }
+    }
+
+    // El puerto de pares negocia TLS 1.3 cuando los dos extremos lo tienen y sigue aceptando un par con solo 1.2 (Windows 10, Server 2019).
+    [LoopbackAliasFact]
+    public async Task PeerPortNegotiatesTls13AndStillAcceptsTls12()
+    {
+        await using var cluster = new NetworkCluster();
+        await cluster.StartAsync(0);
+        int port = int.Parse(cluster.Options(0).Hosts[0].Address.Split(':')[1]);
+
+        foreach (var (offered, expected) in new[] { (SslProtocols.Tls12 | SslProtocols.Tls13, SslProtocols.Tls13), (SslProtocols.Tls12, SslProtocols.Tls12) })
+        {
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Parse(Ip(0)), port);
+            await using var ssl = new SslStream(tcp.GetStream());
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = Ip(0),
+                EnabledSslProtocols = offered,
+                ClientCertificates = [HostCerts[1]],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true
+            });
+            ssl.SslProtocol.Should().Be(expected);
         }
     }
 

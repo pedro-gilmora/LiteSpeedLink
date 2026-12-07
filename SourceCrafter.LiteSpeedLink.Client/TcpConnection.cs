@@ -2,20 +2,19 @@ using System.ComponentModel;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 
 namespace SourceCrafter.LiteSpeedLink.Client;
 
 /// <summary>
-/// <paramref name="cert"/>: pin del servidor y, en TLS mutuo, el certificado del cliente. <paramref name="tls"/>/<paramref name="check"/>
+/// <paramref name="cert"/>: pin del servidor y, en TLS mutuo, el certificado del cliente. <paramref name="tls"/>/<paramref name="check"/>/<paramref name="minTls"/>
 /// los fija el cliente generado en compilacion; las opciones TLS se construyen una vez, no en cada reconexion. <paramref name="chainPolicy"/>: ver
 /// <see cref="TlsPolicy.ForClient"/>. <paramref name="connectTimeoutMs"/>: plazo de connect + handshake TLS de cada (re)conexion
 /// (<see cref="DefaultConnectTimeoutMs"/>, el mismo que el host da al handshake); al vencer, la llamada lanza <see cref="TimeoutException"/>.
 /// </summary>
 public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = default, bool coalesceStreams = true, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
     Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead, X509ChainPolicy? chainPolicy = null,
-    int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
+    int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs, TlsVersion minTls = TlsVersion.Tls12) : StreamConnection(coalesceStreams, maxMessageSize, continuations)
 {
     /// <summary>Igual que <c>Server.TlsHandshakeTimeoutMs</c>: un host que acepta y no completa el handshake no retiene la conexion.</summary>
     public const int DefaultConnectTimeoutMs = 10_000;
@@ -27,7 +26,15 @@ public sealed class TcpConnection(EndPoint endpoint, X509Certificate2? cert = de
     {
     }
 
-    private readonly SslClientAuthenticationOptions? _tls = TlsPolicy.ForClient(endpoint, cert, tls, check, SslProtocols.Tls12, chainPolicy: chainPolicy);
+    /// <summary>Firma anterior a <c>minTls</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public TcpConnection(EndPoint endpoint, X509Certificate2? cert, bool coalesceStreams, TlsMode tls, CertificateCheck check, Func<long, int>? maxMessageSize, ClientContinuations continuations,
+        X509ChainPolicy? chainPolicy, int connectTimeoutMs)
+        : this(endpoint, cert, coalesceStreams, tls, check, maxMessageSize, continuations, chainPolicy, connectTimeoutMs, TlsVersion.Tls12)
+    {
+    }
+
+    private readonly SslClientAuthenticationOptions? _tls = TlsPolicy.ForClient(endpoint, cert, tls, check, TlsPolicy.Protocols(minTls), chainPolicy: chainPolicy);
     private readonly int _connectTimeoutMs = connectTimeoutMs > 0 ? connectTimeoutMs : throw new ArgumentOutOfRangeException(nameof(connectTimeoutMs));
     // El cliente que se abre o el ya abierto: Close lo libera en cualquier momento, tambien a mitad del connect o del handshake.
     private TcpClient? _client;

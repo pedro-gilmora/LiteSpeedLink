@@ -684,7 +684,7 @@ public sealed class OrleansParityCluster : IAsyncDisposable
 
     static void Configure(TlsOptions o, Func<X509Certificate2, bool> trust)
     {
-        o.SslProtocols = SslProtocols.Tls12;   // la de LSL sobre TCP
+        o.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;   // la de LSL sobre TCP (TlsPolicy.DefaultProtocols: 1.3 entre estas maquinas)
         o.RemoteCertificateMode = RemoteCertificateMode.RequireCertificate;
         o.ClientCertificateMode = RemoteCertificateMode.RequireCertificate;
         o.CheckCertificateRevocation = false;

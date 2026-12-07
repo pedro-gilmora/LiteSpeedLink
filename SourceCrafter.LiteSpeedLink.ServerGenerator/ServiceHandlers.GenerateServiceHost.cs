@@ -58,6 +58,7 @@ public partial class ServiceHandlersGenerator
         string? certParam = certNullability is null
             ? null
             : ",\nglobal::System.Security.Cryptography.X509Certificates.X509Certificate2" + certNullability + " certificate";
+        string? minTlsArg = MinTlsArg(serviceHost, ServiceHostAttr, connectionType, tls);
         // Udp: limite de amplificacion fijado en compilacion ([ServiceHost(Udp, MaxAmplification = N)], 3 por defecto; 0 = sin limite).
         string? udpArg = connectionType is 1 ? ", maxAmplification: " + maxAmplification : null;
 
@@ -233,6 +234,8 @@ public partial class ServiceHandlersGenerator
                 code.Append(", tls: global::SourceCrafter.LiteSpeedLink.TlsMode.").Append(TlsModeNames[tls])
                     .Append(", check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.").Append(CheckNames[check]);
 
+            if (minTlsArg is not null) code.Append(", ").Append(minTlsArg);
+
             code.Append(udpArg);
 
             code.Append(')').Append(isLocal ? ")" : null).Append(awaitKeyword != null ? ".ConfigureAwait(false)" : null).Append(';')
@@ -271,6 +274,9 @@ public partial class ServiceHandlersGenerator
             // Kestrel (UseLiteSpeedLink<THost>) lee el TLS fijado en compilacion de estas constantes.
             hostCode.Blank().Line("static global::SourceCrafter.LiteSpeedLink.TlsMode global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink.Tls => global::SourceCrafter.LiteSpeedLink.TlsMode.").Append(TlsModeNames[tls]).Append(';')
                 .Line("static global::SourceCrafter.LiteSpeedLink.CertificateCheck global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink.Check => global::SourceCrafter.LiteSpeedLink.CertificateCheck.").Append(CheckNames[check]).Append(';');
+
+            if (minTlsArg is not null)
+                hostCode.Line("static global::SourceCrafter.LiteSpeedLink.TlsVersion global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink.MinTls => global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13;");
         }
 
         // Hospedable en cualquier IHost (paquete Hosting): solo si el proyecto lo referencia.

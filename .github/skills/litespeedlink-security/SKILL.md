@@ -40,6 +40,7 @@ Everything below is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`: 
 | `ChainOrPinned` | either. |
 
 - Client: the `certificate` argument is the pin and, with `Mutual`, also the client certificate (it must have its private key). `Server` + `Chain` clients take no certificate. Tcp clients with `Chain`/`ChainOrPinned` take an optional `X509ChainPolicy? chainPolicy` (e.g. `CustomRootTrust` with your own CA in `CustomTrustStore`) instead of the machine store.
+- TLS version (Tcp, Kestrel): 1.2 and 1.3 are offered and the handshake picks 1.3 when both ends have it (Windows 11, Windows Server 2022+, Linux), 1.2 otherwise (Windows 10, Windows Server 2019, macOS hosts). `MinTls = TlsVersion.Tls13` on the attribute offers only 1.3: an end limited to 1.2 can't connect. Quic is always 1.3. Don't hand-roll version negotiation: TLS already does it.
 - Host: the certificate must have its private key; a missing one fails at startup.
 - **Windows**: SChannel can't use an in-memory key. Round-trip a generated certificate through PKCS#12 before using it:
 

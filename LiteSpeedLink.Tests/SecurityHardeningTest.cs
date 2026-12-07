@@ -6,6 +6,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using FluentAssertions;
@@ -96,6 +97,83 @@ public class SecurityHardeningTest
             .Should().Contain(Cert + " certificate, global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null)")
             .And.Contain("chainPolicy: chainPolicy");
         ClientOf(Generate("Tcp", ", Tls = TlsMode.Mutual")).Should().NotContain("chainPolicy");
+    }
+
+    /// <summary>
+    /// Tcp negocia TLS 1.3 cuando los dos extremos lo tienen y sigue aceptando un par con solo 1.2 (Windows 10, Server 2019);
+    /// <c>minTls: TlsVersion.Tls13</c> (fijado en compilacion por <c>MinTls</c>) deja solo 1.3, en el host y en el cliente.
+    /// </summary>
+    [Fact]
+    public async Task TcpNegotiatesTls13AndPinsItOnRequest()
+    {
+        using var cert = Constants.GetDevCert();
+        using var host = Server.StartTcpServer(0, (op, ctx, _) => ctx.ReturnAsync(ctx.Get<int>() + 1), () => { }, cert, tls: TlsMode.Server);
+        using var pinnedHost = Server.StartTcpServer(0, (op, ctx, _) => ctx.ReturnAsync(ctx.Get<int>() + 1), () => { }, cert, tls: TlsMode.Server, minTls: TlsVersion.Tls13);
+
+        (await HostNegotiates(host, SslProtocols.Tls12 | SslProtocols.Tls13)).Should().Be(SslProtocols.Tls13);
+        (await HostNegotiates(host, SslProtocols.Tls12)).Should().Be(SslProtocols.Tls12);
+        (await HostNegotiates(pinnedHost, SslProtocols.Tls13)).Should().Be(SslProtocols.Tls13);
+        await ((Func<Task>)(() => HostNegotiates(pinnedHost, SslProtocols.Tls12))).Should().ThrowAsync<Exception>();
+
+        (await ClientNegotiates(cert, TlsVersion.Tls12, SslProtocols.Tls12 | SslProtocols.Tls13)).Should().Be(SslProtocols.Tls13);
+        (await ClientNegotiates(cert, TlsVersion.Tls12, SslProtocols.Tls12)).Should().Be(SslProtocols.Tls12);
+        await ((Func<Task>)(() => ClientNegotiates(cert, TlsVersion.Tls13, SslProtocols.Tls12))).Should().ThrowAsync<Exception>();
+
+        static async Task<SslProtocols> HostNegotiates(TcpListener host, SslProtocols offered)
+        {
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)host.LocalEndpoint).Port, Within());
+            await using var ssl = new SslStream(tcp.GetStream());
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = offered,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true
+            }, Within());
+            return ssl.SslProtocol;
+        }
+
+        // Host de prueba que solo ofrece offered: devuelve la version que vio; el cliente LSL llama una vez para conectar.
+        static async Task<SslProtocols> ClientNegotiates(X509Certificate2 cert, TlsVersion minTls, SslProtocols offered)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                var accepted = Task.Run(async () =>
+                {
+                    using var socket = await listener.AcceptTcpClientAsync(Within());
+                    await using var ssl = new SslStream(socket.GetStream());
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert, EnabledSslProtocols = offered }, Within());
+                    return ssl.SslProtocol;
+                });
+                await using var client = ((IPEndPoint)listener.LocalEndpoint).AsTcpConnection(cert, TlsMode.Server, minTls: minTls);
+                var call = client.GetAsync<int, int>(0, 1, Within(1000)).AsTask();
+                var negotiated = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+                await call.ContinueWith(static _ => { }, TaskScheduler.Default);
+                return negotiated;
+            }
+            finally { listener.Stop(); }
+        }
+    }
+
+    /// <summary><c>MinTls = TlsVersion.Tls13</c> se fija en compilacion (host, cliente y Kestrel); Tls12 (por defecto, tambien explicito) no cambia la salida.</summary>
+    [Fact]
+    public void MinTls13IsFixedAtCompileTime()
+    {
+        var pinned = Generate("Tcp", ", Tls = TlsMode.Mutual, MinTls = TlsVersion.Tls13");
+
+        pinned.Errors.Should().BeEmpty();
+        HostOf(pinned).Should().Contain("check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned, minTls: global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13")
+            .And.Contain("IHostedLiteSpeedLink.MinTls => global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13;");
+        ClientOf(pinned).Should().Contain("check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned, minTls: global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13");
+
+        foreach (var unpinned in new[] { Generate("Tcp", ", Tls = TlsMode.Mutual"), Generate("Tcp", ", Tls = TlsMode.Mutual, MinTls = TlsVersion.Tls12") })
+        {
+            unpinned.Errors.Should().BeEmpty();
+            HostOf(unpinned).Should().NotContain("TlsVersion");
+            ClientOf(unpinned).Should().NotContain("TlsVersion");
+        }
     }
 
     // Lee del socket del host hasta fin de flujo (o reset): true si el cliente cerro su lado antes del plazo.

@@ -14,6 +14,16 @@ public static class TlsPolicy
 {
     private const int Sha256Size = 32;
 
+    /// <summary>
+    /// Versiones de TLS por defecto en Tcp, Kestrel y el puerto de pares de grains: el handshake elige 1.3 cuando los dos extremos lo tienen y
+    /// 1.2 si alguno no (Windows 10, Windows Server 2019, macOS como host), sin degradacion posible. Explicitas y no <see cref="SslProtocols.None"/> (lo que
+    /// diga el SO): en Windows antiguos el SO aun acepta TLS 1.0/1.1. <see cref="TlsVersion.Tls13"/> deja solo 1.3.
+    /// </summary>
+    public const SslProtocols DefaultProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+
+    /// <summary>Versiones que admite un extremo con <paramref name="minTls"/>.</summary>
+    public static SslProtocols Protocols(TlsVersion minTls) => minTls is TlsVersion.Tls13 ? SslProtocols.Tls13 : DefaultProtocols;
+
     /// <summary><c>null</c> = sin TLS (<see cref="TlsMode.None"/>, o <see cref="TlsMode.Default"/> sin certificado).</summary>
     public static SslServerAuthenticationOptions? ForServer(X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols)
     {

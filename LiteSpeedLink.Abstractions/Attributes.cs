@@ -28,6 +28,15 @@ public enum CertificateCheck
     ChainOrPinned
 }
 
+/// <summary>Version minima de TLS en Tcp (y Kestrel), fijada en compilacion. Quic siempre es TLS 1.3.</summary>
+public enum TlsVersion
+{
+    /// <summary>Por defecto: TLS 1.3 cuando los dos extremos lo tienen, 1.2 si alguno no (Windows 10, Windows Server 2019, macOS como host); nunca menos.</summary>
+    Tls12,
+    /// <summary>Solo TLS 1.3: un par que no lo tiene no conecta (solo Windows 11 / Server 2022 o posterior y Linux lo tienen siempre).</summary>
+    Tls13
+}
+
 /// <summary>
 /// Donde se reanuda quien espera una respuesta en Tcp/Uds (una conexion, un lector compartido); fijado en compilacion. Sin efecto en Quic, Udp y Memory.
 /// Por defecto <see cref="PerRead"/>.
@@ -54,6 +63,8 @@ public sealed class ServiceHostAttribute(ServiceConnectionType connectionType = 
 {
     public TlsMode Tls { get; set; }
     public CertificateCheck Check { get; set; }
+    /// <inheritdoc cref="TlsVersion"/>
+    public TlsVersion MinTls { get; set; }
     /// <summary>
     /// Udp: bytes enviados por peticion &lt;= N x bytes recibidos, contando cabeceras IP/UDP (anti-reflexion, RFC 9000 8.1 / RFC 9175 2.4).
     /// 3 por defecto; 0 = sin limite (solo redes de confianza).
@@ -72,6 +83,8 @@ public sealed class ServiceClientAttribute(ServiceConnectionType connectionType 
 {
     public TlsMode Tls { get; set; }
     public CertificateCheck Check { get; set; }
+    /// <inheritdoc cref="TlsVersion"/>
+    public TlsVersion MinTls { get; set; }
     /// <inheritdoc cref="ClientContinuations"/>
     public ClientContinuations Continuations { get; set; } = ClientContinuations.PerRead;
 }

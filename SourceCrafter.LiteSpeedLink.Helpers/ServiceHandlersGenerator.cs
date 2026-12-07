@@ -296,6 +296,17 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
     private static readonly string[] ContinuationNames = ["Async", "PerRead", "Inline"];
 
     /// <summary>
+    /// <c>MinTls = TlsVersion.Tls13</c> (1, espejo de Abstractions) en Tcp con TLS: el argumento que lo fija. Tls12 (por defecto) no se emite:
+    /// salida intacta. Quic ya es solo TLS 1.3.
+    /// </summary>
+    private static string? MinTlsArg(INamedTypeSymbol container, string attributeMetadataName, int connectionType, int tls)
+        => connectionType == 2 && tls != TlsNone
+            && container.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == attributeMetadataName) is { } attr
+            && attr.NamedArguments.FirstOrDefault(n => n.Key == "MinTls").Value.Value is 1
+            ? "minTls: global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13"
+            : null;
+
+    /// <summary>
     /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, texto plano);
     /// <c>""</c> = obligatorio. Solo cuenta para Tcp (2) y Quic (3).
     /// </summary>

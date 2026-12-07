@@ -58,7 +58,7 @@ internal sealed class PeerListener : IAsyncDisposable
         {
             ServerCertificate = credentials.Certificate,
             ClientCertificateRequired = true,
-            EnabledSslProtocols = SslProtocols.Tls12,
+            EnabledSslProtocols = TlsPolicy.DefaultProtocols,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             CertificateChainPolicy = ClusterTrust.Policy(credentials.TrustedCas),
             RemoteCertificateValidationCallback = static (_, remote, _, errors) => remote is not null && errors == SslPolicyErrors.None,

@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Security;
@@ -23,6 +23,7 @@ public static partial class Server
     public const int TlsHandshakeTimeoutMs = 10_000;
 
     /// <param name="keepAlive">TCP keepalive de cada conexion aceptada (ver <see cref="TcpKeepAlive"/>); null (por defecto): desactivado.</param>
+    /// <param name="minTls">Version minima de TLS fijada en compilacion por <c>[ServiceHost(MinTls)]</c> (ver <see cref="TlsVersion"/>).</param>
     public static TcpListener StartTcpServer(
         int port,
         RequestHandler handlers,
@@ -35,8 +36,22 @@ public static partial class Server
         CertificateCheck check = CertificateCheck.Pinned,
         int maxConnectionsPerAddress = MaxConnectionsPerAddress,
         int idleTimeoutMs = IdleTimeoutMs,
-        TcpKeepAlive? keepAlive = null)
-        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, keepAlive);
+        TcpKeepAlive? keepAlive = null,
+        TlsVersion minTls = TlsVersion.Tls12)
+        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, keepAlive, minTls);
+
+    /// <summary>Firma anterior a <c>minTls</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpListener StartTcpServer(int port, RequestHandler handlers, Action onFinalize, X509Certificate2? cert, CancellationToken token, int maxInFlightPerConnection,
+        int maxConnections, TlsMode tls, CertificateCheck check, int maxConnectionsPerAddress, int idleTimeoutMs, TcpKeepAlive? keepAlive)
+        => StartTcpServer(port, new DelegateRequestHandler(handlers), onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, keepAlive, TlsVersion.Tls12);
+
+    /// <summary>Firma anterior a <c>minTls</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpListener StartTcpServer<THandler>(int port, THandler handlers, Action onFinalize, X509Certificate2? cert, CancellationToken token, int maxInFlightPerConnection,
+        int maxConnections, TlsMode tls, CertificateCheck check, int maxConnectionsPerAddress, int idleTimeoutMs, TcpKeepAlive? keepAlive)
+        where THandler : struct, IRequestHandler
+        => StartTcpServer(port, handlers, onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, keepAlive, TlsVersion.Tls12);
 
     /// <summary>Firma anterior a <c>keepAlive</c>, conservada por compatibilidad binaria.</summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
@@ -52,6 +67,7 @@ public static partial class Server
         => StartTcpServer(port, handlers, onFinalize, cert, token, maxInFlightPerConnection, maxConnections, tls, check, maxConnectionsPerAddress, idleTimeoutMs, null);
 
     /// <param name="keepAlive">TCP keepalive de cada conexion aceptada (ver <see cref="TcpKeepAlive"/>); null (por defecto): desactivado.</param>
+    /// <param name="minTls">Version minima de TLS fijada en compilacion por <c>[ServiceHost(MinTls)]</c> (ver <see cref="TlsVersion"/>).</param>
     public static TcpListener StartTcpServer<THandler>(
         int port,
         THandler handlers,
@@ -64,7 +80,8 @@ public static partial class Server
         CertificateCheck check = CertificateCheck.Pinned,
         int maxConnectionsPerAddress = MaxConnectionsPerAddress,
         int idleTimeoutMs = IdleTimeoutMs,
-        TcpKeepAlive? keepAlive = null)
+        TcpKeepAlive? keepAlive = null,
+        TlsVersion minTls = TlsVersion.Tls12)
         where THandler : struct, IRequestHandler
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxInFlightPerConnection, 1);
@@ -72,7 +89,7 @@ public static partial class Server
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConnectionsPerAddress, 1);
 
         // Una vez por servidor: cada conexion reutiliza las mismas opciones y el mismo validador.
-        var options = TlsPolicy.ForServer(cert, tls, check, SslProtocols.Tls12);
+        var options = TlsPolicy.ForServer(cert, tls, check, TlsPolicy.Protocols(minTls));
 
         var tcpServer = TcpListener.Create(port);
         tcpServer.Server.NoDelay = true;

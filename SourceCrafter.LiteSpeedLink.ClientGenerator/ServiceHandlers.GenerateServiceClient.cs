@@ -103,6 +103,8 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
         string? sizeArg = messageSizes.Count > 0 ? "maxMessageSize: static id => __MaxMessageSize(id)" : null;
         if (sizeArg is not null && connArgs.Length > 0) connArgs += ", " + sizeArg;
 
+        if (MinTlsArg(serviceClient, ServiceClientAttr, connectionType, tls) is { } minTlsArg) connArgs += ", " + minTlsArg;
+
         // [ServiceClient(Continuations)]: solo Tcp/Uds comparten un lector entre llamadas. PerRead (por defecto) no se emite: salida intacta.
         string? continuationsArg = connectionType is 2 or UdsConnection
             && serviceClient.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == ServiceClientAttr) is { } clientAttr

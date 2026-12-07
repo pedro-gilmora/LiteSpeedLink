@@ -35,6 +35,9 @@ public interface IHostedLiteSpeedLink
     /// <summary>Validacion fijada en compilacion por <c>[ServiceHost(Check = ...)]</c>.</summary>
     static abstract CertificateCheck Check { get; }
 
+    /// <summary>Version minima de TLS fijada en compilacion por <c>[ServiceHost(MinTls = ...)]</c>; el host solo la emite con <see cref="TlsVersion.Tls13"/>.</summary>
+    static virtual TlsVersion MinTls => TlsVersion.Tls12;
+
     /// <summary>Servicios del host que acepta las conexiones; <c>null</c> si se arranco con <c>Start</c>.</summary>
     IServiceProvider? HostServices { get; init; }
 
