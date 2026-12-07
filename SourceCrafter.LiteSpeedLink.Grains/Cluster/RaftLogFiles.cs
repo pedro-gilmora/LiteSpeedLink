@@ -282,6 +282,7 @@ internal sealed class RaftLogFiles : IDisposable
             {
                 long segment = WriteFrame();
                 foreach (var part in _anchored) part.Anchor = segment;
+                if (_anchored.Count > 0) _anchorSeq = _writeSeq;
             }
 
             if (sync)
@@ -364,9 +365,32 @@ internal sealed class RaftLogFiles : IDisposable
             }
 
             if (_pacedSegment != oldest) (_pacedSegment, _pacedTotal) = (oldest, anchored);
-            if (anchored == 0 || _pacedTotal - anchored < 2.0 * _headLength / _segmentBytes * _pacedTotal + 1) FreeOldest(maxParts: 1);
+            if (anchored == 0) DropOldest(force: false);
+            else if (_pacedTotal - anchored < 2.0 * _headLength / _segmentBytes * _pacedTotal + 1) FreeOldest(maxParts: 1);
         }
     }
+
+    // Borra el mas viejo, que ya no ancla ninguna particion, cuando lo que lo sustituye (los registros que movieron sus anclas y los que dejaron
+    // obsoletos sus ficheros de snapshot) es durable: casi siempre ya lo es por el fsync del intervalo o el del rodado, asi que el commit no
+    // hace otro (antes el del rodado hacia dos: 125-172 ms en un disco lento). Si aun no lo es, sin force espera a un commit siguiente; con
+    // force (el tope de segmentos ya pasado) hace el fsync.
+    void DropOldest(bool force)
+    {
+        long synced;
+        lock (_fileLock) synced = _syncedSeq;
+        if (synced < Math.Max(_anchorSeq, _obsoleteSeq))
+        {
+            if (!force) return;
+            Sync();
+        }
+
+        DeleteObsolete();
+        File.Delete(SegmentPath(_segments[0]));
+        _segments.RemoveAt(0);
+    }
+
+    // Frame mas reciente que movio el ancla de alguna particion (Reset) y el que dejo obsoleto algun fichero de snapshot en cola de borrado.
+    long _anchorSeq, _obsoleteSeq;
 
     // Copy-forward escalonado: el segmento que se esta vaciando y las particiones ancladas en el cuando empezo.
     long _pacedSegment = -1;
@@ -422,23 +446,17 @@ internal sealed class RaftLogFiles : IDisposable
 
     // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra. Aqui se guarda el snapshot
     // de una particion que solo lo tenia en memoria: en el frame si es pequeno (un fsync para todos), si no en su fichero (con el suyo).
-    // maxParts: el copy-forward escalonado mueve una por commit; el segmento se borra cuando ya no queda ninguna anclada en el.
+    // maxParts: el copy-forward escalonado mueve una por commit y no borra (DropOldest lo borra cuando ya no queda ninguna anclada).
     void FreeOldest(int maxParts = int.MaxValue)
     {
         long oldest = _segments[0];
         long inlineBudget = _segmentBytes / 4;
         StartPayload();
         _anchored.Clear();
-        bool left = false;
         foreach (var (key, part) in _parts)
         {
             if (part.Anchor > oldest) continue;
-            if (_anchored.Count == maxParts)
-            {
-                left = true;
-                break;
-            }
-
+            if (_anchored.Count == maxParts) break;
             var log = part.Log;
             _slice.Clear();
             log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
@@ -472,16 +490,13 @@ internal sealed class RaftLogFiles : IDisposable
         {
             long segment = WriteFrame();
             foreach (var part in _anchored) part.Anchor = segment;
+            _anchorSeq = _writeSeq;
             Interlocked.Add(ref _copyForwards, _anchored.Count);
         }
 
-        if (left) return;
+        if (maxParts != int.MaxValue) return;
 
-        // Lo que sustituye al segmento (este frame, los de pasos anteriores y un Reset de la cabeza aun sin fsync) es durable antes de borrarlo.
-        Sync();
-        DeleteObsolete();
-        File.Delete(SegmentPath(oldest));
-        _segments.RemoveAt(0);
+        DropOldest(force: true);
     }
 
     void StartPayload()
@@ -505,6 +520,8 @@ internal sealed class RaftLogFiles : IDisposable
             RandomAccess.Write(_head, frame, _headLength);
             _headLength += frame.Length;
             _writeSeq++;
+            // Lo que esta en cola de borrado lo sustituye este frame o uno anterior (solo el escritor del WAL toca la cola).
+            if (_obsolete.Count > 0) _obsoleteSeq = _writeSeq;
             return _segments[^1];
         }
     }

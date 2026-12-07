@@ -13,6 +13,7 @@ using MemoryPack;
 using SourceCrafter.DependencyInjection.Attributes;
 using SourceCrafter.LiteSpeedLink;
 using SourceCrafter.LiteSpeedLink.Grains.Network;
+using SourceCrafter.LiteSpeedLink.Raft;
 
 // Prueba de caos con contabilidad (chaos.ps1 la orquesta en contenedores). Modos:
 //   certs <dir>                                              CA, los tres hosts y el cliente (PFX sin clave)
@@ -54,7 +55,12 @@ static int Certs(string dir)
 
 static async Task<int> HostAsync(int self, string certs, string data)
 {
-    ChaosHost.Next = new GrainsSetup(Cluster.Options(self, data), Cluster.Load(certs, $"host-{self}"), Cluster.Load(certs, "ca"));
+    // CHAOS_ELECTION="min,max,heartbeat" (ms): tiempos de eleccion de Raft distintos de los de por defecto (iguales en los tres hosts).
+    RaftOptions? raft = Environment.GetEnvironmentVariable("CHAOS_ELECTION") is { Length: > 0 } election
+        && election.Split(',') is [var min, var max, var heartbeat]
+        ? new RaftOptions { ElectionTimeoutMinMs = int.Parse(min), ElectionTimeoutMaxMs = int.Parse(max), HeartbeatIntervalMs = int.Parse(heartbeat) }
+        : null;
+    ChaosHost.Next = new GrainsSetup(Cluster.Options(self, data), Cluster.Load(certs, $"host-{self}"), Cluster.Load(certs, "ca")) { Raft = raft };
     // Puerto LSL por host: en local (sin contenedores) los tres escuchan en la misma maquina. El cliente no lo usa.
     TcpListener listener = ChaosHost.Start(Cluster.LslPort + self);
     var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -348,6 +354,8 @@ static async Task<int> LoadAsync(string certs, int seconds, int rate, int custom
         mismatches,
         latencyMs = new { p50 = Percentile(done, 0.50), p99 = Percentile(done, 0.99), p999 = Percentile(done, 0.999), max = done.Length == 0 ? 0 : done[^1] },
         secondsWithP99Over20ms = bySecond.Count(s => s.p99 > 20),
+        failovers = grains.Failovers,
+        hostsLost = grains.HostsLost,
         driverGc = new { gen2 = GC.CollectionCount(2), pauseMs = Math.Round(GC.GetTotalPauseDuration().TotalMilliseconds) },
         bySecond,
     };
@@ -355,7 +363,8 @@ static async Task<int> LoadAsync(string certs, int seconds, int rate, int custom
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(report))!);
     await File.WriteAllTextAsync(report, json);
     Console.WriteLine((passed ? "PASS " : "FAIL ") + $"rate={rate}/s payments={total} paid={paid} abandoned={abandoned} failed={failed} mismatches={mismatches.Count} "
-        + $"sum={sum} p50={result.latencyMs.p50:F2}ms p99={result.latencyMs.p99:F2}ms p999={result.latencyMs.p999:F1}ms max={result.latencyMs.max:F0}ms peakInFlight={peakInFlight}");
+        + $"sum={sum} p50={result.latencyMs.p50:F2}ms p99={result.latencyMs.p99:F2}ms p999={result.latencyMs.p999:F1}ms max={result.latencyMs.max:F0}ms peakInFlight={peakInFlight} "
+        + $"failovers={grains.Failovers}");
     foreach (string mismatch in mismatches.Take(20)) Console.WriteLine("  " + mismatch);
     return passed ? 0 : 1;
 

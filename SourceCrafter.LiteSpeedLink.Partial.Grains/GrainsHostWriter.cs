@@ -188,7 +188,7 @@ public sealed class GrainsHostWriter : LslHostWriter
                         if (__grains_node is not null) return;
 
                         var __setup = ConfigureGrains() ?? throw new global::System.InvalidOperationException("ConfigureGrains() returned null.");
-                        var __node = {{Network}}GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host);
+                        var __node = {{Network}}GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host, __setup.Logger, __setup.OtherClusterCas);
 
                         try
                         {

@@ -40,3 +40,4 @@ LSLGR033 | SourceCrafter.LiteSpeedLink.Grains | Warning | Non-deterministic call
 LSLGR034 | SourceCrafter.LiteSpeedLink.Grains | Error | Asynchronous operation in a Log-mode grain
 LSLGR035 | SourceCrafter.LiteSpeedLink.Grains | Error | Replication = Log on a non-replicated unit
 LSLGR036 | SourceCrafter.LiteSpeedLink.Grains | Error | Invalid MaxReplicas
+LSLGR037 | SourceCrafter.LiteSpeedLink.Grains | Warning | Replicated type without a version-tolerant layout

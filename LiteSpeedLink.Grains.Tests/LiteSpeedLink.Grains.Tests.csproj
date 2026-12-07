@@ -31,7 +31,8 @@
 	-->
 	<PropertyGroup>
 		<!-- El contrato enlazado incluye LslPartialLoadTrigger (analizador sin reglas); aqui no se carga como analizador. -->
-		<NoWarn>$(NoWarn);RS1036</NoWarn>
+		<!-- LSLGR037: estados de prueba con el layout por defecto de MemoryPack a proposito (bytes y cifras medidas comparables). -->
+		<NoWarn>$(NoWarn);RS1036;LSLGR037</NoWarn>
 		<!-- Cargador real (EndToEndTest.cs): como haria el props del paquete, el parcial de grains se activa en esta compilacion. -->
 		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
 	</PropertyGroup>

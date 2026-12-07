@@ -170,6 +170,19 @@ public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certif
     public GrainsHostOptions? Host { get; init; }
 
     /// <summary>
+    /// Logs del nodo (opcional): arranque, parada, listas de hosts aplicadas y fail-stop en el momento; particiones muertas, reconstrucciones,
+    /// divergencias Log, tramas y llamadas rechazadas, envios fallidos a pares y subidas de snapshots fallidas, sumados por segundo. Sin
+    /// coste en las llamadas: lee los mismos contadores que <see cref="GrainsMetrics"/>.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger? Logger { get; init; }
+
+    /// <summary>
+    /// CAs que tambien se aceptan ademas de <see cref="ClusterCa"/>, para rotar la del cluster sin parar. Tres pasos, cada uno con un reinicio
+    /// rodante de hosts y clientes: todos confian en la vieja y la nueva; cada uno pasa a un certificado de la nueva; se quita la vieja.
+    /// </summary>
+    public X509Certificate2[]? OtherClusterCas { get; init; }
+
+    /// <summary>
     /// P4d: almacen externo de snapshots de particion (<see cref="ExternalSnapshots"/>; p. ej. el mismo Redis o Postgres de <c>[Grain(Storage)]</c>).
     /// Con el, el nodo sube los de las particiones que lidera cada <see cref="SnapshotExportMs"/>.
     /// </summary>

@@ -14,7 +14,8 @@
 		<IsPackable>false</IsPackable>
 		<InvariantGlobalization>true</InvariantGlobalization>
 		<Configurations>Debug;Release;DEBUG_SG</Configurations>
-		<NoWarn>$(NoWarn);RS1036</NoWarn>
+		<!-- LSLGR037: estados de prueba con el layout por defecto de MemoryPack a proposito (bytes y cifras medidas comparables). -->
+		<NoWarn>$(NoWarn);RS1036;LSLGR037</NoWarn>
 		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
 		<!-- Prueba 3 (corte de corriente): -p:ChaosDurability=Sync compila el contrato con LocalLogSync. -->
 		<DefineConstants Condition="'$(ChaosDurability)' == 'Sync'">$(DefineConstants);CHAOS_SYNC</DefineConstants>

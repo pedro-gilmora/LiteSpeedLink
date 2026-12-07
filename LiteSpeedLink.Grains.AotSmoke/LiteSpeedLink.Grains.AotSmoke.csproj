@@ -14,7 +14,8 @@
 		<PublishAot>true</PublishAot>
 		<InvariantGlobalization>true</InvariantGlobalization>
 		<Configurations>Debug;Release;DEBUG_SG</Configurations>
-		<NoWarn>$(NoWarn);RS1036</NoWarn>
+		<!-- LSLGR037: estados de prueba con el layout por defecto de MemoryPack a proposito (bytes y cifras medidas comparables). -->
+		<NoWarn>$(NoWarn);RS1036;LSLGR037</NoWarn>
 		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
 		<!-- Replicacion de ISmokeCounter: State (por defecto) o Log (-p:SmokeReplication=Log); el failover obliga a Log a reaplicar. -->
 		<SmokeReplication Condition="'$(SmokeReplication)' == ''">State</SmokeReplication>

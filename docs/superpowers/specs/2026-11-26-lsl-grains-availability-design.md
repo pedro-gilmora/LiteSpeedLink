@@ -625,11 +625,12 @@ public sealed class RoomGrain : Grain<RoomState, RoomSaid>, IRoom
     and started without a restore cannot form a majority with other empty hosts. Restored hosts vote also in partitions that had no
     snapshot (empty everywhere).
 - Rebalancing by load, geo-replication and cross-partition transactions are not covered.
-- **Certificates** (production gate 6, 2026-12-06): the cluster CA is the single trust root of hosts and clients. A host's leaf
-  certificate is rotated with a rolling restart (new leaf from the same CA, same SAN); replacing the CA itself needs every host and
-  client stopped, because a process trusts one CA and would reject peers signed by the other during a rollout.
-- **Observability** (gate 6): observable metrics (`GrainsMetrics`) and `GrainsNode.CheckHealth()`; no logging inside the grains
-  runtime: failures surface as counters, `Fault` and the health status.
+- **Certificates** (production gate 6, 2026-12-06): a host's leaf certificate is rotated with a rolling restart (new leaf from the same CA,
+  same SAN). The cluster CA is rotated without downtime with `OtherClusterCas` (follow-up, 2026-12-07): every process trusts both, then
+  moves to a certificate of the new one, then drops the old one, each step a rolling restart. There is no revocation (CRL/OCSP): a stolen
+  key is retired by rotating its CA.
+- **Observability** (gate 6): observable metrics (`GrainsMetrics`), `GrainsNode.CheckHealth()` and optional logs (`GrainsSetup.Logger`,
+  `GrainsClient.Create(..., logger)`): events when they happen, problem counters summed per second; nothing in the call path.
 
 ## 9. Phases
 

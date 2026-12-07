@@ -9,6 +9,8 @@ using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Raft;
 using SourceCrafter.LiteSpeedLink.Replication;
 
+using Microsoft.Extensions.Logging;
+
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
 /// <summary>
@@ -63,7 +65,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     long _rejectedCalls;
     int _subscriptions;
 
-    GrainsNode(GrainsHost host, LslRaftTransport transport, ClusterCredentials credentials, IRaftStateStore store, string? statePath, int handoffTimeoutMs, int maxSubscriptions)
+    GrainsNode(GrainsHost host, LslRaftTransport transport, ClusterCredentials credentials, IRaftStateStore store, string? statePath, int handoffTimeoutMs, int maxSubscriptions,
+        ILogger? logger)
     {
         _store = store;
         _handoffTimeoutMs = handoffTimeoutMs;
@@ -74,6 +77,52 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         _statePath = statePath;
         _hasStatePath = statePath is not null;
         _listener = new PeerListener(host.Topology, host.SelfIndex, credentials, this);
+        _logger = logger;
+        // El aviso del fail-stop salta una vez, en el hilo que vio el fallo; Faulted aisla cada handler.
+        if (logger is not null) host.Faulted += ex => GrainsLog.Faulted(logger, ex);
+    }
+
+    // Logs (solo con logger): lo que se leyo en la vuelta anterior de WatchLog, que corre cada segundo.
+    readonly ILogger? _logger;
+    Timer? _logWatch;
+    int _watching;
+    int _wDead;
+    long _wRebuilds, _wDivergences, _wMalformed, _wForeign, _wUnidentified, _wRejectedCalls, _wRejectedTopologies, _wFailedExports;
+    readonly Dictionary<int, PeerSendStats> _wPeers = new();
+
+    void WatchLog()
+    {
+        if (_logger is not { } log || Interlocked.Exchange(ref _watching, 1) != 0) return;
+        try
+        {
+            int dead = DeadPartitions;
+            if (dead > _wDead) GrainsLog.DeadPartitions(log, dead);
+            _wDead = dead;
+            if (GrainsLog.Delta(ReplicaRebuilds, ref _wRebuilds) is > 0 and var rebuilt) GrainsLog.ReplicaRebuilds(log, rebuilt);
+            if (GrainsLog.Delta(LogDivergences, ref _wDivergences) is > 0 and var diverged) GrainsLog.LogDivergences(log, diverged);
+            long malformed = GrainsLog.Delta(MalformedFrames, ref _wMalformed), foreign = GrainsLog.Delta(EpochMismatchFrames, ref _wForeign),
+                unidentified = GrainsLog.Delta(UnidentifiedFrames, ref _wUnidentified);
+            if (malformed + foreign + unidentified > 0) GrainsLog.RejectedFrames(log, malformed, foreign, unidentified);
+            if (GrainsLog.Delta(RejectedCalls, ref _wRejectedCalls) is > 0 and var rejected) GrainsLog.RejectedCalls(log, rejected);
+            if (GrainsLog.Delta(RejectedTopologies, ref _wRejectedTopologies) is > 0 and var lists) GrainsLog.RejectedTopologies(log, lists);
+            if (GrainsLog.Delta(FailedExports, ref _wFailedExports) is > 0 and var failed) GrainsLog.ExportFailures(log, failed);
+            for (int peer = 0; peer < _host.Topology.Count; peer++)
+            {
+                if (peer == _host.SelfIndex) continue;
+                PeerSendStats now = PeerStats(peer), last = _wPeers.GetValueOrDefault(peer);
+                _wPeers[peer] = now;
+                if (now.Failed > last.Failed || now.Timeouts > last.Timeouts || now.Dropped > last.Dropped)
+                    GrainsLog.PeerTrouble(log, peer, now.Failed - last.Failed, now.Timeouts - last.Timeouts, now.Dropped - last.Dropped);
+            }
+        }
+        catch (Exception)
+        {
+            // Un proveedor de logs que lanza no para el nodo.
+        }
+        finally
+        {
+            Volatile.Write(ref _watching, 0);
+        }
     }
 
     /// <summary>
@@ -82,11 +131,12 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     /// la CA que firma los certificados del cluster; es la unica raiz de confianza. Con <see cref="GrainsOptions.Plaintext"/> (solo desde
     /// <see cref="GrainsSetup.Plaintext"/>) los dos son null: red sin TLS.
     /// </summary>
-    public static GrainsNode Create(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null)
+    public static GrainsNode Create(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null,
+        ILogger? logger = null, IEnumerable<X509Certificate2>? otherClusterCas = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSubscriptions);
-        ClusterCredentials credentials = ClusterCredentials.Of(options, certificate, clusterCa, host: true);
+        ClusterCredentials credentials = ClusterCredentials.Of(options, certificate, clusterCa, host: true, otherClusterCas);
 
         GrainTopology topology = options.ToTopology();
         int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
@@ -101,7 +151,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             var host = new GrainsHost(topology, self, hostOptions ?? new GrainsHostOptions(), raft ?? new RaftOptions(), store, transport);
             // Conexion perdida con un par (su host murio): las replicas que lo seguian adelantan su eleccion al fin de su stickiness.
             transport.PeerLost += host.PeerUnreachable;
-            return new GrainsNode(host, transport, credentials, store, hasStatePath ? options.StatePath : null, options.HandoffTimeoutMs, options.MaxSubscriptions);
+            return new GrainsNode(host, transport, credentials, store, hasStatePath ? options.StatePath : null, options.HandoffTimeoutMs, options.MaxSubscriptions, logger);
         }
         catch
         {
@@ -240,6 +290,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             _transport.AddHosts(next);
             _listener.SetHosts(next);
             _host.ApplyTopology(next);
+            if (_logger is { } log) GrainsLog.TopologyApplied(log, next.Epoch, next.Count);
         }
     }
 
@@ -474,6 +525,13 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         _listener.Start();
         if (_exportTo is not null) _export = ExportLoopAsync(_exportTo, _exportInterval, _exportStop.Token);
         GrainsMetrics.Add(this);
+        if (_logger is { } log)
+        {
+            GrainTopology topology = _host.Topology;
+            GrainsLog.Started(log, ((ulong)_cluster).ToString("x16", System.Globalization.CultureInfo.InvariantCulture), _host.SelfIndex, topology.Count, topology.Epoch, _units.Count);
+            _logWatch = new Timer(static s => ((GrainsNode)s!).WatchLog(), this, 1000, 1000);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -481,6 +539,12 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         GrainsMetrics.Remove(this);
+        if (_logWatch is not null)
+        {
+            await _logWatch.DisposeAsync().ConfigureAwait(false);
+            WatchLog();
+            GrainsLog.Stopping(_logger!, _host.SelfIndex);
+        }
 
         // Handoff con el listener y el transporte aun arriba: los clientes reciben Electing(destino) y los pares el TimeoutNow.
         if (_started && _handoffTimeoutMs > 0 && _host.Fault is null)

@@ -30,11 +30,17 @@ public static class TestCertificates
     public static X509Certificate2 CreateLeaf(X509Certificate2 authority, string name, params string[] subjectAlternativeNames)
         => Create(authority, name, [ServerAuth, ClientAuth], subjectAlternativeNames);
 
+    /// <summary>Como <see cref="CreateLeaf"/> con otra validez (caducado o aun no valido).</summary>
+    public static X509Certificate2 CreateLeafValid(X509Certificate2 authority, string name, DateTimeOffset notBefore, DateTimeOffset notAfter,
+        params string[] subjectAlternativeNames)
+        => Create(authority, name, [ServerAuth, ClientAuth], subjectAlternativeNames, notBefore, notAfter);
+
     /// <summary>Como <see cref="CreateLeaf"/> pero solo con el EKU de cliente.</summary>
     public static X509Certificate2 CreateClient(X509Certificate2 authority, string name, params string[] subjectAlternativeNames)
         => Create(authority, name, [ClientAuth], subjectAlternativeNames);
 
-    static X509Certificate2 Create(X509Certificate2 authority, string name, OidCollection usages, string[] subjectAlternativeNames)
+    static X509Certificate2 Create(X509Certificate2 authority, string name, OidCollection usages, string[] subjectAlternativeNames,
+        DateTimeOffset? notBefore = null, DateTimeOffset? notAfter = null)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=" + name, key, HashAlgorithmName.SHA256);
@@ -56,7 +62,7 @@ public static class TestCertificates
         var serial = new byte[16];
         RandomNumberGenerator.Fill(serial);
         serial[0] &= 0x7F;
-        using var issued = request.Create(authority, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(6), serial);
+        using var issued = request.Create(authority, notBefore ?? DateTimeOffset.UtcNow.AddHours(-1), notAfter ?? DateTimeOffset.UtcNow.AddDays(6), serial);
         using var withKey = issued.CopyWithPrivateKey(key);
         return Reload(withKey);
     }

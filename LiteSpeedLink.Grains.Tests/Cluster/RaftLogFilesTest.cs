@@ -452,6 +452,51 @@ public class RaftLogFilesTest
         reopened.LoadLog(2, 0)!.LastIndex.Should().Be(index);
     }
 
+    // Prueba 5 (soak): al rodar de segmento, el mismo commit borraba el mas viejo ya sin particiones ancladas con un fsync propio, ademas
+    // del fsync del rodado: dos fsync con el commit parado (125-172 ms cuando el disco se vuelve lento). Ahora el mas viejo se borra sin
+    // fsync en cuanto lo que lo sustituye ya es durable (el fsync del intervalo o el del rodado), y todo sigue intacto al reabrir.
+    [Fact]
+    public async Task AnEmptyOldestSegmentIsDeletedWithoutAnFsyncInTheCommit()
+    {
+        using var dir = new TestDirectory();
+        long index = 0, worst = 0, rolls = 0, lastCopyForward = -1, lastFsync = -1;
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 4096))
+        {
+            // Dos particiones activas: la segunda se mueve en un commit sin rodado, asi que el borrado posterior solo es seguro con un fsync despues.
+            Fresh(store, (1, 0), (1, 1));
+            await CommitAsync(store);
+            for (int c = 0; c < 400; c++)
+            {
+                int p = c % 2;
+                if (p == 0) ++index;
+                store.StageEntries(1, p, index, [E(1, (int)(index % 200), 100)], sync: false);
+                if (index % 10 == 0) store.StageSnapshot(1, p, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
+                string[] before = Directory.GetFiles(LogDir(dir), "wal-*");
+                long fsyncs = store.LogFsyncs, copied = store.LogCopyForwards;
+                await CommitAsync(store);
+                string[] after = Directory.GetFiles(LogDir(dir), "wal-*");
+                worst = Math.Max(worst, store.LogFsyncs - fsyncs);
+                if (store.LogFsyncs > fsyncs) lastFsync = c;
+                if (store.LogCopyForwards > copied) lastCopyForward = c;
+                if (string.CompareOrdinal(after.Max(), before.Max()) > 0) rolls++;
+
+                // Borrar el mas viejo antes de que sea durable lo que lo sustituye perderia la particion en un corte de corriente.
+                if (string.CompareOrdinal(after.Min(), before.Min()) > 0)
+                    lastFsync.Should().BeGreaterThanOrEqualTo(lastCopyForward, $"commit {c} deleted a segment before an fsync covered the copy-forward");
+            }
+        }
+
+        rolls.Should().BeGreaterThan(10);
+        worst.Should().Be(1, "only the roll fsyncs inside a commit without sync records");
+        await using var reopened = new FileRaftStateStore(dir.File);
+        for (int p = 0; p < 2; p++)
+        {
+            var log = reopened.LoadLog(1, p)!;
+            log.LastIndex.Should().Be(index);
+            Entries(log)[^1].Should().Be((index, 1, (byte)(index % 200)));
+        }
+    }
+
     // Revision: un fichero de snapshot en cola de borrado que se vuelve a escribir con el mismo nombre (la replica se recrea y el lider le
     // reenvia el mismo snapshot) se borraba tras el fsync, y el host no volvia a abrir ("Falta el snapshot").
     [Fact]

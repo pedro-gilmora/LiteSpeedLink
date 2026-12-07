@@ -9,6 +9,8 @@ using SourceCrafter.LiteSpeedLink.Client;
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
 using SourceCrafter.LiteSpeedLink.Replication;
 
+using Microsoft.Extensions.Logging;
+
 namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 
 /// <summary>
@@ -224,23 +226,28 @@ public sealed class GrainsClient : IAsyncDisposable
 
     internal GrainTopology Topology => Volatile.Read(ref _topology);
 
-    public static GrainsClient Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa)
+    /// <summary>
+    /// <paramref name="otherClusterCas"/>: CAs que tambien se aceptan, para rotar la del cluster sin parar (los tres pasos, cada uno con un
+    /// reinicio rodante: todos confian en las dos; certificados nuevos de la CA nueva; se quita la vieja).
+    /// </summary>
+    public static GrainsClient Create(GrainsOptions options, X509Certificate2 certificate, X509Certificate2 clusterCa, ILogger? logger = null,
+        IEnumerable<X509Certificate2>? otherClusterCas = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(certificate);
         ArgumentNullException.ThrowIfNull(clusterCa);
-        return Create(options, ClusterCredentials.Of(options, certificate, clusterCa, host: false));
+        return Create(options, ClusterCredentials.Of(options, certificate, clusterCa, host: false, otherClusterCas), logger);
     }
 
     /// <summary>Cliente de un cluster sin TLS (<see cref="GrainsSetup.Plaintext"/>: solo redes de confianza).</summary>
-    public static GrainsClient CreatePlaintext(GrainsOptions options)
+    public static GrainsClient CreatePlaintext(GrainsOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         options = options.AsPlaintext();
-        return Create(options, ClusterCredentials.Of(options, null, null, host: false));
+        return Create(options, ClusterCredentials.Of(options, null, null, host: false), logger);
     }
 
-    static GrainsClient Create(GrainsOptions options, ClusterCredentials credentials)
+    static GrainsClient Create(GrainsOptions options, ClusterCredentials credentials, ILogger? logger)
     {
         if (options.PlacedCallTimeoutMs < -1)
             throw new ArgumentException($"Grains.PlacedCallTimeoutMs must be -1 (no limit), 0 (no wait) or positive (was {options.PlacedCallTimeoutMs}).");
@@ -254,7 +261,38 @@ public sealed class GrainsClient : IAsyncDisposable
         }
 
         GrainsMetrics.Add(client);
+        if (logger is not null)
+        {
+            client._logger = logger;
+            client._logWatch = new Timer(static s => ((GrainsClient)s!).WatchLog(), client, 1000, 1000);
+        }
+
         return client;
+    }
+
+    // Logs (solo con logger): conexiones perdidas, cambios de lider y listas rechazadas, sumados por segundo.
+    ILogger? _logger;
+    Timer? _logWatch;
+    int _logging;
+    long _wHostsLost, _wFailovers, _wRejectedTopologies;
+
+    void WatchLog()
+    {
+        if (_logger is not { } log || Interlocked.Exchange(ref _logging, 1) != 0) return;
+        try
+        {
+            if (GrainsLog.Delta(HostsLost, ref _wHostsLost) is > 0 and var lost) GrainsLog.HostsLost(log, lost);
+            if (GrainsLog.Delta(Failovers, ref _wFailovers) is > 0 and var failovers) GrainsLog.Failovers(log, failovers);
+            if (GrainsLog.Delta(RejectedTopologies, ref _wRejectedTopologies) is > 0 and var lists) GrainsLog.RejectedTopologies(log, lists);
+        }
+        catch (Exception)
+        {
+            // Un proveedor de logs que lanza no para el cliente.
+        }
+        finally
+        {
+            Volatile.Write(ref _logging, 0);
+        }
     }
 
     /// <summary><see cref="GrainsOptions.PlacedCallTimeoutMs"/> de la creacion.</summary>
@@ -450,6 +488,12 @@ public sealed class GrainsClient : IAsyncDisposable
     {
         // Sin Dispose del CTS: una sonda aun en vuelo puede leer su token (no tiene timer que liberar).
         GrainsMetrics.Remove(this);
+        if (_logWatch is not null)
+        {
+            await _logWatch.DisposeAsync().ConfigureAwait(false);
+            WatchLog();
+        }
+
         _closing.Cancel();
         if (_watchdog is not null) await _watchdog.DisposeAsync().ConfigureAwait(false);
         foreach (GrainsPeerLink? link in _links)

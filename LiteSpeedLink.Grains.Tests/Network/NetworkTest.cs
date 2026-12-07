@@ -10,6 +10,7 @@ using FluentAssertions;
 using LiteSpeedLink.Tests;
 
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 using SourceCrafter.DependencyInjection.Attributes;
 using SourceCrafter.DependencyInjection.MsConfiguration.Metadata;
@@ -760,6 +761,29 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         cluster.Units[0]!.LiveReplicas.Should().Be(0);
     }
 
+    // Preparacion del pentest: un certificado de la CA del cluster fuera de su validez (caducado o aun no valido) no pasa el handshake.
+    [LoopbackAliasFact]
+    public async Task ExpiredOrNotYetValidCertificatesAreRejected()
+    {
+        await using var cluster = new NetworkCluster();
+        GrainsNode node = await cluster.StartAsync(0);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        using X509Certificate2 expired = TestCertificates.CreateLeafValid(Ca, "host-1", now.AddHours(-20), now.AddHours(-1), Ip(1));
+        using X509Certificate2 early = TestCertificates.CreateLeafValid(Ca, "host-1", now.AddDays(1), now.AddDays(3), Ip(1));
+
+        foreach (X509Certificate2 certificate in new[] { expired, early })
+        {
+            await using var sender = new LslRaftTransport(cluster.Topology(epoch: 1), 1, certificate, Ca);
+            sender.Bind(1, static (_, _) => { });
+            await sender.SendAsync(0, PreVote(2, 1), default);
+            Eventually(() => sender.Stats(0).Failed >= 1);
+            sender.Stats(0).Sent.Should().Be(0, certificate.NotAfter < now.UtcDateTime ? "an expired certificate" : "a certificate not valid yet");
+        }
+
+        node.UnidentifiedFrames.Should().Be(0);
+        cluster.Units[0]!.LiveReplicas.Should().Be(0);
+    }
+
     [LoopbackAliasFact]
     public async Task AmbiguousOrClientCertificatesAreUnidentified()
     {
@@ -1297,12 +1321,14 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         cluster.Nodes.Should().AllSatisfy(n => n!.RejectedCalls.Should().Be(0));
     }
 
-    // Listo para produccion, prueba 6: metricas (System.Diagnostics.Metrics, observables: sin coste si nadie escucha) y salud. Cada nodo y cada
-    // cliente informa con su cluster y su indice; una particion muerta deja el host Degraded; parado, Unhealthy y fuera de las metricas.
+    // Listo para produccion, prueba 6: metricas (System.Diagnostics.Metrics, observables: sin coste si nadie escucha), salud y logs. Cada nodo y
+    // cada cliente informa con su cluster y su indice; una particion muerta deja el host Degraded; parado, Unhealthy y fuera de las metricas.
+    // Con logger, el nodo escribe su arranque y, cada segundo, lo que cambio en sus contadores de problemas; el cliente, sus conexiones perdidas.
     [LoopbackAliasFact]
-    public async Task MetricsAndHealthReportNodesAndClients()
+    public async Task MetricsHealthAndLogsReportNodesAndClients()
     {
-        await using var cluster = new NetworkCluster();
+        var logs = new CapturingLogger();
+        await using var cluster = new NetworkCluster { Logger = i => logs.For("host" + i) };
         GrainsNode early = GrainsNode.Create(cluster.Options(0), HostCerts[0], Ca);
         early.CheckHealth().Status.Should().Be(GrainsHealthStatus.Unhealthy, "a node that has not started serves nothing");
         await early.DisposeAsync();
@@ -1312,6 +1338,7 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         Eventually(cluster.AllLed);
         string id = ((ulong)cluster.Id).ToString("x16");
         cluster.Nodes.Should().AllSatisfy(n => n!.CheckHealth().Status.Should().Be(GrainsHealthStatus.Healthy));
+        logs.Entries.Should().Contain(e => e.Source == "host0" && e.Level == LogLevel.Information && e.Message.Contains("started"));
 
         Dictionary<(string Name, string? Host), long> Measure()
         {
@@ -1346,7 +1373,7 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         led.GetValueOrDefault(("lsl.grains.host.faulted", "host0")).Should().Be(0);
         led.Should().ContainKey(("lsl.grains.peer.sends", "host0"));
 
-        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca, logs.For("client"));
         await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
         for (long key = 0; key < 16; key++) await router.CallAsync(key, true, Args(1, 1), default);
 
@@ -1376,10 +1403,45 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         cluster.Nodes[alive]!.CheckHealth().Should().Match<GrainsHealth>(h => h.Status == GrainsHealthStatus.Degraded && h.Description.Contains("dead"));
         Measure().GetValueOrDefault(("lsl.grains.partitions.dead", "host" + alive)).Should().Be(1);
         Measure().GetValueOrDefault(("lsl.grains.replica.rebuilds", "host" + alive)).Should().BeGreaterThan(0);
+        Eventually(() => logs.Entries.Any(e => e.Source == "host" + alive && e.Level == LogLevel.Error && e.Message.Contains("dead")), 5_000);
+        logs.Entries.Should().Contain(e => e.Source == "host" + alive && e.Level == LogLevel.Warning && e.Message.Contains("rebuil"));
+        Eventually(() => logs.Entries.Any(e => e.Source == "client" && e.Level == LogLevel.Warning && e.Message.Contains("lost")), 5_000);
 
         GrainsNode stopped = cluster.Nodes[alive]!;
         await cluster.StopAsync(alive);
         stopped.CheckHealth().Status.Should().Be(GrainsHealthStatus.Unhealthy);
+    }
+
+    // Rotacion de la CA del cluster sin parar: a mitad de la rotacion, dos hosts con certificados de la CA vieja, uno y el cliente con los de la
+    // nueva, y todos confian en las dos. Parado un host viejo, el viejo y el nuevo que quedan forman mayoria entre ellos y el cliente llama.
+    // Sin la CA nueva en la confianza de los viejos, sus tramas se descartan: no hay mayoria.
+    [LoopbackAliasFact]
+    public async Task ClusterCaRotatesWithoutDowntime()
+    {
+        using X509Certificate2 next = TestCertificates.CreateAuthority("CN=Grains Next CA");
+        X509Certificate2 host2 = TestCertificates.CreateLeaf(next, "host-2", Ip(2)), client = TestCertificates.CreateClient(next, "client", "grains-client");
+
+        await using (var cluster = new NetworkCluster(handoff: false) { Certificate = i => i == 2 ? host2 : null, OtherCas = [next] })
+        {
+            for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+            await cluster.StopAsync(0);
+            await using GrainsClient grains = GrainsClient.Create(cluster.Options(null), client, Ca, otherClusterCas: [next]);
+            await using GrainRouter<long, LongCodec> router = grains.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+            using var timeout = new CancellationTokenSource(30_000);
+            for (long key = 0; key < 16; key++) await router.CallAsync(key, true, Args(1, 1), timeout.Token);
+        }
+
+        // Cada particion tiene los tres hosts de votantes: parado el 0, un [Durable] necesita que el 1 y el 2 se acepten.
+        await using (var cluster = new NetworkCluster(handoff: false) { Certificate = i => i == 2 ? host2 : null })
+        {
+            for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+            await cluster.StopAsync(0);
+            await using GrainsClient grains = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+            await using GrainRouter<long, LongCodec> router = grains.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+            using var timeout = new CancellationTokenSource(5_000);
+            await FluentActions.Awaiting(() => router.CallAsync(0, true, Args(1, 1), timeout.Token).AsTask())
+                .Should().ThrowAsync<OperationCanceledException>("hosts that trust only the old CA drop a host certified by the new one");
+        }
     }
 
     [Fact]
@@ -1471,6 +1533,28 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         FluentActions.Invoking(() => GrainsNode.Create(Options(-1), HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*keepalive*");
     }
 
+    /// <summary>Logger que guarda cada entrada con su origen (host o cliente), para comprobar que se escribio.</summary>
+    sealed class CapturingLogger
+    {
+        readonly System.Collections.Concurrent.ConcurrentQueue<LogEntry> _entries = new();
+
+        public IReadOnlyCollection<LogEntry> Entries => _entries;
+
+        public ILogger For(string source) => new Logger(this, source);
+
+        sealed class Logger(CapturingLogger owner, string source) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+                owner._entries.Enqueue(new LogEntry(source, logLevel, formatter(state, exception)));
+        }
+    }
+
+    readonly record struct LogEntry(string Source, LogLevel Level, string Message);
+
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
         int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, bool handoff = true,
@@ -1536,7 +1620,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 
         public async Task<GrainsNode> StartAsync(int i)
         {
-            GrainsNode node = GrainsNode.Create(Options(i), HostCerts[i], Ca, ClusterTestKit.Raft, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs });
+            GrainsNode node = GrainsNode.Create(Options(i), Certificate?.Invoke(i) ?? HostCerts[i], Ca, ClusterTestKit.Raft, new GrainsHostOptions { TickIntervalMs = ClusterTestKit.TickIntervalMs },
+                Logger?.Invoke(i), OtherCas);
             Units[i] = node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = partitions, Replicas = 3, PublishesEvents = publishesEvents, Durability = durability }, partitionOptions ?? new PartitionOptions(), operations ?? Operations);
             try
             {
@@ -1583,6 +1668,14 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 
         // P4d: entre AddUnit y StartAsync de cada host (exportar o restaurar snapshots).
         public Func<GrainsNode, Task>? BeforeStart { get; set; }
+
+        // Logger de cada host (por indice), o null.
+        public Func<int, ILogger?>? Logger { get; set; }
+
+        // Rotacion de la CA: certificado de cada host (por indice; null = el de la CA de la prueba) y CAs de confianza ademas de esa.
+        public Func<int, X509Certificate2?>? Certificate { get; set; }
+
+        public X509Certificate2[]? OtherCas { get; set; }
 
         // P4d: un host parado pierde todo su estado (directorio nuevo).
         public void Wipe(int i)

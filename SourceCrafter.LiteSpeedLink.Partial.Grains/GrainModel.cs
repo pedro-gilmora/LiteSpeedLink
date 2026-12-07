@@ -89,6 +89,10 @@ internal sealed class GrainModel
         "Grain unit '{0}' is Replication = Log, and operation '{1}' uses '{2}': a replica that replays the call gets another value. Use the grain's Clock or Random, and keep I/O out of Log handlers.",
         Category, DiagnosticSeverity.Warning, true);
 
+    private static readonly DiagnosticDescriptor NotVersionTolerant = new("LSLGR037", "Replicated type without a version-tolerant layout",
+        "Type '{1}' of replicated grain unit '{0}' is stored and replicated with MemoryPack's default layout, which an older reader can't read once the type changes: during a rolling upgrade, a host still on the old version that leads fails on that key. Mark it [MemoryPackable(GenerateType.VersionTolerant)] (a few more bytes per write), or upgrade with a full stop.",
+        Category, DiagnosticSeverity.Warning, true);
+
     private static readonly DiagnosticDescriptor AsyncLogOperation = new("LSLGR034", "Asynchronous operation in a Log-mode grain",
         "Operation '{1}' of grain unit '{0}' is async, but the unit is Replication = Log: every replica replays its calls synchronously.",
         Category, DiagnosticSeverity.Error, true);
@@ -308,6 +312,7 @@ internal sealed class GrainModel
 
             model.ReadState(service.Implementation.Symbol, unitLocation);
             if (model.Replication == 1) model.ReadDeterminism(service.Implementation.Symbol, compilation);
+            model.ReadVersionTolerance(unitLocation);
         }
         else if (model.Replication == 1)
             model.Diagnostics.Add(Diagnostic.Create(LogNotReplicated, unitLocation, name));
@@ -647,6 +652,7 @@ internal sealed class GrainModel
                 Diagnostics.Add(Diagnostic.Create(ReplicatedStream, op.Method.Locations.FirstOrDefault() ?? unitLocation, UnitName, op.Method.Name));
 
         StateFullName = state.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        _stateType = state;
 
         if (!Creatable(state) || Wire.KindOf(state) is not Wire.Kind.Packable)
             Diagnostics.Add(Diagnostic.Create(BadState, unitLocation, UnitName, state.ToDisplayString()));
@@ -658,6 +664,67 @@ internal sealed class GrainModel
         Disposal = impl!.AllInterfaces.Any(i => i.ToDisplayString() == "System.IAsyncDisposable") ? 2
             : impl.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable") ? 1
             : 0;
+    }
+
+    private ITypeSymbol? _stateType;
+
+    /// <summary>
+    /// LSLGR037: lo que se guarda en el log y los snapshots y viaja entre replicas (estado, eventos, resultados; con Log tambien los
+    /// argumentos, que se reaplican) con el layout por defecto de MemoryPack. Un aviso por tipo; recorre casos de union, argumentos genericos,
+    /// elementos de array y miembros publicos.
+    /// </summary>
+    private void ReadVersionTolerance(Location? unitLocation)
+    {
+        var roots = new List<ITypeSymbol>();
+        if (_stateType is not null) roots.Add(_stateType);
+        if (EventType is not null) roots.Add(EventType);
+        foreach (var op in Operations)
+        {
+            if (op.Result is not null) roots.Add(op.Result);
+            if (Replication == 1) roots.AddRange(op.Wire.Select(p => p.Type));
+        }
+
+        var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var reported = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var root in roots)
+            foreach (var type in DefaultLayout(root, seen))
+                if (reported.Add(type))
+                    Diagnostics.Add(Diagnostic.Create(NotVersionTolerant, unitLocation, UnitName, type.ToDisplayString()));
+    }
+
+    private static IEnumerable<ITypeSymbol> DefaultLayout(ITypeSymbol type, HashSet<ITypeSymbol> seen)
+    {
+        if (!seen.Add(type)) yield break;
+        if (type is IArrayTypeSymbol array)
+        {
+            foreach (var t in DefaultLayout(array.ElementType, seen)) yield return t;
+            yield break;
+        }
+
+        if (type is not INamedTypeSymbol named) yield break;
+
+        var nested = new List<ITypeSymbol>(named.TypeArguments);
+        if (Wire.UnionCases(named) is { } cases) nested.AddRange(cases);
+        foreach (var attribute in named.GetAttributes())
+        {
+            switch (attribute.AttributeClass?.ToDisplayString())
+            {
+                case "MemoryPack.MemoryPackableAttribute":
+                    // GenerateType.VersionTolerant (1) y CircularReference (2) escriben cada miembro con su longitud.
+                    if (!attribute.ConstructorArguments.Any(a => a.Type?.ToDisplayString() == "MemoryPack.GenerateType" && a.Value is 1 or 2))
+                        yield return named;
+                    nested.AddRange(named.GetMembers().Where(m => !m.IsStatic && m.DeclaredAccessibility == Accessibility.Public)
+                        .Select(m => m switch { IFieldSymbol f => f.Type, IPropertySymbol p => p.Type, _ => null })
+                        .OfType<ITypeSymbol>());
+                    break;
+                case "MemoryPack.MemoryPackUnionAttribute" when attribute.ConstructorArguments is [_, { Value: ITypeSymbol unionCase }]:
+                    nested.Add(unionCase);
+                    break;
+            }
+        }
+
+        foreach (var inner in nested)
+            foreach (var t in DefaultLayout(inner, seen)) yield return t;
     }
 
     // Spec 6.11: llamadas cuyo valor cambia entre la ejecucion en el lider y su reaplicacion. Sintactico y solo en el cuerpo de la operacion:

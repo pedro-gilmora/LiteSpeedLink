@@ -60,7 +60,7 @@ internal sealed class PeerListener : IAsyncDisposable
             ClientCertificateRequired = true,
             EnabledSslProtocols = SslProtocols.Tls12,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            CertificateChainPolicy = ClusterTrust.Policy(credentials.ClusterCa!),
+            CertificateChainPolicy = ClusterTrust.Policy(credentials.TrustedCas),
             RemoteCertificateValidationCallback = static (_, remote, _, errors) => remote is not null && errors == SslPolicyErrors.None,
         };
     }
@@ -259,8 +259,9 @@ internal static class ClusterTrust
     const string EnhancedKeyUsageOid = "2.5.29.37";
     const string ServerAuthOid = "1.3.6.1.5.5.7.3.1";
 
-    // Solo la CA del cluster, sin revocacion (no publica CRL) y sin descargar certificados (AIA): validar no sale a la red.
-    public static X509ChainPolicy Policy(X509Certificate2 clusterCa)
+    // Solo las CAs del cluster (la vigente y, mientras se rota, las demas), sin revocacion (no publican CRL) y sin descargar certificados
+    // (AIA): validar no sale a la red.
+    public static X509ChainPolicy Policy(X509Certificate2[] trustedCas)
     {
         var policy = new X509ChainPolicy
         {
@@ -268,7 +269,7 @@ internal static class ClusterTrust
             RevocationMode = X509RevocationMode.NoCheck,
             DisableCertificateDownloads = true,
         };
-        policy.CustomTrustStore.Add(clusterCa);
+        policy.CustomTrustStore.AddRange(trustedCas);
         return policy;
     }
 

@@ -373,7 +373,7 @@ public class GeneratorTest
         NoErrors(r);
 
         var node = Generated(r, "Host.grains");
-        Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
+        Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host, __setup.Logger, __setup.OtherClusterCas)", node);
         Assert.Contains("__node.AddUnit<long, __grains_Counter_Key, global::Probe.CounterState, __grains_Counter_State>(", node);
         Assert.Contains("new() { Partitions = 16, Replicas = 3, Durability = global::SourceCrafter.LiteSpeedLink.GrainDurability.LocalLog }, new() { DedupRetentionMs = 600000 }", node);
         // P4d: restauracion (solo si el setup la pide) y subida, entre las unidades y el arranque.
@@ -506,7 +506,7 @@ public class GeneratorTest
         AssertLifecycle(r.Host);
 
         var node = Generated(r, "Host.grains");
-        Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host)", node);
+        Assert.Contains("GrainsNode.Create(__setup.Options, __setup.Certificate, __setup.ClusterCa, __setup.Raft, __setup.Host, __setup.Logger, __setup.OtherClusterCas)", node);
         Assert.Contains("__node.AddPlacedUnit(", node);
         Assert.Contains("new(__grains_Counter_Add_0_Id, __grains_Counter_Add_0),", node);
         Assert.Contains("new(__grains_Counter_Get_1_Id, __grains_Counter_Get_1),", node);
@@ -734,6 +734,40 @@ public class GeneratorTest
     public void RefParameterOnReplicatedReportsLSLGR014() => RejectedReplicated(Replicated(
         contract: "[Durable] long Swap([GrainKey] long id, ref long value);",
         impl: "public long Swap(long id, ref long value) => value;"), "LSLGR014");
+
+    // LSLGR037: lo que se guarda y se replica (estado, eventos, resultados; con Log tambien los argumentos) con el layout por defecto de
+    // MemoryPack, que un lector viejo no lee si el tipo cambia: en una actualizacion rodante, un host viejo que lidera falla con esa clave.
+    [Fact]
+    public void DefaultLayoutTypesOnAReplicatedUnitReportLSLGR037()
+    {
+        const string Tolerant = """
+            [MemoryPackable(GenerateType.VersionTolerant)]
+            public partial class TolerantState : IMemoryPackable<TolerantState>
+            {
+                public long Value;
+                static void IMemoryPackFormatterRegister.RegisterFormatter() { }
+                static void IMemoryPackable<TolerantState>.Serialize<TBufferWriter>(ref MemoryPackWriter<TBufferWriter> writer, scoped ref TolerantState? value) =>
+                    writer.WriteUnmanaged(value!.Value);
+                static void IMemoryPackable<TolerantState>.Deserialize(ref MemoryPackReader reader, scoped ref TolerantState? value) =>
+                    value = new() { Value = reader.ReadUnmanaged<long>() };
+            }
+            """;
+
+        var state = RunReplicated(Replicated());
+        NoErrors(state);
+        Assert.True(state.HasDiagnostic("LSLGR037"), string.Join("\n", state.All));
+        Assert.Contains(state.All, d => d.Id == "LSLGR037" && d.GetMessage().Contains("CounterState"));
+
+        var tolerant = RunReplicated(Replicated(stateType: "TolerantState", extra: Tolerant,
+            contract: "[Durable] long Get([GrainKey] long id);", impl: "public long Get(long id) => State.Value;"));
+        NoErrors(tolerant);
+        Assert.False(tolerant.HasDiagnostic("LSLGR037"), string.Join("\n", tolerant.All));
+
+        var result = RunReplicated(Replicated(stateType: "TolerantState", extra: Tolerant,
+            contract: "[Durable] CounterState Copy([GrainKey] long id);", impl: "public CounterState Copy(long id) => new() { Value = State.Value };"));
+        NoErrors(result);
+        Assert.Contains(result.All, d => d.Id == "LSLGR037" && d.GetMessage().Contains("CounterState"));
+    }
 
     // Revision: el escritor sin la clave copiaba la firma de LSL con [^)]*, que se cortaba en el primer ')' de una tupla.
     [Fact]

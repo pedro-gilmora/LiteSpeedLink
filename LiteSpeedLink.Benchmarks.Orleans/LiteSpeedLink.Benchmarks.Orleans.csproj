@@ -19,6 +19,8 @@
 		<!-- Replicacion de IReplicatedBench (compilacion): State (por defecto) o Log. -->
 		<BenchReplication Condition="'$(BenchReplication)' == ''">State</BenchReplication>
 		<DefineConstants>$(DefineConstants);BENCH_REPLICATION_$(BenchReplication.ToUpperInvariant())</DefineConstants>
+		<!-- LSLGR037: estados del banco con el layout por defecto de MemoryPack a proposito (cifras comparables con las anteriores). -->
+		<NoWarn>$(NoWarn);LSLGR037</NoWarn>
 	</PropertyGroup>
 
 	<ItemGroup>

@@ -35,6 +35,8 @@ param(
     [int]$PadBytes = 0,
     [string[]]$Faults = @('kill', 'pause', 'partition', 'oneway', 'client', 'netem', 'netem-all', 'restart-all'),
     [ValidateSet('Log', 'Sync')][string]$Durability = 'Log',
+    # Tiempos de Raft "min,max,heartbeat" en ms (vacio = los de por defecto, 1000,2000,200).
+    [string]$Election = '',
     [string]$Name = "seed$Seed",
     [string]$Out = "$PSScriptRoot\bin\chaos",
     [string]$Image = 'lsl-chaos',
@@ -88,7 +90,7 @@ try {
     Dk network create --subnet 10.77.0.0/24 $net | Out-Null
     Dk run --rm -v lsl-chaos-certs:/certs $Image certs /certs | Out-Null
     foreach ($i in 0..2) {
-        Dk run -d --name $hosts[$i] --network $net --ip $ips[$i] --cap-add NET_ADMIN -e "LEDGER_PAD_BYTES=$PadBytes" -v lsl-chaos-certs:/certs -v "lsl-chaos-data${i}:/data" `
+        Dk run -d --name $hosts[$i] --network $net --ip $ips[$i] --cap-add NET_ADMIN -e "LEDGER_PAD_BYTES=$PadBytes" -e "CHAOS_ELECTION=$Election" -v lsl-chaos-certs:/certs -v "lsl-chaos-data${i}:/data" `
             $Image host $i /certs /data | Out-Null
     }
 
