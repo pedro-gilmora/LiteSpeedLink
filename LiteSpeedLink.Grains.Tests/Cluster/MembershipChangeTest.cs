@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
+
 using FluentAssertions;
 
 using SourceCrafter.LiteSpeedLink.Grains.Cluster;
+using SourceCrafter.LiteSpeedLink.Replication;
 
 using Xunit.Abstractions;
 
@@ -52,6 +55,52 @@ public class MembershipChangeTest(ITestOutputHelper output)
         load.Issued.Should().BeGreaterThan((int)beforeStop, "the cluster keeps serving without the removed host");
         output.WriteLine($"calls {load.Issued} (after add {afterAdd}, before stop {beforeStop}), partitions on new hosts {onNewHosts}, "
             + $"retired on host 0 {fixture.UnitOf(0)?.Retirements}, failovers {fixture.Failovers}");
+    }
+
+    // Un host que ya salio de una particion no la recupera desde su configuracion de arranque (fundador): una llamada (un router que recorre
+    // los candidatos llega a el) no la recrea, y la que recrea una trama tardia (aqui, las grabadas durante el cambio y entregadas pasada la
+    // cuarentena) se retira sola. Sin su log (almacen sin logs, o Memory) la recreada quedaba Recovering creyendose miembro de la
+    // configuracion de arranque: ni votaba ni se retiraba, y el host quitado no llegaba a LiveReplicas 0 (AddAndRemoveHostsUnderLoad, Linux).
+    [Fact]
+    public async Task ARemovedHostDoesNotBringItsReplicasBack()
+    {
+        await using var fixture = new ClusterFixture(hosts: 4, replicas: 3, routers: 1, seed: 29, partitions: 8);
+        long[] keys = [.. Enumerable.Range(0, 16).Select(i => (long)i)];
+        LoadRun load = fixture.StartLoad(keys, window: 2);
+        await load.At(300);
+
+        var late = new ConcurrentQueue<(int From, byte[] Frame)>();
+        fixture.Network.Tap = (from, to, frame) =>
+        {
+            if (to != 0) return;
+            late.Enqueue((from, frame));
+            while (late.Count > 64) late.TryDequeue(out _);
+        };
+        fixture.ApplyTopology(fixture.Next(remove: 0));
+        Converge(fixture);
+        fixture.Network.Tap = null;
+        load.Stop();
+        var unit = fixture.UnitOf(0)!;
+        long retired = unit.Retirements;
+
+        long key = keys.First(k => unit.IsReplica(fixture.PartitionOf(k)));
+        GrainReply reply = await ((IGrainConnector<long>)fixture).CallAsync(0, new CallRequest<long>(99, key, 1, 0, false), CounterGrain.Args(false, 1), default);
+        reply.Status.Should().Be(CallStatus.NotLeader);
+        unit.LiveReplicas.Should().Be(0, "a call does not bring back a partition this host left");
+
+        await Task.Delay(4 * ClusterTestKit.Raft.ElectionTimeoutMaxMs + 300);
+        late.Should().NotBeEmpty();
+        foreach ((int from, byte[] frame) in late) fixture.Network.Inject(from, 0, frame);
+        try
+        {
+            ClusterTestKit.Eventually(() => unit.Retirements > retired && unit.LiveReplicas == 0, ClusterTime.Ms(10_000));
+        }
+        catch (TimeoutException)
+        {
+            output.WriteLine($"host 0: live {unit.LiveReplicas}, retired {unit.Retirements} (before the late frames {retired})");
+            output.WriteLine(fixture.Describe());
+            throw;
+        }
     }
 
     void Settle(ClusterFixture fixture, Func<int, int[], bool> voters)

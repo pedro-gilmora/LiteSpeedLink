@@ -66,3 +66,6 @@
 # Golden generator outputs are compared byte for byte: always LF.
 ###############################################################################
 LiteSpeedLink.Tests/Golden/** text eol=lf
+
+# Scripts de shell (pruebas en Linux/WSL): LF tambien en una copia de Windows.
+*.sh text eol=lf

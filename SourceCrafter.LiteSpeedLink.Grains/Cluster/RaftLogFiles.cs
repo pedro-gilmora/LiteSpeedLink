@@ -16,7 +16,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// Registros por particion: Entries (sustituye desde un indice) y Snapshot (su contenido va en <c>snap-{unit}-{partition}-{indice}.bin</c>,
 /// durable antes del registro). Un registro con Reset no depende de nada anterior de su particion: al reabrir se ignora lo que lo precede,
 /// y un segmento se puede borrar cuando ninguna particion tiene su ultimo Reset en el o antes. Para liberar el segmento mas viejo se
-/// reescribe cada particion anclada en el (copy-forward: Reset con su snapshot actual mas el sufijo vivo).
+/// reescribe cada particion anclada en el (copy-forward: Reset con su snapshot actual mas el sufijo vivo), de una en una mientras se llena
+/// la cabeza (ver CompactSegments).
 /// <para>
 /// Un snapshot que el log contiene (compactacion, o uno instalado que coincide) no se escribe: el WAL ya tiene esos entries, asi que se
 /// guarda de forma perezosa en el copy-forward (una vez por rotacion de segmento, no cada SnapshotEveryEntries): si es pequeno, dentro del
@@ -76,6 +77,7 @@ internal sealed class RaftLogFiles : IDisposable
 
     readonly Timer? _timer;
     long _fsyncs;
+    long _copyForwards;
     volatile Exception? _fault;
 
     sealed class Part
@@ -135,6 +137,8 @@ internal sealed class RaftLogFiles : IDisposable
     }
 
     public long Fsyncs => Interlocked.Read(ref _fsyncs);
+
+    public long CopyForwards => Interlocked.Read(ref _copyForwards);
 
     public IReadOnlyCollection<(int Unit, int Partition)> Persisted { get; private set; } = [];
 
@@ -345,7 +349,28 @@ internal sealed class RaftLogFiles : IDisposable
         }
 
         if (_segmentLimit > _maxSegments && _segments.Count * 4 <= _segmentLimit) _segmentLimit = Math.Max(_maxSegments, _segmentLimit / 2);
+
+        // Copy-forward escalonado: con el tope justo lleno, el mas viejo se vacia de una particion por commit al ritmo al que se llena la
+        // cabeza (todas movidas a media cabeza) y se borra en cuanto queda vacio. De golpe, el commit del host paraba la suma de todas: 16
+        // particiones con snapshots de 330 KB, ~200 ms sin confirmar nada (el p99.9 de la carga de la prueba 4). Si la cabeza se llena
+        // antes (pocos commits por segmento), el bucle de arriba mueve el resto de una vez, como antes.
+        if (_segments.Count == _segmentLimit && _segments[0] != _segments[^1])
+        {
+            long oldest = _segments[0];
+            int anchored = 0;
+            foreach (var part in _parts.Values)
+            {
+                if (part.Anchor <= oldest) anchored++;
+            }
+
+            if (_pacedSegment != oldest) (_pacedSegment, _pacedTotal) = (oldest, anchored);
+            if (anchored == 0 || _pacedTotal - anchored < 2.0 * _headLength / _segmentBytes * _pacedTotal + 1) FreeOldest(maxParts: 1);
+        }
     }
+
+    // Copy-forward escalonado: el segmento que se esta vaciando y las particiones ancladas en el cuando empezo.
+    long _pacedSegment = -1;
+    int _pacedTotal;
 
     public void Dispose()
     {
@@ -377,10 +402,12 @@ internal sealed class RaftLogFiles : IDisposable
         _anchored.Add(part);
     }
 
-    // Escribe el fichero (fsync y renombrado durable); el anterior queda para borrar tras el fsync del registro que lo sustituye.
+    // Escribe el fichero (fsync y renombrado durable); el anterior queda para borrar tras el fsync del registro que lo sustituye. Un fichero
+    // con el mismo nombre que estuviera en cola de borrado (la replica se recreo y el lider le reenvio el mismo snapshot) vuelve a estar en uso.
     void PersistSnapshot(Part part, (int Unit, int Partition) key, RaftSnapshot snapshot)
     {
         uint crc = WriteSnapshotFile(key.Unit, key.Partition, snapshot);
+        _obsolete.Remove(SnapshotPath(key.Unit, key.Partition, snapshot.LastIndex));
         if (part.FileIndex >= 0 && part.FileIndex != snapshot.LastIndex) _obsolete.Add(SnapshotPath(key.Unit, key.Partition, part.FileIndex));
         part.FileIndex = snapshot.LastIndex;
         part.SnapshotLength = snapshot.Data.Length;
@@ -395,15 +422,23 @@ internal sealed class RaftLogFiles : IDisposable
 
     // Copy-forward de las particiones ancladas en el segmento mas viejo (o antes), con fsync, y luego se borra. Aqui se guarda el snapshot
     // de una particion que solo lo tenia en memoria: en el frame si es pequeno (un fsync para todos), si no en su fichero (con el suyo).
-    void FreeOldest()
+    // maxParts: el copy-forward escalonado mueve una por commit; el segmento se borra cuando ya no queda ninguna anclada en el.
+    void FreeOldest(int maxParts = int.MaxValue)
     {
         long oldest = _segments[0];
         long inlineBudget = _segmentBytes / 4;
         StartPayload();
         _anchored.Clear();
+        bool left = false;
         foreach (var (key, part) in _parts)
         {
             if (part.Anchor > oldest) continue;
+            if (_anchored.Count == maxParts)
+            {
+                left = true;
+                break;
+            }
+
             var log = part.Log;
             _slice.Clear();
             log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
@@ -437,9 +472,13 @@ internal sealed class RaftLogFiles : IDisposable
         {
             long segment = WriteFrame();
             foreach (var part in _anchored) part.Anchor = segment;
-            Sync();
+            Interlocked.Add(ref _copyForwards, _anchored.Count);
         }
 
+        if (left) return;
+
+        // Lo que sustituye al segmento (este frame, los de pasos anteriores y un Reset de la cabeza aun sin fsync) es durable antes de borrarlo.
+        Sync();
         DeleteObsolete();
         File.Delete(SegmentPath(oldest));
         _segments.RemoveAt(0);

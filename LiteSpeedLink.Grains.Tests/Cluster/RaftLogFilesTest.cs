@@ -406,6 +406,74 @@ public class RaftLogFilesTest
         for (int p = 0; p < 12; p++) Entries(reopened.LoadLog(1, p)!).Should().Equal((1, 1, (byte)p));
     }
 
+    // Prueba 4 (carga de pasarela): el copy-forward movia todas las particiones ancladas en el segmento mas viejo en un solo commit (16
+    // particiones con snapshots de 330 KB: ~200 ms sin confirmar nada en el host, el p99.9 de la carga). Ahora cada commit mueve como mucho
+    // una, al ritmo al que se llena la cabeza, y todo sigue intacto al reabrir.
+    [Fact]
+    public async Task CopyForwardMovesAtMostOnePartitionPerCommit()
+    {
+        using var dir = new TestDirectory();
+        byte[] large = Enumerable.Range(0, 20_000).Select(i => (byte)i).ToArray();
+        const int Quiet = 8;
+        long index = 0, worst = 0, moved;
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 8192))
+        {
+            for (int p = 0; p < Quiet; p++)
+            {
+                Fresh(store, (1, p));
+                store.StageEntries(1, p, 1, [E(1, 1), E(1, 2), E(1, p, 100)], sync: false);
+                store.StageSnapshot(1, p, new RaftSnapshot(2, 1, large), sync: false);
+            }
+
+            Fresh(store, (2, 0));
+            await CommitAsync(store);
+            for (int c = 0; c < 1000; c++)
+            {
+                store.StageEntries(2, 0, ++index, [E(1, (int)(index % 200), 100)], sync: false);
+                if (index % 10 == 0) store.StageSnapshot(2, 0, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
+                long before = store.LogCopyForwards;
+                await CommitAsync(store);
+                worst = Math.Max(worst, store.LogCopyForwards - before);
+            }
+
+            moved = store.LogCopyForwards;
+        }
+
+        moved.Should().BeGreaterThan(2 * Quiet, "every partition was copied forward more than once");
+        worst.Should().Be(1, "a commit copies forward at most one partition while the head has room");
+        await using var reopened = new FileRaftStateStore(dir.File);
+        for (int p = 0; p < Quiet; p++)
+        {
+            var log = reopened.LoadLog(1, p)!;
+            log.Snapshot!.Data.ToArray().Should().Equal(large);
+            Entries(log).Should().Equal((3, 1, (byte)p));
+        }
+
+        reopened.LoadLog(2, 0)!.LastIndex.Should().Be(index);
+    }
+
+    // Revision: un fichero de snapshot en cola de borrado que se vuelve a escribir con el mismo nombre (la replica se recrea y el lider le
+    // reenvia el mismo snapshot) se borraba tras el fsync, y el host no volvia a abrir ("Falta el snapshot").
+    [Fact]
+    public async Task ASnapshotFileWrittenAgainIsNotDeleted()
+    {
+        using var dir = new TestDirectory();
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0))
+        {
+            Fresh(store, (1, 0));
+            store.StageSnapshot(1, 0, new RaftSnapshot(100, 1, "abc"u8.ToArray()), sync: false);
+            await CommitAsync(store);
+
+            store.StageLogState(1, 0, reset: true, trusted: false);
+            store.StageSnapshot(1, 0, new RaftSnapshot(100, 1, "abc"u8.ToArray()), sync: false);
+            await CommitAsync(store);
+        }
+
+        File.Exists(Path.Combine(LogDir(dir), "snap-1-0-100.bin")).Should().BeTrue();
+        await using var reopened = new FileRaftStateStore(dir.File);
+        reopened.PersistedPartitions.Should().Contain((1, 0));
+    }
+
     sealed class NoOutbox : IReplicaOutbox
     {
         public void Stage(int unit, int partition, HardState state) { }

@@ -53,7 +53,7 @@ public sealed class GrainTopology
         if (ActiveCount == 0) throw new ArgumentException("La topologia necesita al menos un host activo.", nameof(hosts));
         Epoch = epoch;
 
-        var genesis = new StringBuilder().Append(Founders).Append('|').Append(Capacity);
+        var genesis = new StringBuilder().Append('f').Append(FormatVersion).Append('|').Append(Founders).Append('|').Append(Capacity);
         for (int i = 0; i < Founders; i++) genesis.Append('|').Append(_hosts[i].Address).Append('@').Append(_hosts[i].Zone);
         Genesis = StableHash.Hash(Encoding.UTF8.GetBytes(genesis.ToString()));
     }
@@ -64,6 +64,15 @@ public sealed class GrainTopology
     /// epoch y la misma huella si (una lista nueva se aplica host a host).
     /// </summary>
     public ulong Genesis { get; }
+
+    /// <summary>
+    /// Formato de los grains replicados y colocados en el cable y en el log de Raft. Sin negociacion (cliente y hosts salen de los mismos
+    /// contratos): entra en <see cref="Genesis"/>, asi que dos procesos de formatos distintos son clusters distintos (sus tramas se
+    /// descartan y sus llamadas se rechazan, nunca se leen con otro formato, y 0 bytes por mensaje), y en el fichero de genesis del host, que
+    /// no arranca sobre un <c>StatePath</c> de otro formato. Cambiarlo es un cluster nuevo: migrar el estado es de la aplicacion.
+    /// 1: la clave de una llamada replicada viaja solo en la cabecera del router, no tambien en los args.
+    /// </summary>
+    public const int FormatVersion = 1;
 
     static string Canonical(string? value, string what)
     {

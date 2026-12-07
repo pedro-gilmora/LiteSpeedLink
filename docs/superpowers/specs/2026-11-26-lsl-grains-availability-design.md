@@ -578,7 +578,10 @@ public sealed class RoomGrain : Grain<RoomState, RoomSaid>, IRoom
       listed host creates a replica (passive until a leader adds it). A host whose store is new in a changed cluster starts its
       empty replicas as `Recovering`, so a host that lost its disk cannot vote twice. A removed member keeps receiving appends until
       it acknowledges a round after the removal committed. Its host then frees the replica and drops that partition's messages for
-      `4 x ElectionTimeoutMaxMs`.
+      `4 x ElectionTimeoutMaxMs`. After that, only a message (a leader adding it back) recreates the replica; a client call never
+      does, since the founder's bootstrap configuration is stale once the host has left. In a changed cluster, a `Recovering`
+      replica that hears no leader for `2 x ElectionTimeoutMaxMs` is freed too: one recreated from the bootstrap configuration by a
+      late message believes it is a member and nobody contacts it. Freeing it costs no quorum (it does not vote).
     - API: `GrainsNode.ApplyTopology` and `GrainsClient.ApplyTopology` take the new list; the caller decides how to expose them
       (authenticated and authorized). A removed host can stop once `GrainsNode.LiveReplicas` reaches 0.
     - Proof: 3 to 5 hosts, then a founder is removed, under load in memory, with no write lost or duplicated. Over TCP with mutual
@@ -622,6 +625,11 @@ public sealed class RoomGrain : Grain<RoomState, RoomSaid>, IRoom
     and started without a restore cannot form a majority with other empty hosts. Restored hosts vote also in partitions that had no
     snapshot (empty everywhere).
 - Rebalancing by load, geo-replication and cross-partition transactions are not covered.
+- **Certificates** (production gate 6, 2026-12-06): the cluster CA is the single trust root of hosts and clients. A host's leaf
+  certificate is rotated with a rolling restart (new leaf from the same CA, same SAN); replacing the CA itself needs every host and
+  client stopped, because a process trusts one CA and would reject peers signed by the other during a rollout.
+- **Observability** (gate 6): observable metrics (`GrainsMetrics`) and `GrainsNode.CheckHealth()`; no logging inside the grains
+  runtime: failures surface as counters, `Fault` and the health status.
 
 ## 9. Phases
 
@@ -749,7 +757,12 @@ TCP with mutual TLS and the end-to-end test over real sockets. Benchmarks agains
   status travels in the payload:
   - request body = `[clientId:8 LE][seq varint][ack delta varint (Seq - ClientAck >= 1)][key (key codec)][op id: 4 B LE][operation arguments]`;
     the op id is LSL's operation id (FNV-1a of the signature), so adding or renaming operations never makes an old client run
-    another one; an unknown id answers `Failed`;
+    another one; an unknown id answers `Failed`. Since grains format 1 the operation arguments leave the key out: it travels once,
+    in front, and the generated client writes the request without it (`GrainsClientWriter.WriteRequestWriter`);
+  - the grains format (`GrainTopology.FormatVersion`, 1) is part of the cluster fingerprint that every frame and call carries, so
+    processes of different formats are different clusters (their frames are dropped, their calls rejected, never read with another
+    layout; 0 bytes per message), and the host's genesis file records it: a host refuses a `StatePath` written by another format.
+    No negotiation: a format change is a new cluster, and migrating its state is the application's job;
   - response body = `[grain status:1][watermark varint]` followed by, per status: `Ok` the result bytes, `Failed` the UTF-8
     error, `NotLeader` the leader's host index + 1 as a varint (0 = unknown), `Electing` `RetryAfterMs` as a varint then the
     leader hint as a varint (host index + 1, 0 = unknown; a new leader not yet ready names itself), `Pending` `RetryAfterMs`

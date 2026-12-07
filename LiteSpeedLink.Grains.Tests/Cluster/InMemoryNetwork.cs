@@ -26,6 +26,16 @@ public sealed class InMemoryNetwork
         }
     }
 
+    // Mensajes tardios: copia de cada trama enviada (origen, destino, trama), entregable despues con Inject.
+    public Action<int, int, byte[]>? Tap { get; set; }
+
+    public void Inject(int from, int to, byte[] frame)
+    {
+        Endpoint target;
+        lock (_lock) target = _endpoints[to];
+        ThreadPool.UnsafeQueueUserWorkItem(new Delivery(this, from, target, frame), preferLocal: false);
+    }
+
     // Un host reiniciado pide de nuevo su transporte: es el mismo punto y su Bind sustituye al receptor anterior.
     public IRaftTransport Transport(int hostIndex)
     {
@@ -129,6 +139,7 @@ public sealed class InMemoryNetwork
         public ValueTask SendAsync(int toHostIndex, ReadOnlyMemory<byte> frame, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            network.Tap?.Invoke(index, toHostIndex, frame.ToArray());
             Endpoint? target = network.Route(index, toHostIndex);
             if (target is not null)
             {

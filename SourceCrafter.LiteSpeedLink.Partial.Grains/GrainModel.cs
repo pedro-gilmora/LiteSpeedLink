@@ -100,7 +100,7 @@ internal sealed class GrainModel
         "Replicated grain unit '{0}' uses Reentrant or [Interleave]; replicated grains run one call per key at a time.", Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor ReplicatedShape = new("LSLGR014", "Unsupported replicated operation shape",
-        "Operation '{1}' of replicated grain unit '{0}' has {2}; replicated operations take by-value wire parameters and an optional CancellationToken, without processors, retries or a server cache.",
+        "Operation '{1}' of replicated grain unit '{0}' has {2}; replicated operations take by-value wire parameters and an optional CancellationToken, without processors, retries or a client or server cache.",
         Category, DiagnosticSeverity.Error, true);
 
     private static readonly DiagnosticDescriptor BadState = new("LSLGR015", "Invalid replicated grain state",
@@ -589,6 +589,10 @@ internal sealed class GrainModel
         IParameterSymbol? token = null;
         List<IParameterSymbol> wire = [];
         string? unsupported = HasProcessors(method.GetReturnTypeAttributes()) ? "a processor on its result" : NotReplicable(method);
+
+        // [ClientCache] en una replicada devolveria el resultado anterior sin ejecutar la operacion (un cargo); para leer con cache estan
+        // las lecturas [ReadOnly(MaxStalenessMs)]. En una colocada (consulta a un solo host) se mantiene.
+        if (!IsPlaced && Has(method, "SourceCrafter.LiteSpeedLink.ClientCacheAttribute")) unsupported ??= "[ClientCache]";
 
         foreach (var p in method.Parameters)
         {

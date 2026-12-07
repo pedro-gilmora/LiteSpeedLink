@@ -411,6 +411,12 @@ public class GeneratorTest
         Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, true, __connection).GetRawAsync(", client);
         Assert.Contains("GrainCallSite.Of(__provider.__grains_Counter, id, true, __connection).GetRaw(", client);
         Assert.Contains("public global::System.Threading.Tasks.ValueTask<long> AddAndGetAsync(", client);
+
+        // La clave viaja una vez, en la cabecera del router: el escritor de la peticion no la repite (__p0 es la clave en todas las
+        // operaciones del contrato) y el host lee los args sin ella.
+        Assert.DoesNotContain("__w.WriteUnmanaged(__p0);", client);
+        Assert.Contains("__w.WriteUnmanaged(__p1);", client);
+        Assert.DoesNotContain("_ = __r.ReadUnmanaged<long>();", node);
     }
 
     [Fact]
@@ -729,6 +735,21 @@ public class GeneratorTest
         contract: "[Durable] long Swap([GrainKey] long id, ref long value);",
         impl: "public long Swap(long id, ref long value) => value;"), "LSLGR014");
 
+    // Revision: el escritor sin la clave copiaba la firma de LSL con [^)]*, que se cortaba en el primer ')' de una tupla.
+    [Fact]
+    public void ReplicatedOperationWithTupleParametersCompiles()
+    {
+        var r = RunReplicated(Replicated(
+            contract: "[Durable] long Move([GrainKey] long id, (int X, int Y) to, global::System.Collections.Generic.List<(int, string)> tags);",
+            impl: "public long Move(long id, (int X, int Y) to, global::System.Collections.Generic.List<(int, string)> tags) => State.Value += to.X;"));
+
+        NoErrors(r);
+        var client = string.Concat(r.Sources.Where(s => s.Key.Contains("Link", StringComparison.Ordinal)).Select(s => s.Value));
+        Assert.DoesNotContain("(__p0)", client);
+        Assert.Contains("__p1", client);
+        Assert.Contains("__p2", client);
+    }
+
     [Fact]
     public void StateNotPackableReportsLSLGR015() => RejectedReplicated(Replicated(stateType: "PlainState", impl: """
         public ValueTask Add(long id, int n) => default;
@@ -873,6 +894,8 @@ public class GeneratorTest
     [InlineData("[ClientRetry] ValueTask Add([GrainKey] long id, int n);", "public ValueTask Add(long id, int n) => default;")]
     [InlineData("[ServerRetry] ValueTask Add([GrainKey] long id, int n);", "public ValueTask Add(long id, int n) => default;")]
     [InlineData("[Durable, ServerCache(1000)] long Get([GrainKey] long id);", "public long Get(long id) => 0;")]
+    // Un Deposit cacheado devolveria el resultado anterior sin ejecutar el cargo; las lecturas cacheadas son [ReadOnly(MaxStalenessMs)].
+    [InlineData("[Durable, ClientCache(1000)] long Get([GrainKey] long id);", "public long Get(long id) => 0;")]
     [InlineData("ValueTask Add([GrainKey] long id, [Singleton] Resource resource);", "public ValueTask Add(long id, Resource resource) => default;")]
     [InlineData("ValueTask Add([GrainKey] long id, CancellationToken a, CancellationToken b);", "public ValueTask Add(long id, CancellationToken a, CancellationToken b) => default;")]
     public void UnsupportedReplicatedShapeReportsLSLGR014(string contract, string impl) => RejectedReplicated(Replicated(contract: contract, impl: impl,

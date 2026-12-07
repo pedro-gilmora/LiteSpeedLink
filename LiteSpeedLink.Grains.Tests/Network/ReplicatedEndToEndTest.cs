@@ -75,7 +75,7 @@ public sealed class ReplicatedEndToEndTest
 
             var recorded = new RecordingRoomCall();
             await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await hosts[0]!.Value.Host.TestFail(recorded, MemoryPackSerializer.Serialize((7L, 43L))));
+                await hosts[0]!.Value.Host.TestFail(recorded, MemoryPackSerializer.Serialize(43L)));
             Assert.Equal(1, recorded.State.Count);
             RoomEvent published = RoomHost.__grains_RoomGrain_Event.Read(Assert.Single(recorded.Events).Span);
             Assert.Equal(new RoomLeft(43), published.Value);

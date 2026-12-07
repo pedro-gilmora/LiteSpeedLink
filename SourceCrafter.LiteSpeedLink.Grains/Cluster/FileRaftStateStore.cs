@@ -58,6 +58,10 @@ public sealed partial class FileRaftStateStore : IRaftStateStore
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     public long LogFsyncs => _log.Fsyncs;
 
+    /// <summary>Particiones reescritas por el copy-forward del WAL (diagnostico).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long LogCopyForwards => _log.CopyForwards;
+
     public IReadOnlyCollection<(int Unit, int Partition)> PersistedPartitions => _log.Persisted;
 
     public bool KeepsLogs => true;

@@ -38,22 +38,26 @@ public class CacheManagerTest
         comparer.GetHashCode(a.Span).Should().Be(comparer.GetHashCode(b));
     }
 
+    // Holgado: cada "sigue viva" exige que dos sentencias seguidas corran dentro del TTL; con 50 ms una pausa del GC con las suites en
+    // paralelo lo rompia (Linux, 1 de 7 corridas de la solucion).
+    const int TtlMs = 1000;
+
     [Fact]
     public void ExpiresAndRespectsCapacity()
     {
-        var server = new ServerCacheManager(50, 1);
+        var server = new ServerCacheManager(TtlMs, 1);
         server.Set(new byte[] { 1 }, new byte[] { 1 });
         server.Set(new byte[] { 2 }, new byte[] { 2 });
 
         server.TryGet(new byte[] { 2 }, out _).Should().BeFalse("llena y sin expiradas: no se guarda");
 
-        Thread.Sleep(100);
+        Thread.Sleep(TtlMs + 100);
 
         server.TryGet(new byte[] { 1 }, out _).Should().BeFalse();
         server.Set(new byte[] { 2 }, new byte[] { 2 });
         server.TryGet(new byte[] { 2 }, out _).Should().BeTrue("la expirada se purgo");
 
-        var client = new CacheManager<int, string>(50, 1);
+        var client = new CacheManager<int, string>(TtlMs, 1);
         client.Set(1, "a");
         client.Set(2, "b");
 
@@ -61,7 +65,7 @@ public class CacheManagerTest
         a.Should().Be("a");
         client.TryGet(2, out _).Should().BeFalse();
 
-        Thread.Sleep(100);
+        Thread.Sleep(TtlMs + 100);
 
         client.TryGet(1, out _).Should().BeFalse();
         client.Set(2, "b");

@@ -107,6 +107,7 @@ public sealed class GrainsClient : IAsyncDisposable
     // siguiente por rango (sin gastar el plazo de connect en el host caido) y los routers replicados lo tratan como una perdida.
     void Lost(int host)
     {
+        Interlocked.Increment(ref _hostsLost);
         Volatile.Write(ref _open[host], false);
         Suspect(host);
         foreach (KeyValuePair<object, RouterHooks> router in _routers) router.Value.Lost(host);
@@ -160,6 +161,16 @@ public sealed class GrainsClient : IAsyncDisposable
     /// lector del transporte: no bloquear ni lanzar.
     /// </summary>
     public event Action<int>? HostLost;
+
+    long _hostsLost, _failovers;
+
+    /// <summary>Diagnostico: conexiones con un host perdidas (cada <see cref="HostLost"/>).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long HostsLost => Interlocked.Read(ref _hostsLost);
+
+    /// <summary>Diagnostico: cambios de lider vistos por los routers replicados de este cliente (cada <see cref="GrainRouter{TKey, TCodec}.Failover"/>).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long Failovers => Interlocked.Read(ref _failovers);
 
     long _rejectedTopologies;
 
@@ -242,6 +253,7 @@ public sealed class GrainsClient : IAsyncDisposable
             client._watchdog = new Timer(static s => ((GrainsClient)s!).Watch(), client, period, period);
         }
 
+        GrainsMetrics.Add(client);
         return client;
     }
 
@@ -369,6 +381,7 @@ public sealed class GrainsClient : IAsyncDisposable
         lock (_topologyGate)
         {
             var router = new GrainRouter<TKey, TCodec>(_topology, unit, partitions, replicas, new LslGrainConnector<TKey, TCodec>(this, unit), routerOptions, NewClientId());
+            router.Failover += _ => Interlocked.Increment(ref _failovers);
             _routers.Add(router, new RouterHooks(router.HostLost, router.HostReachable, router.UpdateTopology));
             return router;
         }
@@ -436,6 +449,7 @@ public sealed class GrainsClient : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         // Sin Dispose del CTS: una sonda aun en vuelo puede leer su token (no tiene timer que liberar).
+        GrainsMetrics.Remove(this);
         _closing.Cancel();
         if (_watchdog is not null) await _watchdog.DisposeAsync().ConfigureAwait(false);
         foreach (GrainsPeerLink? link in _links)

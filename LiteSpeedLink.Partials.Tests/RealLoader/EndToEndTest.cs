@@ -20,7 +20,7 @@ public class EndToEndTest
 {
     public EndToEndTest() => Counters.Reset();
 
-    [Fact]
+    [LiteSpeedLink.Tests.WindowsFact]
     [SupportedOSPlatform("windows")]
     public void MemoryHost_BeforeCallRuns_AndSyncPathTurnedAsync()
     {

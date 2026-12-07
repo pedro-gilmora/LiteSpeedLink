@@ -401,7 +401,7 @@ public sealed class GrainsHostWriter : LslHostWriter
             var args = op.Wire.Where(p => !SymbolEqualityComparer.Default.Equals(p, op.Key)).ToList();
             var isAsync = op.Awaitable || u.Disposal == 2;
 
-            // Los args son la peticion de LSL (todos los parametros del cable, clave incluida); la clave sale de la llamada.
+            // Los args son la peticion de LSL sin la clave (formato 1: la clave viaja solo en la cabecera del router; GrainsClientWriter).
             if (args.Count > 0)
             {
                 var tuple = args.Count == 1 ? Wire.Name(args[0].Type) : "(" + string.Join(", ", args.Select(p => Wire.Name(p.Type))) + ")";
@@ -416,12 +416,10 @@ public sealed class GrainsHostWriter : LslHostWriter
                 {
                     var p = op.Wire[i];
 
-                    if (SymbolEqualityComparer.Default.Equals(p, op.Key)) code.Append("        _ = ").Append(Wire.Read(p.Type)).Append(";\n");
-                    else
-                    {
-                        code.Append("        var __a").Append(i).Append(" = ").Append(Wire.Read(p.Type)).Append(";\n");
-                        values.Add("__a" + i);
-                    }
+                    if (SymbolEqualityComparer.Default.Equals(p, op.Key)) continue;
+
+                    code.Append("        var __a").Append(i).Append(" = ").Append(Wire.Read(p.Type)).Append(";\n");
+                    values.Add("__a" + i);
                 }
 
                 code.Append("        return ").Append(values.Count == 1 ? values[0] : "(" + string.Join(", ", values) + ")").Append(";\n    }\n");

@@ -686,6 +686,34 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         await otherPartitions.Should().ThrowAsync<InvalidOperationException>().WithMessage("*unit*");
         await otherCapacity.Should().ThrowAsync<InvalidOperationException>().WithMessage("*genesis*");
     }
+
+    // Un StatePath escrito por otro formato de grains (cable y log) no se lee: el host no arranca y lo dice, en vez de malinterpretar su log.
+    // Sin linea de formato, el de antes de versionarlo (0).
+    [LoopbackAliasFact]
+    public async Task HostRefusesAStatePathFromAnotherFormat()
+    {
+        using var dir = new TestDirectory();
+        int[] ports = [FreePort(Ip(0)), 1001, 1002];
+        async Task StartAsync()
+        {
+            var options = new GrainsOptions
+            {
+                Self = 0, StatePath = dir.File, HandoffTimeoutMs = 0,
+                Hosts = [.. Enumerable.Range(0, 3).Select(i => new GrainsHostEntry { Address = $"{Ip(i)}:{ports[i]}" })],
+            };
+            await using GrainsNode node = GrainsNode.Create(options, HostCerts[0], Ca, ClusterTestKit.Raft);
+            node.AddUnit<long, LongCodec, CounterState, CounterCodec>(Unit, new GrainUnitOptions { Partitions = 4, Replicas = 3 }, new PartitionOptions(), Operations);
+            await node.StartAsync();
+        }
+
+        await StartAsync();
+        string genesis = dir.File + ".genesis";
+        File.ReadAllLines(genesis).Should().Contain($"format {GrainTopology.FormatVersion}");
+
+        File.WriteAllLines(genesis, File.ReadAllLines(genesis).Where(line => !line.StartsWith("format ", StringComparison.Ordinal)));
+        Func<Task> legacy = StartAsync;
+        await legacy.Should().ThrowAsync<InvalidOperationException>().WithMessage($"*format 0*format {GrainTopology.FormatVersion}*");
+    }
     [LoopbackAliasFact]
     public async Task StuckPeerDoesNotDelayOthers()
     {
@@ -1267,6 +1295,91 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         unknown.Message.Should().Be("Unknown grain operation 99.");
         Decode(await router.CallAsync(1, true, Args(1, 0), default)).Should().Be(6);
         cluster.Nodes.Should().AllSatisfy(n => n!.RejectedCalls.Should().Be(0));
+    }
+
+    // Listo para produccion, prueba 6: metricas (System.Diagnostics.Metrics, observables: sin coste si nadie escucha) y salud. Cada nodo y cada
+    // cliente informa con su cluster y su indice; una particion muerta deja el host Degraded; parado, Unhealthy y fuera de las metricas.
+    [LoopbackAliasFact]
+    public async Task MetricsAndHealthReportNodesAndClients()
+    {
+        await using var cluster = new NetworkCluster();
+        GrainsNode early = GrainsNode.Create(cluster.Options(0), HostCerts[0], Ca);
+        early.CheckHealth().Status.Should().Be(GrainsHealthStatus.Unhealthy, "a node that has not started serves nothing");
+        await early.DisposeAsync();
+
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+        string id = ((ulong)cluster.Id).ToString("x16");
+        cluster.Nodes.Should().AllSatisfy(n => n!.CheckHealth().Status.Should().Be(GrainsHealthStatus.Healthy));
+
+        Dictionary<(string Name, string? Host), long> Measure()
+        {
+            var values = new Dictionary<(string, string?), long>();
+            using var listener = new System.Diagnostics.Metrics.MeterListener
+            {
+                InstrumentPublished = (instrument, l) => { if (instrument.Meter.Name == GrainsMetrics.MeterName) l.EnableMeasurementEvents(instrument); },
+            };
+            void Record(System.Diagnostics.Metrics.Instrument instrument, long value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
+            {
+                string? cluster = null, host = null;
+                foreach (var tag in tags)
+                {
+                    if (tag.Key == "lsl.grains.cluster") cluster = (string?)tag.Value;
+                    else if (tag.Key is "lsl.grains.host" or "lsl.grains.client") host = tag.Key[11..] + tag.Value;
+                }
+
+                if (cluster != id) return;
+                (string, string?) key = (instrument.Name, host);
+                values[key] = values.GetValueOrDefault(key) + value;
+            }
+
+            listener.SetMeasurementEventCallback<int>((i, v, t, _) => Record(i, v, t));
+            listener.SetMeasurementEventCallback<long>((i, v, t, _) => Record(i, v, t));
+            listener.Start();
+            listener.RecordObservableInstruments();
+            return values;
+        }
+
+        var led = Measure();
+        Enumerable.Range(0, 3).Sum(i => led.GetValueOrDefault(("lsl.grains.partitions.led", "host" + i))).Should().Be(Partitions);
+        led.GetValueOrDefault(("lsl.grains.host.faulted", "host0")).Should().Be(0);
+        led.Should().ContainKey(("lsl.grains.peer.sends", "host0"));
+
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions());
+        for (long key = 0; key < 16; key++) await router.CallAsync(key, true, Args(1, 1), default);
+
+        // El lider de la particion de la clave 0 se para: el cliente pierde su conexion y sus routers cambian de lider.
+        int partition = cluster.Units[0]!.PartitionOf(0);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        await cluster.StopAsync(leader);
+        await router.CallAsync(0, true, Args(1, 1), default);
+        Eventually(() => client.HostsLost > 0 && client.Failovers > 0);
+        var after = Measure();
+        after.Keys.Should().NotContain(k => k.Host == "host" + leader, "a stopped node leaves the metrics");
+        after.Where(k => k.Key.Name == "lsl.grains.client.failovers").Sum(k => k.Value).Should().Be(client.Failovers);
+        after.Where(k => k.Key.Name == "lsl.grains.client.hosts_lost").Sum(k => k.Value).Should().Be(client.HostsLost);
+
+        // Una particion muerta en un host vivo (bucle de fallos de su replica): el host sigue sirviendo el resto, Degraded.
+        int alive = Enumerable.Range(0, 3).First(i => i != leader);
+        GrainUnit<long, LongCodec, CounterState, CounterCodec> unit = cluster.Units[alive]!;
+        for (int i = 0; i <= GrainUnit<long, LongCodec, CounterState, CounterCodec>.MaxRebuildsPerWindow; i++)
+        {
+            var current = unit.Replica(partition)!;
+            current.FaultInjection = () => throw new InvalidOperationException("injected");
+            _ = unit.InvokeAsync(new CallRequest<long>(98, 0, i + 1, 0, false), Operations[0].Handler, Encode(0), default).AsTask();
+            Eventually(() => !ReferenceEquals(unit.Replica(partition), current));
+        }
+
+        unit.IsDead(partition).Should().BeTrue();
+        cluster.Nodes[alive]!.CheckHealth().Should().Match<GrainsHealth>(h => h.Status == GrainsHealthStatus.Degraded && h.Description.Contains("dead"));
+        Measure().GetValueOrDefault(("lsl.grains.partitions.dead", "host" + alive)).Should().Be(1);
+        Measure().GetValueOrDefault(("lsl.grains.replica.rebuilds", "host" + alive)).Should().BeGreaterThan(0);
+
+        GrainsNode stopped = cluster.Nodes[alive]!;
+        await cluster.StopAsync(alive);
+        stopped.CheckHealth().Status.Should().Be(GrainsHealthStatus.Unhealthy);
     }
 
     [Fact]

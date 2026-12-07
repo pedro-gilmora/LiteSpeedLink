@@ -18,7 +18,7 @@ namespace LiteSpeedLink.Tests;
 
 public partial class ServersTest(ITestOutputHelper output)
 {
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public void TestMemory()
@@ -60,7 +60,7 @@ public partial class ServersTest(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public async Task TestMemoryAsync()
@@ -102,7 +102,7 @@ public partial class ServersTest(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public async Task TestMemoryStreamFailureDoesNotHang()
@@ -119,7 +119,7 @@ public partial class ServersTest(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public async Task TestMemoryStreamsRoutedPerClient()

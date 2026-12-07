@@ -146,6 +146,20 @@ public sealed class GrainsHost : IAsyncDisposable
         }
     }
 
+    public int DeadPartitions
+    {
+        get
+        {
+            int dead = 0;
+            foreach (IGrainUnitRuntime unit in _unitList)
+            {
+                dead += unit.DeadPartitions;
+            }
+
+            return dead;
+        }
+    }
+
     public long FramesSent => Pump.FramesSent;
 
     public long MessagesSent => Pump.MessagesSent;

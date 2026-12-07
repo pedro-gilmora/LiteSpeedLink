@@ -149,6 +149,45 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     public int LedPartitions => _units.Values.Sum(static u => u.LedPartitions);
 
+    /// <summary>Diagnostico: particiones muertas en este host por un bucle de fallos de su replica (las otras replicas las sirven; vuelven al reiniciarlo).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int DeadPartitions => _host.DeadPartitions;
+
+    /// <summary>Diagnostico: replicas caidas y sustituidas por otras nuevas en este host.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public long ReplicaRebuilds => _host.ReplicaRebuilds;
+
+    /// <summary>Diagnostico: suscripciones a eventos abiertas en este host (tope <see cref="GrainsOptions.MaxSubscriptions"/>).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int Subscriptions => Volatile.Read(ref _subscriptions);
+
+    internal int SelfIndex => _host.SelfIndex;
+
+    internal long ClusterId => _cluster;
+
+    /// <summary>
+    /// Salud del host para un health check (<see cref="GrainsHealthStatus"/> tiene los valores de <c>HealthStatus</c> de ASP.NET):
+    /// <list type="bullet">
+    /// <item>Unhealthy: sin arrancar, cerrado o parado por un fallo del almacen (<see cref="Fault"/>; reiniciarlo).</item>
+    /// <item>Degraded: alguna particion muerta en este host (las demas replicas la sirven; reiniciarlo cuando convenga) o alguna divergencia de
+    /// Log (<see cref="LogDivergences"/>: un handler no determinista; revisar el codigo).</item>
+    /// <item>Healthy si no.</item>
+    /// </list>
+    /// La descripcion no incluye mensajes de excepcion. Thread-safe y sin efectos.
+    /// </summary>
+    public GrainsHealth CheckHealth()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return new(GrainsHealthStatus.Unhealthy, "stopped");
+        if (!Volatile.Read(ref _started)) return new(GrainsHealthStatus.Unhealthy, "not started");
+        if (_host.Fault is { } fault) return new(GrainsHealthStatus.Unhealthy, $"stopped by a storage fault ({fault.GetType().Name}): restart the host");
+        int dead = DeadPartitions;
+        long divergences = LogDivergences;
+        if (dead == 0 && divergences == 0) return new(GrainsHealthStatus.Healthy, "running");
+        string description = dead > 0 ? $"{dead} dead partition(s): restart the host" : "";
+        if (divergences > 0) description += (dead > 0 ? "; " : "") + $"{divergences} Log divergence(s): a handler is not deterministic";
+        return new(GrainsHealthStatus.Degraded, description);
+    }
+
     /// <summary>Unidad replicada con sus operaciones, por id; antes de <see cref="StartAsync"/>.</summary>
     public GrainUnit<TKey, TCodec, TState, TStateCodec> AddUnit<TKey, TCodec, TState, TStateCodec>(
         int unitId, GrainUnitOptions options, PartitionOptions partitionOptions, GrainOperation<TKey, TState>[] operations)
@@ -365,7 +404,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         if (_statePath is null || _layout.Count == 0) return;
         string path = _statePath + ".genesis";
         var lines = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        if (File.Exists(path))
+        bool existed = File.Exists(path);
+        if (existed)
         {
             foreach (string line in File.ReadAllLines(path))
             {
@@ -374,7 +414,16 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             }
         }
 
-        bool changed = false;
+        // Antes que la huella (que lo incluye): con otro formato el mensaje es este, no el de fundadores cambiados. Sin linea, el de antes de
+        // versionarlo.
+        string format = GrainTopology.FormatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string written = lines.TryGetValue("format", out string? stored) ? stored : existed ? "0" : format;
+        if (written != format)
+            throw new InvalidOperationException($"Grains: this host's state ({path}) was written by grains format {written} and this build uses format {format}. "
+                + "A format change is a new cluster: its log and snapshots can't be read. Migrate the state through the application.");
+
+        bool changed = !lines.ContainsKey("format");
+        lines["format"] = format;
         void Expect(string name, string value)
         {
             if (!lines.TryGetValue(name, out string? stored)) { lines[name] = value; changed = true; }
@@ -424,12 +473,14 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         _host.Start(_restored);
         _listener.Start();
         if (_exportTo is not null) _export = ExportLoopAsync(_exportTo, _exportInterval, _exportStop.Token);
+        GrainsMetrics.Add(this);
         return Task.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        GrainsMetrics.Remove(this);
 
         // Handoff con el listener y el transporte aun arriba: los clientes reciben Electing(destino) y los pares el TimeoutNow.
         if (_started && _handoffTimeoutMs > 0 && _host.Fault is null)

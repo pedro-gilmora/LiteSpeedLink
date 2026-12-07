@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using SourceCrafter.LiteSpeedLink.Generation;
 
@@ -32,12 +33,8 @@ public sealed class GrainsClientWriter : LslClientWriter
 
     public override void WriteConnectionChoice(in OperationDescriptor op, CodeWriter w)
     {
-        var method = op.Method;
-
         // El id de operacion no se escribe aqui: GrainCallSite/PlacedCallSite lo reciben de LSL en GetRaw(Async) y es el que viaja.
-        if (op.Unit.Contract.Symbol is { } contract
-            && models.TryGetValue(contract, out var model) && model is { IsValid: true }
-            && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed)
+        if (Routed(op) is ({ } model, { } routed))
             w.Append(routed.StreamEvent is { } eventType
                 ? Network + "GrainStreamCallSite.Of<" + model.KeyFullName + ", " + model.Field + "_Key, " + Wire.Name(eventType) + ">("
                     + w.Member(model.Field) + ", " + w.Local(Wire.Identifier(routed.Key.Name)) + ", " + model.Field + "_Event.Read, " + w.Lower + ")"
@@ -50,6 +47,58 @@ public sealed class GrainsClientWriter : LslClientWriter
                     + (routed.Durable ? "true" : "false") + ", " + w.Lower + ")");
         else
             base.WriteConnectionChoice(op, w);
+    }
+
+    // Parametros con parentesis equilibrados: un tipo tupla ("(int X, int Y)", "List<(int, string)>") lleva los suyos.
+    private static readonly Regex DirectWriter = new(@"\A\s*private static void (__Req\d+)\((global::System\.Buffers\.IBufferWriter<byte> __out(?:, (?>[^()]+|\((?<d>)|\)(?<-d>))*(?(d)(?!)))?)\)");
+
+    /// <summary>
+    /// Replicadas (formato 1): la clave ya viaja en la cabecera del router (<c>GrainWire</c>) y decide la particion, asi que la peticion no la
+    /// repite (8 B con <c>long</c>, la cadena entera con <c>string</c>; por llamada, por replica y en el log). Mismo nombre y firma que el
+    /// escritor de LSL, asi que la llamada no cambia; el host generado lee los args sin ella. Si LSL emitiera otra forma, lanza (SCLSL028)
+    /// antes que generar un cliente que no casa con el host.
+    /// </summary>
+    public override void WriteRequestWriter(in OperationDescriptor op, CodeWriter w)
+    {
+        if (Routed(op) is not ({ IsPlaced: false }, { StreamEvent: null } routed))
+        {
+            w.Append(w.Lower);
+            return;
+        }
+
+        var lower = w.Lower;
+        var match = DirectWriter.Match(lower);
+        var wire = op.Parameters.Where(p => p.OnWire).Select(p => p.Name).ToArray();
+
+        if (!match.Success || !wire.SequenceEqual(routed.Wire.Select(p => p.Name)))
+            throw new System.InvalidOperationException("Grains: LSL's request writer of '" + op.MethodName + "' does not have the expected shape (direct, one parameter per wire value).");
+
+        w.Append("private static void ").Append(match.Groups[1].Value).Append("(").Append(match.Groups[2].Value).Append(")\n{\n");
+
+        if (routed.Wire.Count > 1)
+        {
+            w.Append("    using var __s = ").Append(Wire.WriterPool).Append(".Rent(null);\n")
+                .Append("    var __w = new ").Append(Wire.Writer).Append("<").Append(Wire.BufferWriter).Append(">(ref __out, __s);\n");
+
+            for (var i = 0; i < routed.Wire.Count; i++)
+                if (!SymbolEqualityComparer.Default.Equals(routed.Wire[i], routed.Key))
+                    w.Append("    ").Append(Wire.Write(routed.Wire[i].Type, "__p" + i)).Append("\n");
+
+            w.Append("    __w.Flush();\n");
+        }
+
+        w.Append("}");
+    }
+
+    private (GrainModel Model, ReplicatedOp Op)? Routed(in OperationDescriptor op)
+    {
+        var method = op.Method;
+
+        return op.Unit.Contract.Symbol is { } contract
+            && models.TryGetValue(contract, out var model) && model is { IsValid: true }
+            && model.Operations.FirstOrDefault(o => SymbolEqualityComparer.Default.Equals(o.Method, method)) is { } routed
+            ? (model, routed)
+            : null;
     }
 
     public override void OnContainer(in ContainerDescriptor container, PartialOutput output)

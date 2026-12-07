@@ -14,6 +14,8 @@ internal interface IGrainUnitRuntime
 
     int LiveReplicas { get; }
 
+    int DeadPartitions { get; }
+
     bool Deliver(int partition, int fromNodeId, RaftMessage message);
 
     // La conexion con el host del nodo se cayo: las replicas que lo siguen adelantan su eleccion.
@@ -159,9 +161,11 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
         }
     }
 
-    // Replica local de la particion: la que hay (tambien una pasiva o anadida despues), o la de arranque si este host es fundador de ella.
+    // Replica local de la particion: la que hay (tambien una pasiva o anadida despues), o la de arranque si este host es fundador de ella y
+    // nunca salio. Una llamada no recrea la de una particion de la que este host ya salio: su configuracion de arranque ya no vale (se
+    // creeria miembro y nadie la contactaria). Solo un lider que la vuelve a anadir la recrea (Deliver).
     PartitionReplica<TKey, TCodec, TState, TStateCodec>? Local(int partition) =>
-        Volatile.Read(ref _replicas[partition]) ?? (_founding[partition] ? GetOrCreate(partition) : null);
+        Volatile.Read(ref _replicas[partition]) ?? (_founding[partition] && !Volatile.Read(ref _everRetired[partition]) ? GetOrCreate(partition) : null);
 
     public int Unit { get; }
 
@@ -197,6 +201,22 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
 
     // Particion muerta en este host por exceso de reconstrucciones.
     public bool IsDead(int partition) => Volatile.Read(ref _dead[partition]);
+
+    /// <summary>Diagnostico: particiones muertas en este host (las otras replicas las sirven; vuelven al reiniciarlo).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int DeadPartitions
+    {
+        get
+        {
+            int dead = 0;
+            for (int i = 0; i < _dead.Length; i++)
+            {
+                if (Volatile.Read(ref _dead[i])) dead++;
+            }
+
+            return dead;
+        }
+    }
 
     /// <summary>Diagnostico: la replica viva de la particion, o null si no se ha creado, esta muerta o el host esta cerrado.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]

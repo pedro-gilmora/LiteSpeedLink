@@ -8,7 +8,7 @@ Client and host are meant to be generated from the **same contract**. They are n
 
 | Area | What you get |
 |---|---|
-| Transports | `Memory` (shared memory, same machine), `Udp`, `Tcp` (optional TLS/mTLS), `Quic`, `Local` (Memory on Windows, Unix domain sockets elsewhere, picked at compile time) |
+| Transports | `Memory` (shared memory, same machine; Windows only: .NET has named shared memory nowhere else), `Udp`, `Tcp` (optional TLS/mTLS), `Quic` (needs `libmsquic` on Linux, as any .NET QUIC app), `Local` (Memory on Windows, Unix domain sockets elsewhere, picked at compile time) |
 | Contracts | `interface IX : IServiceUnit`; sync, `Task`, `ValueTask`, `ref`/`out`, `CancellationToken`, `IEnumerable<T>`/`IAsyncEnumerable<T>` streams |
 | Serialization | MemoryPack; primitives, `string`, enums and `[MemoryPackable]` types are written/read with per-operation readers/writers emitted by the generator |
 | DI | Hosts and clients are SourceCrafter.DependencyInjection containers (`[ServiceProvider]`, `[Singleton<>]`, `[Scoped<>]`, `[Transient<>]`) |
@@ -468,6 +468,7 @@ public sealed class Cart : Grain<CartState>, ICart { /* State is the key's repli
 - Only `[Durable]` operations and reads return values. Inputs are acknowledged when the leader admits them: they reach a majority in the next round, and the client replays them after a failover without duplicates. Only losing the leader and the issuing client together loses that client's uncommitted inputs.
 - `[ReadOnly]` reads committed state without writing the log: linearizable on the leader by default, or from any replica up to `MaxStalenessMs` stale.
 - `Durability` (compile time): `LocalLog` (default: Raft log in a WAL under `StatePath`, fsync every `LocalLogFlushMs`), `LocalLogSync` (fsync before any message, ~1 ms per batch), `Memory` (a restarted host rejoins empty, as a learner).
+  - Measured with a power cut of the whole cluster at once (`LiteSpeedLink.Grains.Chaos/powerloss.sh`, dm-flakey drops every write not yet synced): `LocalLog` lost the last ~23 ms of acknowledged writes per cut (140 of 260,000 in three cuts; none duplicated, no divergence); `LocalLogSync` lost none. For money, use `LocalLogSync`, or keep `LocalLog` with each replica of a partition in a separate power domain (`Zone`). `LocalLogSync` puts two fsyncs in the path of each `[Durable]` call: on a virtualized disk with 2.3 ms fsyncs, 2,000 payments/s (two calls each) ran at p99 50 ms; a server NVMe with power-loss protection syncs 10-40x faster.
 - `Replication = Log` replicates the call instead of the state: handlers must be deterministic (use `Clock` and `Random` of the grain).
 - Subscriptions: derive from `Grain<TState, TEvent>`, `Publish(e)` in a handler, and expose `IAsyncEnumerable<GrainEvent<TEvent>>` on the contract.
 
@@ -480,7 +481,35 @@ public sealed class Cart : Grain<CartState>, ICart { /* State is the key's repli
 - **`ExistingCluster: true`** after the first start: a host whose disk was lost comes back as a learner and cannot vote until it has caught up.
 - **Disaster recovery:** `GrainsSetup.Snapshots` (an `IGrainStorage`) uploads each led partition's snapshot every `SnapshotExportMs` (a committed write is stored within about twice that). To restore, stop every host, empty `StatePath` everywhere, start all of them with `RestoreSnapshots = true` (and `ExistingCluster`) before any serves, then remove the flag; clients restart.
 - **Planned stop:** disposing a node hands its partitions' leadership to up-to-date followers first (`HandoffTimeoutMs`), so a stop is not an election; in a rolling restart, wait until the restarted host's replicas follow a leader before stopping the next one.
+- **Upgrading code (rolling):** hosts first, one at a time as in a planned stop, then clients. What may change:
+  - Operations: an operation's id is its signature, so adding one, removing one or changing its parameters makes another operation; a client calling one that a host doesn't have gets `GrainCallException` ("Unknown grain operation"), never another operation. Call new operations only once every host has them.
+  - Types that travel or are stored (state, arguments, results, events): MemoryPack's default layout lets a newer reader read older data but not the reverse. During a rollout leadership moves between versions, and a host still on the old version that leads (or serves a read) can't read state the new version wrote: its replica fails at the first call to that key. A type that will change needs `[MemoryPackable(GenerateType.VersionTolerant)]` from its first release; otherwise, stop every host for the upgrade.
+  - `Replication = Log`: followers replay calls with their own code, so an operation's behavior can't change during a rollout (make it a new operation); a mismatch is counted in `GrainsNode.LogDivergences`.
+  - The grains format (`GrainTopology.FormatVersion`) is part of the cluster fingerprint: processes of different formats never talk (frames dropped, calls rejected), and a host refuses a `StatePath` written by another format. Changing it means a new cluster and migrating state through the application.
+- **A host that dies:** its partitions elect new leaders after the Raft election timeout (1-2 s by default, like etcd). Measured at 2,000 payments/s with 16 `kill -9` in 150 s: the dead leader's partitions answered ~1-1.2 s late, the rest were not affected, and no payment was lost or repeated. `GrainsSetup { Raft = new RaftOptions { ElectionTimeoutMinMs = ..., ElectionTimeoutMaxMs = ..., HeartbeatIntervalMs = ... } }` (same values on every host) shortens it, at the cost of needless elections on GC pauses or network jitter.
 - **A host that hangs** (it accepts connections but never answers, which TCP keepalive does not see): replicated calls and reads check a follower after 250 ms without an answer and move to the new leader as soon as Raft elects one (~1.5-2 s after the hang); a slow but live leader keeps its calls. The client also watches each host with something pending or subscribed: after `HostSilenceMs` (1 s) of silence it sends a no-op probe, and if that gets no answer either it closes the connection, so subscriptions reopen elsewhere and placed calls in flight fail with `IOException` (they may have run) after ~2 s; the next calls go to the next host by rank. Placed calls that a live but slow owner doesn't answer fail with `TimeoutException` after `PlacedCallTimeoutMs` (30 s, like Orleans' `ResponseTimeout`; not repeated). `-1` disables that timeout and its small per-call cost; `HostSilenceMs = 0` disables the watch.
+
+**Monitoring:**
+
+- **Metrics:** meter `GrainsMetrics.MeterName` (`SourceCrafter.LiteSpeedLink.Grains`) for OpenTelemetry (`AddMeter(...)`) or `dotnet-counters monitor --counters SourceCrafter.LiteSpeedLink.Grains`. Every instrument is observable: it reads counters the nodes already keep when collected, so nothing runs per call. Tags: `lsl.grains.cluster` (genesis fingerprint) and `lsl.grains.host` (index) or `lsl.grains.client` (per-process number). A node reports from start to dispose; a client, from create to dispose.
+- **Health:** `GrainsNode.CheckHealth()` (the generated host exposes `GrainsNode`): Unhealthy when not started, stopped or stopped by a storage fault; Degraded with a dead partition or a Log divergence; Healthy otherwise. `GrainsHealthStatus` has ASP.NET's `HealthStatus` values: `AddCheck("grains", () => { GrainsHealth h = node.CheckHealth(); return new HealthCheckResult((HealthStatus)h.Status, h.Description); })`.
+- **Alert on:**
+
+  | Signal | Meaning | Action |
+  |---|---|---|
+  | `lsl.grains.host.faulted` = 1 (Unhealthy) | The host stopped on a storage fault (fail-stop) | Check the disk under `StatePath`; restart the host |
+  | `lsl.grains.partitions.dead` > 0 (Degraded) | A replica failed `MaxRebuildsPerWindow` times in a row; the other replicas serve the partition | Find the failing state or handler; restart the host when convenient |
+  | `lsl.grains.log.divergences` rising | A `Replication = Log` handler is not deterministic | Fix the handler (use the grain's `Clock`/`Random`) |
+  | Sum of `lsl.grains.partitions.led` below the partitions for more than a few seconds | Partitions without a leader: their calls wait | Check which hosts are down or cut off |
+  | `lsl.grains.peer.sends{outcome=dropped\|failed\|timeout}` rising | Hosts can't reach each other | Network between hosts |
+  | `lsl.grains.frames.rejected{reason=foreign_cluster\|unidentified}` or `lsl.grains.calls.rejected` rising | A process of another cluster, format or configuration, or a cluster certificate in the wrong hands | Find the sender; revoke the certificate if needed |
+  | `lsl.grains.client.failovers` / `client.hosts_lost` rising steadily | A host flapping | Check that host |
+  | `lsl.grains.snapshots.export_failures` rising | Disaster-recovery copies going stale | Check the snapshot store |
+
+- **Runbooks:**
+  - *Replace a machine that died:* append the new machine to `Hosts`, mark the dead one `"Removed": true`, raise `Epoch`, give the list to every host and client (`ExistingCluster: true` on the new host). Leaders move its partitions one server at a time.
+  - *Restart the whole cluster:* stop every host, start them again; with `LocalLog` the state is kept and partitions elect leaders without waiting for a call.
+  - *Rotate host certificates:* a new leaf from the same cluster CA (same SAN), then a rolling restart as in a planned stop. The cluster CA itself is the single trust root: replacing it means stopping every host and client.
 
 Design and limits: [availability spec](docs/superpowers/specs/2026-11-26-lsl-grains-availability-design.md) (section 8 lists every limit), [Orleans parity plan](docs/superpowers/plans/2026-11-28-lsl-grains-orleans-parity.md).
 
@@ -517,6 +546,7 @@ Run: `dotnet run -c Release --project LiteSpeedLink.Benchmarks -- <mask>` (`--li
 | `SourceCrafter.LiteSpeedLink.Grains` / `Partial.Grains` | Keyed grains runtime (`[Grain]`, `GrainTable`) and its generator partial |
 | `Application.Contracts`, `LiteSpeedLink` | Sample contracts and demo app (all transports; `MiddlewareSample.cs`, `ComplexSample.cs`) |
 | `LiteSpeedLink.Tests`, `LiteSpeedLink.Benchmarks` | xUnit suite and BenchmarkDotNet |
+| `LiteSpeedLink.Grains.Chaos` | Replicated grains under real faults and load in Linux containers (`chaos.ps1`: kill, pause, partitions, netem, full restart; `-Rate` for open-loop payment load) and whole-cluster power cuts (`powerloss.sh`, dm-flakey), with an exact ledger audit at the end |
 | `test/POC` | Proofs of concept (auth + retry, middlewares, wrappers, retry policy, shared memory channels), grouped in the `Tests/POC` solution folder |
 
 Design notes and progress live in [PLAN.md](PLAN.md) and [docs/](docs/).

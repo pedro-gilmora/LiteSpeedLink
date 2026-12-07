@@ -33,6 +33,7 @@
 		<Compile Include="..\SourceCrafter.LiteSpeedLink.Helpers\Interop\*.cs" Link="Interop\%(Filename)%(Extension)" />
 		<Compile Include="..\SourceCrafter.LiteSpeedLink.Helpers\LslPartialRegistry.cs" Link="Shared\LslPartialRegistry.cs" />
 		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
+		<Compile Include="..\LiteSpeedLink.Tests\WindowsFactAttribute.cs" Link="Shared\WindowsFactAttribute.cs" />
 	</ItemGroup>
 
 	<!-- Los parciales de prueba son proyectos propios (cada uno con su copia del contrato). -->

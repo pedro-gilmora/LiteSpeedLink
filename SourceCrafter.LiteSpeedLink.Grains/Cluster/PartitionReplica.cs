@@ -986,9 +986,11 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         // P4: fuera de la configuracion comprometida (o del log recuperado), o fuera de la vigente y sin oir a un lider dos timeouts de
         // eleccion (salio sin saberlo comprometido, o es una pasiva que nadie anadio), la replica ya no es de este host. Si la quitan por
         // error (un cambio que luego se trunca), un lider la vuelve a crear con su siguiente mensaje: solo se libera memoria.
-        if (!_retired && !_node.IsMember
-            && ((_node.ConfigIndex > 0 && (_retireIfOut || _node.ConfigIndex <= _node.CommitIndex))
-                || now - _heardAt > 2L * _node.Options.ElectionTimeoutMaxMs))
+        // Con cambios de membresia, una Recovering (sin voto ni log de fiar) que no oye a un lider dos timeouts tambien sale: una recreada
+        // desde la configuracion de arranque por un mensaje tardio se cree miembro y nadie la contacta. No resta quorum (no vota).
+        if (!_retired
+            && ((!_node.IsMember && _node.ConfigIndex > 0 && (_retireIfOut || _node.ConfigIndex <= _node.CommitIndex))
+                || ((!_node.IsMember || (_node.Recovering && _target?.Invoke() is not null)) && now - _heardAt > 2L * _node.Options.ElectionTimeoutMaxMs)))
         {
             _retired = true;
             Retired?.Invoke(this);

@@ -9,7 +9,7 @@ namespace LiteSpeedLink.Tests;
 public partial class ServersTest
 {
     /// <summary>PoC-A en memoria: una instancia de cliente compartida por muchas llamadas en vuelo.</summary>
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public async Task TestMemoryConcurrentRoundtrips()
@@ -51,7 +51,7 @@ public partial class ServersTest
     }
 
     /// <summary>Payload mayor que un nodo: la escritura directa desborda y se parte en varios paquetes.</summary>
-    [Fact]
+    [WindowsFact]
     [RequiresPreviewFeatures]
     [SupportedOSPlatform("windows")]
     public async Task TestMemoryMultiPacketPayload()

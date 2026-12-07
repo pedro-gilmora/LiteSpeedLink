@@ -42,7 +42,7 @@ public partial class ServersTest
     }
 
     /// <summary>3.1: Dispose no recrea el RpcBuffer.</summary>
-    [Fact]
+    [WindowsFact]
     [SupportedOSPlatform("windows")]
     public void TestMemoryDisposeDoesNotResurrect()
     {
@@ -84,7 +84,7 @@ public partial class ServersTest
     }
 
     /// <summary>3.4 en memoria: Failed y NotFound son distinguibles.</summary>
-    [Fact]
+    [WindowsFact]
     [SupportedOSPlatform("windows")]
     public void TestMemoryHandlerFailureAndNotFound()
     {
@@ -98,7 +98,7 @@ public partial class ServersTest
     }
 
     /// <summary>5.5: el servidor Memory ya no recibe un timeout muerto; onFinalize se invoca al liberarlo.</summary>
-    [Fact]
+    [WindowsFact]
     [SupportedOSPlatform("windows")]
     public void TestMemoryServerDisposeRunsOnFinalize()
     {
@@ -157,7 +157,7 @@ public partial class ServersTest
     }
 
     /// <summary>3.8: por encima del limite por endpoint UDP los datagramas se descartan sin invocar el handler.</summary>
-    [Fact]
+    [WindowsFact("Linux loopback drops datagrams past the default socket buffer (rmem 208 KB): the exact count is not deterministic")]
     [SupportedOSPlatform("windows")]
     public async Task TestUdpInFlightLimit()
     {
