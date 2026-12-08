@@ -1430,7 +1430,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         Measure().GetValueOrDefault(("lsl.grains.partitions.dead", "host" + alive)).Should().Be(1);
         Measure().GetValueOrDefault(("lsl.grains.replica.rebuilds", "host" + alive)).Should().BeGreaterThan(0);
         Eventually(() => logs.Entries.Any(e => e.Source == "host" + alive && e.Level == LogLevel.Error && e.Message.Contains("dead")), 5_000);
-        logs.Entries.Should().Contain(e => e.Source == "host" + alive && e.Level == LogLevel.Warning && e.Message.Contains("rebuil"));
+        // Mismo tick que el de la particion muerta, pero escrito despues: esperarlo tambien.
+        Eventually(() => logs.Entries.Any(e => e.Source == "host" + alive && e.Level == LogLevel.Warning && e.Message.Contains("rebuil")), 5_000);
         Eventually(() => logs.Entries.Any(e => e.Source == "client" && e.Level == LogLevel.Warning && e.Message.Contains("lost")), 5_000);
 
         GrainsNode stopped = cluster.Nodes[alive]!;

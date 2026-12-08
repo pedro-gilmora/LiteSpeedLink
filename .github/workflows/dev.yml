@@ -85,10 +85,11 @@ jobs:
           echo "proceed=${proceed}"
         } >> "$GITHUB_OUTPUT"
 
-  # Las pruebas de almacenes de grains contra Redis y PostgreSQL reales: los contenedores de servicio solo existen en Linux, asi que
-  # van en su propio trabajo; en Windows (abajo) se saltan con el motivo.
-  grain-stores:
-    name: 'Grain stores (Redis, PostgreSQL)'
+  # Las suites completas en Linux (Debian/Ubuntu: lo que corren los contenedores de produccion), con Redis y PostgreSQL reales para los
+  # almacenes de grains: los contenedores de servicio solo existen en Linux; en Windows (abajo) esas pruebas se saltan con el motivo.
+  # Las de Memory (memoria compartida con nombre, solo Windows) se saltan aqui con [WindowsFact]. Publicar exige que este trabajo pase.
+  linux:
+    name: 'Linux suites (LSL, partials, grains with Redis and PostgreSQL)'
     runs-on: 'ubuntu-latest'
     needs: resolve
     if: needs.resolve.outputs.proceed == 'true'
@@ -122,15 +123,35 @@ jobs:
       with:
         dotnet-version: 11.0.x
 
-    - name: Test grain stores
-      run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release --filter "FullyQualifiedName~LiteSpeedLink.Grains.Tests.Persistence"
+    # QUIC en Linux necesita libmsquic (como toda app .NET con QUIC), del repositorio de paquetes de Microsoft.
+    - name: Install libmsquic
+      run: |
+        sudo apt-get update -q
+        if ! apt-cache show libmsquic > /dev/null 2>&1; then
+          curl -sSL -o /tmp/packages-microsoft-prod.deb "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb"
+          sudo dpkg -i /tmp/packages-microsoft-prod.deb
+          sudo apt-get update -q
+        fi
+        sudo apt-get install -y -q libmsquic
+
+    - name: Test
+      run: dotnet test LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj -c Release -p:TestConstants=NO_POSTGRES
+
+    - name: Test partials
+      run: |
+        dotnet test LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj -c Release
+        dotnet test LiteSpeedLink.Partials.MismatchTests/LiteSpeedLink.Partials.MismatchTests.csproj -c Release
+
+    - name: Test grains
+      run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release
 
   try-deliver:
     name: '.NET 10 Build, Test & Deploy'
     # El transporte Memory usa MemoryMappedFile con nombre, que solo existe en Windows.
     runs-on: 'windows-latest'
-    needs: resolve
-    if: needs.resolve.outputs.proceed == 'true'
+    # Espera a Linux y corre aunque falle (!cancelled), para que el aviso salga igual; "Check Linux suites" lo convierte en fallo.
+    needs: [ resolve, linux ]
+    if: ${{ !cancelled() && needs.resolve.outputs.proceed == 'true' }}
     defaults:
       run:
         shell: bash
@@ -191,9 +212,21 @@ jobs:
             }))
           }' > github_event.json
 
+    # Despues del payload: el aviso de abajo lo necesita para informar del fallo.
+    - name: Check Linux suites
+      if: needs.linux.result != 'success'
+      run: |
+        echo "Linux suites: ${{ needs.linux.result }}" | tee errors.log
+        exit 1
+
     - name: Test
       # NO_POSTGRES desactiva los tests que necesitan un servidor PostgreSQL local.
       run: dotnet test LiteSpeedLink.Tests/LiteSpeedLink.Tests.csproj -c Release -p:TestConstants=NO_POSTGRES -p:Version=${{ env.VERSION }}
+
+    - name: Test partials
+      run: |
+        dotnet test LiteSpeedLink.Partials.Tests/LiteSpeedLink.Partials.Tests.csproj -c Release
+        dotnet test LiteSpeedLink.Partials.MismatchTests/LiteSpeedLink.Partials.MismatchTests.csproj -c Release
 
     - name: Test grains
       run: dotnet test LiteSpeedLink.Grains.Tests/LiteSpeedLink.Grains.Tests.csproj -c Release

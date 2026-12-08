@@ -88,8 +88,8 @@ public enum GrainDurability
 /// <list type="bullet">
 /// <item>Host: sus unidades se sirven tambien por el <c>GrainsNode</c> (implementar <c>ConfigureGrains()</c>; sin unidades replicadas no
 /// hace falta <c>StatePath</c>), cada llamada en la <c>GrainTable</c> del host, que acepta cualquier clave.</item>
-/// <item>Cliente: las llamadas con clave van al dueno por el <c>GrainsClient</c> (<c>new Link(...) { Grains = grains }</c>), nunca por la
-/// conexion LSL. El <c>[Grain]</c> va en el contrato, que es lo que el cliente ve.</item>
+/// <item>Cliente: las llamadas con clave van al dueno por el <c>GrainsClient</c> (<c>new Link { Grains = grains }</c>; sin host ni puerto
+/// de LSL si todas sus unidades van al cluster), nunca por la conexion LSL. El <c>[Grain]</c> va en el contrato, que es lo que el cliente ve.</item>
 /// </list>
 /// Sin el atributo, P1 sigue siendo un solo host y su salida no cambia.
 /// </summary>

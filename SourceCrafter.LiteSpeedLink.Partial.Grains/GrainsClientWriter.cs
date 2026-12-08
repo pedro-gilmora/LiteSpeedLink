@@ -15,7 +15,8 @@ namespace SourceCrafter.LiteSpeedLink.Partial.Grains;
 /// <item>Solo se intercepta la eleccion de conexion: la expresion pasa a ser un <c>GrainCallSite</c>/<c>PlacedCallSite</c> con la misma
 /// forma que <c>GetRaw(Async)</c>, asi que la llamada sigue usando el escritor y el lector de LSL y conserva su camino directo (sin
 /// <c>async</c>). Las demas operaciones y unidades quedan byte a byte igual; sin <c>[GrainCluster]</c>, una unidad de un host tambien.</item>
-/// <item>El <c>GrainsClient</c> (conexiones del cluster) lo pone quien crea el cliente: <c>new Link(...) { Grains = grains }</c>. Es
+/// <item>El <c>GrainsClient</c> (conexiones del cluster) lo pone quien crea el cliente: <c>new Link { Grains = grains }</c> si todas sus
+/// unidades van al cluster (sin host ni puerto de LSL), <c>new Link(...) { Grains = grains }</c> si tambien tiene unidades de LSL. Es
 /// <c>required</c>, asi que olvidarlo no compila; las conexiones son de quien lo crea y las comparten todos sus clientes. Los routers
 /// se crean al asignarlo y se liberan con el cliente.</item>
 /// </list>
@@ -29,7 +30,35 @@ public sealed class GrainsClientWriter : LslClientWriter
     // Una instancia por contenedor y pasada: la cache no necesita bloqueos.
     private readonly Dictionary<ITypeSymbol, GrainModel?> models = new(SymbolEqualityComparer.Default);
 
+    // Todas las unidades del cliente van al cluster: la conexion de LSL no se usa nunca (ver WriteConnection).
+    private bool clusterOnly;
+
     public override int Priority => 0;
+
+    /// <summary>
+    /// Cliente cuyas unidades van todas al cluster: se crea con <c>new Link { Grains = grains }</c>, sin host, puerto ni certificado de
+    /// LSL. <c>__connection</c> sigue existiendo (las clases de unidad la reciben y el contenedor la libera), pero ninguna llamada la usa y
+    /// ningun transporte abre nada antes de su primera llamada.
+    /// </summary>
+    public override void WriteConnection(in ContainerDescriptor c, CodeWriter w)
+    {
+        if (!clusterOnly)
+        {
+            w.Append(w.Lower);
+            return;
+        }
+
+        const string None = "new global::System.Net.IPEndPoint(global::System.Net.IPAddress.None, 0)";
+
+        w.Append("// Todas las unidades van al cluster (Grains): esta conexion no se abre nunca.\nprivate readonly ").Append(c.ConnectionTypeFullName!)
+            .Append(" __connection = new(").Append(c.Transport switch
+            {
+                LslTransport.Tcp => None + ", tls: global::SourceCrafter.LiteSpeedLink.TlsMode.None",
+                LslTransport.Udp => None,
+                LslTransport.Quic => "new global::System.Net.Quic.QuicClientConnectionOptions()",
+                _ => "\"\""
+            }).Append(");");
+    }
 
     public override void WriteConnectionChoice(in OperationDescriptor op, CodeWriter w)
     {
@@ -133,6 +162,9 @@ public sealed class GrainsClientWriter : LslClientWriter
 
         // Las que chocan quedan invalidas (WriteConnectionChoice tampoco las enruta).
         routed.RemoveAll(m => !m.IsValid);
+
+        // Cada operacion de una unidad valida lleva clave (LSLGR001): si todas las unidades estan enrutadas, ninguna llamada usa LSL.
+        clusterOnly = routed.Count > 0 && routed.Count == contracts.Length;
 
         if (routed.Count == 0) return;
 

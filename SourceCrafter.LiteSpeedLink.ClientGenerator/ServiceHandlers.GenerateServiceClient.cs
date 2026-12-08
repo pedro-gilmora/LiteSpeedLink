@@ -164,16 +164,26 @@ public ").Append(typeShortName).Append(connectionType > 0 && !isLocal
 
         contribution.AddSource(hintName + ".client", clientCode.ToString());
 
-        foreach (var iFace in serviceClient.GetAttributes()
+        var units = serviceClient.GetAttributes()
             .Where(a => a.AttributeClass is { IsGenericType: true } ac
                 && ac.ConstructedFrom.ToDisplayString() == ServiceUnitAttr)
             .Select(a => a.AttributeClass!.TypeArguments[0])
             .OfType<INamedTypeSymbol>()
-            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default))
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .ToArray();
+
+        static string ShortName(INamedTypeSymbol unit)
+            => unit.Name.Length > 1 && unit.Name[0] == 'I' && char.IsUpper(unit.Name[1]) ? unit.Name.Substring(1) : unit.Name;
+
+        // Dos contratos con el mismo nombre corto (A.ICounter, B.ICounter): sus miembros llevan el nombre completo (A_ICounter), como los de grains.
+        var sharedNames = new System.Collections.Generic.HashSet<string>(units.GroupBy(ShortName).Where(g => g.Count() > 1).Select(g => g.Key));
+
+        foreach (var iFace in units)
         {
             var fullTypeName = iFace.GlobalNamespaced;
-            var ifaceName = iFace.Name;
-            var propName = ifaceName.Length > 1 && ifaceName[0] == 'I' && char.IsUpper(ifaceName[1]) ? ifaceName.Substring(1) : ifaceName;
+            var propName = ShortName(iFace);
+            if (sharedNames.Contains(propName))
+                propName = new string(iFace.ToDisplayString().Select(ch => char.IsLetterOrDigit(ch) ? ch : '_').ToArray());
             var implName = propName + "Client";
             var fieldName = "__" + char.ToLowerInvariant(propName[0]) + propName.Substring(1);
 

@@ -517,7 +517,7 @@ public sealed class LslParityCluster : IAsyncDisposable
 
             cluster._grains = tls ? GrainsClient.Create(cluster.Options(null), certs.Client, certs.Ca) : GrainsClient.CreatePlaintext(cluster.Options(null));
             // El listener LSL de un host del proceso no se usa: las llamadas con clave van por el cluster.
-            cluster.Link = new ParityClusterLink("127.0.0.1", ((IPEndPoint)cluster._listeners[0].LocalEndpoint).Port) { Grains = cluster._grains };
+            cluster.Link = new ParityClusterLink { Grains = cluster._grains };
             return cluster;
         }
         catch

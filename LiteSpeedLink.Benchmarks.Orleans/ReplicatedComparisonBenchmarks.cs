@@ -257,7 +257,7 @@ public sealed class LslGrainsCluster : IAsyncDisposable
 
             cluster._grains = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
             // El listener LSL del host 0 no se usa: las operaciones replicadas van por el cluster.
-            cluster.Link = new LslReplicatedRemote("127.0.0.1", ((IPEndPoint)cluster._listeners[0].LocalEndpoint).Port) { Grains = cluster._grains };
+            cluster.Link = new LslReplicatedRemote { Grains = cluster._grains };
             return cluster;
         }
         catch

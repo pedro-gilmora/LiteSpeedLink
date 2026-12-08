@@ -139,7 +139,7 @@ public static partial class FailoverScenario
 
             grains = GrainsClient.Create(new GrainsOptions { Epoch = 1, Hosts = [.. addresses.Select(a => new GrainsHostEntry { Address = a })] }, certs.Client, certs.Ca);
             // El listener LSL de los hosts no se usa (la sonda es replicada); el puerto es el del primero.
-            link = new LslReplicatedRemote("127.0.0.1", int.Parse(children[0].Ready.Split(' ')[1])) { Grains = grains };
+            link = new LslReplicatedRemote { Grains = grains };
             var probe = link.FailoverProbe;
             ParityBenchmarks.Positive(await probe.AddAndGetAsync(0, 1));
 

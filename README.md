@@ -457,9 +457,10 @@ partial class WalletHost
 [ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual), ServiceUnit<IWallet>, ServiceProvider, GrainCluster]
 sealed partial class WalletLink;
 
-// Client: the same "Grains" section without Self/StatePath. Keyed calls go to the owner over the grains network, never over the LSL connection.
+// Client: the same "Grains" section without Self/StatePath. Keyed calls go to the owner over the grains network, never over the LSL connection,
+// so a client whose units all go to the cluster takes no LSL host, port or certificate.
 await using var grains = GrainsClient.Create(options, clientCertificate, clusterCa);
-await using var link = new WalletLink("wallets.internal", 5000) { Grains = grains };
+await using var link = new WalletLink { Grains = grains };
 ```
 
 ```json

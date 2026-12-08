@@ -122,7 +122,7 @@ static async Task<int> DriverAsync(string certs, int seconds, int workers, int a
 {
     await using GrainsClient grains = GrainsClient.Create(Cluster.Options(null, null), Cluster.Load(certs, "client"), Cluster.Load(certs, "ca"));
     // El host LSL de la unidad no se usa: sus operaciones van todas al cluster.
-    await using var link = new ChaosLink(Cluster.Ip(0), Cluster.LslPort) { Grains = grains };
+    await using var link = new ChaosLink { Grains = grains };
     var ledger = link.LedgerAccount;
 
     var expected = Enumerable.Range(0, accounts).Select(_ => new Expected()).ToArray();
@@ -274,7 +274,7 @@ static async Task<(List<string> Mismatches, long Sum, long Audited)> AuditAsync(
 static async Task<int> LoadAsync(string certs, int seconds, int rate, int customers, int hot, int seed, string report)
 {
     await using GrainsClient grains = GrainsClient.Create(Cluster.Options(null, null), Cluster.Load(certs, "client"), Cluster.Load(certs, "ca"));
-    await using var link = new ChaosLink(Cluster.Ip(0), Cluster.LslPort) { Grains = grains };
+    await using var link = new ChaosLink { Grains = grains };
     var ledger = link.LedgerAccount;
     const int CallTimeoutMs = 60_000;
 

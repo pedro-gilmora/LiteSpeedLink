@@ -101,13 +101,12 @@ public sealed class NetworkKillTheLeaderTest(ITestOutputHelper output)
         {
             for (int i = 0; i < HostCount; i++) hosts[i] = Start(i);
 
-            int lslPort = ((IPEndPoint)listeners[0].LocalEndpoint).Port;
             var failovers = new ConcurrentQueue<GrainFailover>();
             for (int c = 0; c < Clients; c++)
             {
                 GrainsClient client = GrainsClient.Create(Options(null), ClientCert, Ca);
                 grains.Add(client);
-                var link = new LoadLedgerLink("127.0.0.1", lslPort) { Grains = client };
+                var link = new LoadLedgerLink { Grains = client };
                 link.LoadLedgerFailover += failovers.Enqueue;
                 links.Add(link);
             }

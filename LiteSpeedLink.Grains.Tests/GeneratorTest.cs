@@ -351,6 +351,32 @@ public class GeneratorTest
     static PartialHarness.Result RunReplicated(string source, bool network = true) =>
         network ? PartialHarness.Run(source, null, Runtime, Network) : PartialHarness.Run(source, null, Runtime);
 
+    /// <summary>
+    /// Un cliente cuyas unidades van todas al cluster se crea sin host, puerto ni certificado de LSL (<c>new Link { Grains = grains }</c>),
+    /// en cualquier transporte; con una unidad de LSL sin enrutar conserva su constructor.
+    /// </summary>
+    [Theory]
+    [InlineData("[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.Mutual)")]
+    [InlineData("[ServiceClient(ServiceConnectionType.Local)")]
+    [InlineData("[ServiceClient(ServiceConnectionType.Udp)")]
+    [InlineData("[ServiceClient(ServiceConnectionType.Quic)")]
+    public void AClientWhoseUnitsAllGoToTheClusterNeedsNoLslEndpoint(string client)
+    {
+        const string use = "static class Use { public static Link Make(GrainsClient grains) => new Link { Grains = grains }; }";
+        var r = RunReplicated(Replicated(extra: use).Replace("[ServiceClient(ServiceConnectionType.Tcp, Tls = TlsMode.None)", client));
+
+        NoErrors(r);
+        Assert.DoesNotContain("public Link(", Generated(r, "Probe.Link.client"));
+
+        var mixed = RunReplicated(Replicated(extra: """
+            public interface IPlain : IServiceUnit { int Echo(int value); }
+            static class Use { public static Link Make(GrainsClient grains) => new Link("localhost", 5000) { Grains = grains }; }
+            """).Replace("ServiceUnit<ICounter>", "ServiceUnit<ICounter>, ServiceUnit<IPlain>"));
+
+        NoErrors(mixed);
+        Assert.Contains("public Link(string hostname, int port)", Generated(mixed, "Probe.Link.client"));
+    }
+
     static string Generated(PartialHarness.Result r, string name) => r.Sources.Single(s => s.Key.Contains(name, StringComparison.Ordinal)).Value;
 
     /// <param name="contract">Regla del contrato: el cliente tampoco enruta. Las de la clase solo las ve el host (que no compila).</param>
@@ -1011,8 +1037,8 @@ public class GeneratorTest
             }
             """);
 
-        // LSL mismo no admite hoy dos unidades con el mismo nombre corto en un cliente (CS0102 en sus .client); los miembros de grains no chocan.
-        Assert.DoesNotContain(r.Errors, e => e.Location.SourceTree?.FilePath.Contains(".grains", StringComparison.Ordinal) == true);
+        // Los miembros de LSL y de grains llevan el nombre completo (A_ICounter) y no chocan.
+        Assert.Empty(r.Errors);
 
         var routers = Generated(r, "Link.grains");
         Assert.Contains("__grains_A_ICounter = value.Router<long, __grains_A_ICounter_Key>(", routers);

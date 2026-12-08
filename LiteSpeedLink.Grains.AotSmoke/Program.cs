@@ -40,7 +40,7 @@ try
     }
 
     await using GrainsClient grains = GrainsClient.Create(Options(null), clientCert, ca);
-    await using var link = new SmokeLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+    await using var link = new SmokeLink { Grains = grains };
 
     for (int i = 0; i < 5; i++) await link.SmokeCounter.AddAsync(7, 2);
     Check(await link.SmokeCounter.AddAndGetAsync(7, 1) == 11, "replicated writes");

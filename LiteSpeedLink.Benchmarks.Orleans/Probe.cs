@@ -53,7 +53,7 @@ public static class Probe
             await using (var grains = SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient.Create(
                 new SourceCrafter.LiteSpeedLink.Grains.Network.GrainsOptions { Epoch = 1, Hosts = [.. addresses.Select(a => new SourceCrafter.LiteSpeedLink.Grains.Network.GrainsHostEntry { Address = a })] },
                 ParityCerts.Shared.Client, ParityCerts.Shared.Ca))
-            await using (var link = new LslReplicatedRemote("127.0.0.1", int.Parse(ready[0].Split(' ')[1])) { Grains = grains })
+            await using (var link = new LslReplicatedRemote { Grains = grains })
             {
                 var lsl = link.ReplicatedBench;
                 var calls = new Task[ReplicatedComparisonBenchmarks.Concurrent];
@@ -172,7 +172,7 @@ public static class Probe
             await using var grains = SourceCrafter.LiteSpeedLink.Grains.Network.GrainsClient.Create(
                 new SourceCrafter.LiteSpeedLink.Grains.Network.GrainsOptions { Epoch = 1, Hosts = [.. addresses.Select(a => new SourceCrafter.LiteSpeedLink.Grains.Network.GrainsHostEntry { Address = a })] },
                 ParityCerts.Shared.Client, ParityCerts.Shared.Ca);
-            await using var link = new LslReplicatedRemote("127.0.0.1", int.Parse(first.Split(' ')[1])) { Grains = grains };
+            await using var link = new LslReplicatedRemote { Grains = grains };
             var lsl = link.ReplicatedBench;
             await FreezeRowAsync("Lsl_Input", children, freezeMs, i => lsl.AddAsync(i, 1).AsTask());
             await FreezeRowAsync("Lsl_Durable", children, freezeMs, i => lsl.AddAndGetAsync(i, 1).AsTask());

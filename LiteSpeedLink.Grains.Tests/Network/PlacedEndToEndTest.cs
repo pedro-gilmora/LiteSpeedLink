@@ -102,7 +102,7 @@ public sealed class PlacedEndToEndTest
             }
 
             await using GrainsClient grains = GrainsClient.Create(Options(ports, null), ClientCert, Ca);
-            await using var link = new PlacedLink("127.0.0.1", ((IPEndPoint)hosts[1]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            await using var link = new PlacedLink { Grains = grains };
 
             long key = Enumerable.Range(0, 1000).First(k => rank(k, 0) == 0);
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
@@ -155,11 +155,10 @@ public sealed class PlacedEndToEndTest
                 Assert.NotNull(PlacedHost.Last!.GrainsNode);
             }
 
-            int lslPort = ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port;
             // Sospecha larga: ninguna llamada vuelve a probar el host caido durante la prueba (cada connect rechazado tarda hasta Grains.ConnectTimeoutMs).
             await using GrainsClient grains = Client();
             grains.SuspectMs = 60_000;
-            await using var link = new PlacedLink("127.0.0.1", lslPort) { Grains = grains };
+            await using var link = new PlacedLink { Grains = grains };
 
             // Cada clave se activa en su dueno, rango 0 de su particion; las claves se reparten entre los tres hosts.
             long[] keys = [.. Enumerable.Range(0, 24).Select(k => (long)k)];
@@ -205,7 +204,7 @@ public sealed class PlacedEndToEndTest
             await hosts[victim]!.Value.Host.StartGrainsAsync();
 
             await using GrainsClient fresh = Client();
-            await using var other = new PlacedLink("127.0.0.1", lslPort) { Grains = fresh };
+            await using var other = new PlacedLink { Grains = fresh };
 
             (await other.PlacedCounter.WhereAsync(moved0)).Should().Be(victim);
             var conflict = await Assert.ThrowsAsync<GrainCallException>(() => other.PlacedCounter.AddAsync(moved0, 1).AsTask());

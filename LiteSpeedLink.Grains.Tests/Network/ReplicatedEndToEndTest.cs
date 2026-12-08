@@ -67,7 +67,7 @@ public sealed class ReplicatedEndToEndTest
             }
 
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
-            await using var link = new RoomLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            await using var link = new RoomLink { Grains = grains };
             using var timeout = new CancellationTokenSource(ClusterTime.Ms(15_000));
             Assert.Equal(1, await link.Room.LeaveAsync(7, 42, timeout.Token));
             GrainCallException error = await Assert.ThrowsAsync<GrainCallException>(() => link.Room.FailAsync(7, 43, timeout.Token).AsTask());
@@ -122,7 +122,7 @@ public sealed class ReplicatedEndToEndTest
             }
 
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
-            await using var link = new RoomLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            await using var link = new RoomLink { Grains = grains };
             using var timeout = new CancellationTokenSource(ClusterTime.Ms(20_000));
             await using var stream = link.Room.Watch(7, timeout.Token).GetAsyncEnumerator(timeout.Token);
             Task<bool> next = stream.MoveNextAsync().AsTask();
@@ -211,7 +211,7 @@ public sealed class ReplicatedEndToEndTest
             }
 
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
-            await using var link = new TallyLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            await using var link = new TallyLink { Grains = grains };
             using var timeout = new CancellationTokenSource(ClusterTime.Ms(20_000));
             for (int n = 0; n < 5; n++) await link.Tally.AddAsync(9, 1, timeout.Token);
             long stamped = await link.Tally.StampAsync(9, timeout.Token);
@@ -273,7 +273,7 @@ public sealed class ReplicatedEndToEndTest
             Assert.Same(running, hosts[0]!.Value.Host.GrainsNode);
 
             await using GrainsClient grains = GrainsClient.Create(Options(null), ClientCert, Ca);
-            await using var link = new ReplicatedLink("127.0.0.1", ((IPEndPoint)hosts[0]!.Value.Listener.LocalEndpoint).Port) { Grains = grains };
+            await using var link = new ReplicatedLink { Grains = grains };
             ConcurrentQueue<GrainFailover> failovers = new();
             link.ReplicatedCounterFailover += failovers.Enqueue;
 
