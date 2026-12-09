@@ -870,6 +870,11 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     /// <summary>Trama con cuerpo ya codificado (lotes); flush diferido como los items sueltos.</summary>
     public ValueTask<ResponseStatus> WriteRawAsync(int correlationId, ResponseStatus status, ReadOnlyMemory<byte> body, CancellationToken token, bool deferFlush = true)
     {
+        // Falla solo esta llamada, con motivo: el cliente decodifica como texto el cuerpo de todo Failed (uno vacio no se decodifica).
+        // Enviarlo tal cual dejaria una longitud invalida y cortaria la conexion.
+        if (body.Length > Framing.MaxResponseBody)
+            return WriteAsync(correlationId, ResponseStatus.Failed, $"The response exceeds the frame limit of {Framing.MaxResponseBody} bytes.", token, deferFlush);
+
         // Camino sincrono: candado libre -> sin maquina de estados por lote.
         if (!_gate.Wait(0)) return WriteRawSlowAsync(correlationId, status, body, token, deferFlush);
 

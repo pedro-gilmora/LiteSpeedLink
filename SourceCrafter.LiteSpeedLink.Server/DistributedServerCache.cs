@@ -24,7 +24,12 @@ public static class DistributedServerCache
 
     public static async ValueTask<byte[]?> GetAsync(IDistributedCache cache, string key, CancellationToken token)
     {
-        try { return await cache.GetAsync(key, token).ConfigureAwait(false); }
+        try
+        {
+            var value = await cache.GetAsync(key, token).ConfigureAwait(false);
+            // Un valor que no cabe en una respuesta es un fallo de cache: el handler lo recalcula y lo sobrescribe.
+            return value is { Length: > Framing.MaxResponseBody } ? null : value;
+        }
         catch (Exception) when (!token.IsCancellationRequested) { return null; }
     }
 

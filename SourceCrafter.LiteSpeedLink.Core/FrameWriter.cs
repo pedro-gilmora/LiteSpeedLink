@@ -44,7 +44,8 @@ public sealed class FrameWriter(IBufferWriter<byte> inner, bool correlated = tru
         else
         {
             int content = (correlated ? Framing.CorrelationIdSize : 0) + _extra + _written;
-            Framing.WriteLength(_frame.Span, content);
+            // Lo que no cabe se anuncia como invalido: LEB128 de 4 bytes solo guarda 28 bits y daria la vuelta (2^28 + 4 -> 4).
+            Framing.WriteLength(_frame.Span, Math.Min(content, Framing.MaxFrameSize + 1));
         }
 
         _frame = default;

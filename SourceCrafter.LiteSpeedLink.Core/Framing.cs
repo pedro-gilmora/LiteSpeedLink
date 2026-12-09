@@ -134,6 +134,9 @@ public static class Framing
     /// <summary>Tamano del estado que encabeza toda respuesta.</summary>
     public const int StatusSize = sizeof(byte);
 
+    /// <summary>Cuerpo maximo de una respuesta: una trama de <see cref="MaxFrameSize"/> menos corrId y estado.</summary>
+    public const int MaxResponseBody = MaxFrameSize - CorrelationIdSize - StatusSize;
+
     /// <summary>
     /// Escribe <c>[len][corrId]</c> con la longitud minima (contenido conocido de antemano: tramas de control); devuelve los bytes escritos.
     /// </summary>

@@ -94,6 +94,47 @@ public class CompactFramingTest
         buffer.IsEmpty.Should().BeTrue();
     }
 
+    /// <summary>
+    /// El escritor no anuncia una longitud que da la vuelta: el limite se lee tal cual y un byte mas es invalido. Con 2^28 + 4 bytes de
+    /// contenido (lo que LEB128 de 4 bytes no guarda) la longitud se anunciaba como 4 y el lector seguia la trama como si fuera valida.
+    /// </summary>
+    [Fact]
+    public async Task ALengthAtTheLimitIsKeptAndOneMoreIsInvalid()
+    {
+        var atLimit = await FrameAsync(Framing.MaxFrameSize);
+        Framing.TryReadLength(atLimit, out int length, out _).Should().BeTrue();
+        length.Should().Be(Framing.MaxFrameSize);
+
+        var overLimit = await FrameAsync(Framing.MaxFrameSize + 1);
+        var over = () => Framing.TryReadLength(overLimit, out _, out _);
+        over.Should().Throw<InvalidDataException>();
+
+        var wrapped = await FrameAsync((1 << 28) + 4);
+        var wrap = () => Framing.TryReadLength(wrapped, out _, out _);
+        wrap.Should().Throw<InvalidDataException>();
+    }
+
+    /// <summary>Trama con <paramref name="content"/> bytes de contenido (su valor no importa, solo la longitud) escrita por un <see cref="FrameWriter"/> sobre un pipe.</summary>
+    static async Task<ReadOnlySequence<byte>> FrameAsync(int content)
+    {
+        // Sin umbral de pausa: el contenido se acumula entero antes del flush (con el umbral por defecto, el flush esperaria al lector).
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: long.MaxValue, resumeWriterThreshold: long.MaxValue));
+        var frames = new FrameWriter(pipe.Writer, correlated: false);
+        frames.BeginFrame(0, 0);
+
+        for (int written = 0; written < content;)
+        {
+            int n = Math.Min(1 << 20, content - written);
+            frames.GetSpan(n);
+            frames.Advance(n);
+            written += n;
+        }
+
+        frames.EndFrame();
+        await pipe.Writer.FlushAsync();
+        return (await pipe.Reader.ReadAsync()).Buffer;
+    }
+
     /// <summary>Cliente: <c>[len][corrId][opId:4][cuerpo]</c> con la longitud mas corta (el cuerpo se desplaza en su buffer contiguo).</summary>
     [Theory]
     [InlineData(1, 1)]
