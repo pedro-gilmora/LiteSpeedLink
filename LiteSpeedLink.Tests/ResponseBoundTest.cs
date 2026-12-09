@@ -154,6 +154,19 @@ public class ResponseBoundTest
         cache.Get("key").Should().BeNull();
     }
 
+    /// <summary>Un valor genuino con su tag y un byte del valor cambiado es un fallo de cache: el tag cubre el valor, no solo la clave.</summary>
+    [Fact]
+    public async Task ATamperedValueIsAMiss()
+    {
+        var store = new DictionaryCache();
+        var cache = new SignedDistributedCache(store, SigningKey);
+        await cache.SetAsync("key", "genuine"u8.ToArray(), new DistributedCacheEntryOptions(), Within());
+
+        store.Entries["key"][HMACSHA256.HashSizeInBytes] ^= 0x01;
+
+        (await cache.GetAsync("key", Within())).Should().BeNull();
+    }
+
     /// <summary>Un valor firmado para una clave no vale para otra: la clave de L2 entra en la firma.</summary>
     [Fact]
     public void ASignedEntryMovedToAnotherKeyIsAMiss()
