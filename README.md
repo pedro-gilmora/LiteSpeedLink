@@ -268,6 +268,31 @@ public partial class StockHost;
 - `[CacheKey]` on parameters, or with member paths (`nameof(order.Customer.Region)`), narrows the key; without it every payload parameter is part of the key.
 - Ignored on streams, operations without a result and `out`/`ref` (**SCLSL017**). Details in [docs/CacheProposal.md](docs/CacheProposal.md).
 
+- `SignedDistributedCache` is an opt-in decorator for an L2 store that is not fully trusted (anyone who can write to Redis or the SQL table). It stores `HMAC-SHA256 ‖ value` per entry, with a per-entry key derived from the cache key and a host key of at least 32 bytes that never goes into the store. A forged or tampered value, or a valid entry moved to another key, is a miss: the handler runs and overwrites it. The generated host is unchanged; register the decorator as the app's `IDistributedCache` and resolve it with `[Hosted<IDistributedCache>]`:
+
+```csharp
+services.AddSingleton<IDistributedCache>(sp => new SignedDistributedCache(redis, key));  // key: >= 32 bytes, from a secret store
+
+[ServerCache(60_000, Distributed = true)] int Stock(int sku);
+
+[ServiceHost]
+[ServiceProvider]
+[Hosted<IDistributedCache>]
+[Scoped<IStock, StockImpl>]
+public partial class StockHost;
+```
+
+Measured cost of the signed decorator per L2 operation (.NET 11; the second figure is bytes allocated):
+
+| Value | Get | Set |
+|---|---|---|
+| 4 B | 709 ns / 32 B | 556 ns / 64 B |
+| 1 KB | 1.14 µs / 1 KB | 942 ns / 1080 B |
+| 64 KB | 32.9 µs | 32.4 µs |
+| 1 MB | 578 µs | 572 µs |
+
+Unsigned `Get` takes 5–33 ns and allocates 0 B. Signing adds 32 bytes stored per entry.
+
 ## Putting it together
 
 [`LiteSpeedLink/ComplexSample.cs`](LiteSpeedLink/ComplexSample.cs) combines everything on one contract, and `Program.cs` checks it at run time:

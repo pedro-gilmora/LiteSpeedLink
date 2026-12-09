@@ -3,6 +3,7 @@ using System.IO.Pipelines;
 using System.Net;
 using System.Net.Quic;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using FluentAssertions;
 using Microsoft.Extensions.Caching.Distributed;
 using SourceCrafter.LiteSpeedLink;
@@ -126,6 +127,67 @@ public class ResponseBoundTest
         (await DistributedServerCache.GetAsync(new FixedCache(new byte[Framing.MaxResponseBody]), "key", Within())).Should().HaveCount(Framing.MaxResponseBody);
     }
 
+    static readonly byte[] SigningKey = RandomNumberGenerator.GetBytes(32);
+
+    /// <summary>Lo guardado pasa por la firma y vuelve igual; en el almacen hay tag ‖ valor.</summary>
+    [Fact]
+    public async Task ASignedCacheRoundTripsTheValue()
+    {
+        var store = new DictionaryCache();
+        var cache = new SignedDistributedCache(store, SigningKey);
+
+        await cache.SetAsync("key", "genuine"u8.ToArray(), new DistributedCacheEntryOptions(), Within());
+
+        (await cache.GetAsync("key", Within())).Should().Equal("genuine"u8.ToArray());
+        store.Entries["key"].Should().HaveCount(HMACSHA256.HashSizeInBytes + 7);
+    }
+
+    /// <summary>Un valor escrito en el almacen sin firma (lo que deja quien escribe directamente en Redis) es un fallo de cache.</summary>
+    [Fact]
+    public async Task ASignedCacheTurnsAForgedValueIntoAMiss()
+    {
+        var store = new DictionaryCache();
+        var cache = new SignedDistributedCache(store, SigningKey);
+        store.Entries["key"] = "forged value written straight into the store, with no tag"u8.ToArray();
+
+        (await cache.GetAsync("key", Within())).Should().BeNull();
+        cache.Get("key").Should().BeNull();
+    }
+
+    /// <summary>Un valor firmado para una clave no vale para otra: la clave de L2 entra en la firma.</summary>
+    [Fact]
+    public void ASignedEntryMovedToAnotherKeyIsAMiss()
+    {
+        var store = new DictionaryCache();
+        var cache = new SignedDistributedCache(store, SigningKey);
+        cache.Set("a", "genuine"u8.ToArray(), new DistributedCacheEntryOptions());
+
+        store.Entries["b"] = store.Entries["a"];
+
+        cache.Get("a").Should().Equal("genuine"u8.ToArray());
+        cache.Get("b").Should().BeNull();
+    }
+
+    /// <summary>Un valor almacenado sin tag completo no se puede verificar: fallo de cache (31 bytes, uno menos que el tag).</summary>
+    [Fact]
+    public void AStoredValueShorterThanTheTagIsAMiss()
+    {
+        var store = new DictionaryCache();
+        var cache = new SignedDistributedCache(store, SigningKey);
+        store.Entries["key"] = new byte[HMACSHA256.HashSizeInBytes - 1];
+
+        cache.Get("key").Should().BeNull();
+    }
+
+    /// <summary>La clave de firma se valida en el limite: menos de 32 bytes no se acepta.</summary>
+    [Fact]
+    public void ASignedCacheRejectsAKeyUnder32Bytes()
+    {
+        var create = () => new SignedDistributedCache(new DictionaryCache(), new byte[HMACSHA256.HashSizeInBytes - 1]);
+
+        create.Should().Throw<ArgumentException>();
+    }
+
     /// <summary>Segundo nivel que sirve siempre el mismo valor: lo que deja un escritor ajeno en el almacen compartido.</summary>
     sealed class FixedCache(byte[] value) : IDistributedCache
     {
@@ -137,5 +199,28 @@ public class ResponseBoundTest
         public Task RefreshAsync(string key, CancellationToken token = default) => Task.CompletedTask;
         public void Remove(string key) { }
         public Task RemoveAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+    }
+
+    /// <summary>Almacen en memoria sin firma: lo que escribe quien tenga acceso al almacen compartido.</summary>
+    sealed class DictionaryCache : IDistributedCache
+    {
+        public Dictionary<string, byte[]> Entries { get; } = new();
+
+        public byte[]? Get(string key) => Entries.GetValueOrDefault(key);
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => Task.FromResult(Get(key));
+        public void Set(string key, byte[] bytes, DistributedCacheEntryOptions options) => Entries[key] = bytes;
+        public Task SetAsync(string key, byte[] bytes, DistributedCacheEntryOptions options, CancellationToken token = default)
+        {
+            Set(key, bytes, options);
+            return Task.CompletedTask;
+        }
+        public void Refresh(string key) { }
+        public Task RefreshAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+        public void Remove(string key) => Entries.Remove(key);
+        public Task RemoveAsync(string key, CancellationToken token = default)
+        {
+            Remove(key);
+            return Task.CompletedTask;
+        }
     }
 }
