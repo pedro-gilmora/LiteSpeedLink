@@ -16,7 +16,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
 	</ItemGroup>
 
 </Project>

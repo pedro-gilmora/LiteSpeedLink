@@ -25,8 +25,8 @@
 			Un paquete de libreria no debe escribir en la consola de la app; el host LSL no admite hoy un logger del contenedor.
 		-->
 		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
-		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" PrivateAssets="all" />
-		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.342.470" PrivateAssets="all" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
 		<ProjectReference Include="..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Client\SourceCrafter.LiteSpeedLink.Client.csproj" />

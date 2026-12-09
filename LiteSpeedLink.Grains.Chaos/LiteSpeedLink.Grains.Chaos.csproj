@@ -28,8 +28,8 @@
 
 	<ItemGroup>
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
-		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
-		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.342.470" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
 		<ProjectReference Include="..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Client\SourceCrafter.LiteSpeedLink.Client.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Server\SourceCrafter.LiteSpeedLink.Server.csproj" />

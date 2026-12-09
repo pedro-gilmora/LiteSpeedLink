@@ -55,8 +55,8 @@
 		<PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
 		<PackageReference Include="Microsoft.Orleans.Persistence.AdoNet" Version="10.4.2" />
 		<PackageReference Include="Npgsql" Version="10.0.3" />
-		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
-		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.342.470" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
 	</ItemGroup>
 
 	<ItemGroup>

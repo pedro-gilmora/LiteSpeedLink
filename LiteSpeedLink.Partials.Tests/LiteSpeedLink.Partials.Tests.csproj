@@ -54,9 +54,9 @@
 	<ItemGroup>
 		<PackageReference Include="MemoryPack" Version="1.22.0" />
 		<PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
-		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.329.330" GeneratePathProperty="true" PrivateAssets="all" />
-		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.329.330" />
-		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration.Metadata" Version="2.26.329.330" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.342.470" GeneratePathProperty="true" PrivateAssets="all" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.MsConfiguration.Metadata" Version="2.26.342.470" />
 		<PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="11.0.0" />
 		<PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="11.0.0" />
 		<ProjectReference Include="..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
