@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Net;
@@ -558,6 +559,74 @@ public class SecurityHardeningTest
             await serving.WaitAsync(TimeSpan.FromSeconds(5));
             return elapsed;
         }
+    }
+
+    /// <summary>Un cuerpo anunciado de 4 MB que solo recibe 1 byte por segundo se corta por el ritmo de lo recibido, no por lo anunciado (~4,8 h).</summary>
+    [Fact]
+    public async Task AnAnnouncedLargeFrameIsCutByTheRateOfWhatArrived()
+    {
+        const int Body = 4 * 1024 * 1024;
+        var frame = TestFrames.Request(7, 1, new byte[Body]);
+        // Cabecera completa con la longitud anunciada (corrId y opId incluidos); el cuerpo despues llega de a un byte.
+        int head = TestFrames.HeaderSize(Framing.OpIdSize + Body) + Framing.OpIdSize;
+
+        var input = new Pipe();
+        var output = new Pipe();
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer, new DelegateRequestHandler((op, ctx, _) => ctx.ReturnAsync(0)), default,
+            partialFrameTimeoutMs: -1, minDataRate: 240, dataRateGraceMs: 500);
+
+        await input.Writer.WriteAsync(frame.AsMemory(0, head));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!serving.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(3))
+        {
+            await Task.Delay(1000);
+            await input.Writer.WriteAsync(new byte[1]);
+        }
+
+        serving.IsCompleted.Should().BeTrue("el plazo corta la trama con lo recibido, no con 4 MB / 240 B/s");
+        await input.Writer.CompleteAsync();
+    }
+
+    /// <summary>Una trama que llega a 400 B/s, por encima del ritmo minimo (240 B/s), completa aunque tarde ~10 s.</summary>
+    [Fact]
+    public async Task AFrameSentJustAboveTheMinimumRateCompletes()
+    {
+        var body = new byte[4096];
+        BinaryPrimitives.WriteInt32LittleEndian(body, 1234);
+        var frame = TestFrames.Request(7, 1, body);
+
+        var input = new Pipe();
+        var output = new Pipe();
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer, new DelegateRequestHandler((op, ctx, _) => ctx.ReturnAsync(BinaryPrimitives.ReadInt32LittleEndian(ctx.Body.Span))), default,
+            minDataRate: 240, dataRateGraceMs: 500);
+
+        // 400 B cada segundo: el plazo total (500 ms + recibidos / 240 B/s) nunca vence mientras el ritmo supere el minimo.
+        for (int sent = 0; sent < frame.Length; sent += 400)
+        {
+            await input.Writer.WriteAsync(frame.AsMemory(sent, Math.Min(400, frame.Length - sent)));
+            await Task.Delay(1000);
+        }
+
+        byte[]? response = null;
+        while (response is null)
+        {
+            var read = await output.Reader.ReadAsync(Within(10_000));
+            var buffer = read.Buffer;
+            if (Framing.TryReadFrame(ref buffer, out int corrId, out var content))
+            {
+                corrId.Should().Be(7);
+                response = new byte[content.Length];
+                content.CopyTo(response.AsSpan());
+            }
+            output.Reader.AdvanceTo(buffer.Start, buffer.End);
+        }
+
+        response[0].Should().Be((byte)ResponseStatus.Success);
+        BinaryPrimitives.ReadInt32LittleEndian(response.AsSpan(Framing.StatusSize)).Should().Be(1234);
+
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     const string Source = """

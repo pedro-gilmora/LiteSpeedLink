@@ -36,6 +36,7 @@
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Server\SourceCrafter.LiteSpeedLink.Server.csproj" />
 		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Hosting\SourceCrafter.LiteSpeedLink.Hosting.csproj" />
 		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
+		<Compile Include="..\SourceCrafter.LiteSpeedLink.Server\BodyFill.cs" Link="Shared\BodyFill.cs" />
 	</ItemGroup>
 
 	<!--

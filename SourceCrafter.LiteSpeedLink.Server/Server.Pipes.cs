@@ -65,7 +65,7 @@ public static partial class Server
 
     /// <summary>
     /// Ritmo minimo de una trama a medias, como <c>MinRequestBodyDataRate</c> de Kestrel (240 B/s, 5 s de gracia): cada trama tiene un plazo
-    /// total gracia + longitud / ritmo, asi que goteando bytes por debajo de <see cref="PartialFrameTimeoutMs"/> no se retiene para siempre. 0 = sin ritmo.
+    /// total gracia + bytes recibidos / ritmo, asi que goteando bytes por debajo de <see cref="PartialFrameTimeoutMs"/> no se retiene para siempre. 0 = sin ritmo.
     /// </summary>
     public const int MinDataRateBytesPerSecond = 240;
 
@@ -101,10 +101,11 @@ public static partial class Server
         bool pending = false;
         // Primer byte (Stopwatch) de la trama a medias en curso; 0 = ninguna empezada.
         long frameStart = 0;
-        // Cuerpo de una trama a medias que se copia a su buffer final segun llega: el transporte no retiene el mensaje (sin doble buffer
-        // ni dependencia de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N).
-        byte[]? filling = null;
-        int fillLength = 0, filled = 0, fillCorrelation = 0;
+        // Cuerpo de una trama a medias que se copia a su buffer segun llega (crece con lo recibido, no con lo anunciado): el transporte no retiene
+        // el mensaje (sin doble buffer ni dependencia de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N).
+        var fill = new BodyFill();
+        bool filling = false;
+        int fillCorrelation = 0;
         long fillOp = 0;
 
         try
@@ -133,7 +134,7 @@ public static partial class Server
                 bool idleChecked = false;
                 if (result.IsCanceled && idle is { Expired: true })
                 {
-                    if (buffer.IsEmpty && filling is null && inflight.IsIdle && !result.IsCompleted)
+                    if (buffer.IsEmpty && !filling && inflight.IsIdle && !result.IsCompleted)
                     {
                         reader.AdvanceTo(buffer.Start, buffer.End);
                         await responses.CloseAsync().ConfigureAwait(false);
@@ -149,22 +150,18 @@ public static partial class Server
                 // Las respuestas de las tramas de esta lectura (handlers sincronos, en linea) salen con un unico flush al final.
                 responses.Hold();
 
-                if (filling is not null)
+                if (filling)
                 {
-                    int take = (int)Math.Min(buffer.Length, fillLength - filled);
-                    buffer.Slice(0, take).CopyTo(filling.AsSpan(filled));
-                    filled += take;
-                    buffer = buffer.Slice(take);
-
-                    if (filled == fillLength)
+                    if (fill.Append(ref buffer))
                     {
-                        Dispatch(handlers, fillOp, fillCorrelation, filling, fillLength, responses, slots, budget, inflight, token);
-                        filling = null;
+                        // Desde aqui el buffer lo posee Dispatch: filling se baja antes para que el finally no lo devuelva otra vez.
+                        filling = false;
+                        Dispatch(handlers, fillOp, fillCorrelation, fill.Buffer, fill.Length, responses, slots, budget, inflight, token);
                         consumed = true;
                     }
                 }
 
-                while (filling is null && Framing.TryReadFrame(ref buffer, out var correlationId, out var content))
+                while (!filling && Framing.TryReadFrame(ref buffer, out var correlationId, out var content))
                 {
                     consumed = true;
 
@@ -193,27 +190,26 @@ public static partial class Server
                 }
 
                 // Trama a medias con cabecera y opId: se valida su tamano antes de retener nada y su cuerpo pasa a llenarse segun llega.
-                if (filling is null && Framing.TryReadLength(buffer, out int announced, out int prefix)
+                if (!filling && Framing.TryReadLength(buffer, out int announced, out int prefix)
                     && buffer.Length >= prefix + Framing.CorrelationIdSize + Framing.OpIdSize)
                 {
                     // TryReadFrame ya valido la longitud; a medias con corrId y opId implica longitud > corrId + opId.
-                    fillLength = announced - Framing.CorrelationIdSize - Framing.OpIdSize;
+                    int fillLength = announced - Framing.CorrelationIdSize - Framing.OpIdSize;
                     (fillCorrelation, fillOp) = ReadIds(buffer, prefix);
                     CheckSize(handlers, fillOp, fillLength, maxMessageSize);
 
                     await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false);
 
-                    filling = ArrayPool<byte>.Shared.Rent(fillLength);
-                    var available = buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize);
-                    available.CopyTo(filling);
-                    filled = (int)available.Length;
+                    fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
+                    filling = true;
                     buffer = buffer.Slice(buffer.End);
                 }
 
                 await responses.FlushHeldAsync().ConfigureAwait(false);
 
-                long partialFrame = filling is not null ? fillLength - filled : buffer.Length;
-                int rateLength = filling is not null ? fillLength : Framing.TryReadLength(buffer, out int nextLength, out _) ? nextLength : 0;
+                long partialFrame = filling ? fill.Length - fill.Filled : buffer.Length;
+                // El ritmo minimo se mide sobre lo recibido de la trama, no sobre su longitud anunciada.
+                long received = filling ? fill.Filled : buffer.Length;
 
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 idle?.Touch(partialFrame != 0);
@@ -234,8 +230,8 @@ public static partial class Server
 
                 if (minDataRate > 0)
                 {
-                    // Plazo total de la trama: gracia + longitud / ritmo, contado desde su primer byte.
-                    long remainingMs = dataRateGraceMs + rateLength * 1000L / minDataRate - (now - frameStart) * 1000 / Stopwatch.Frequency;
+                    // Plazo total de la trama: gracia + bytes recibidos / ritmo, contado desde su primer byte.
+                    long remainingMs = dataRateGraceMs + received * 1000L / minDataRate - (now - frameStart) * 1000 / Stopwatch.Frequency;
                     if (remainingMs <= 0) throw new TimeoutException("Partial frame below the minimum data rate.");
                     timeoutMs = timeoutMs < 0 ? (int)Math.Min(remainingMs, int.MaxValue) : (int)Math.Min(timeoutMs, remainingMs);
                 }
@@ -255,10 +251,10 @@ public static partial class Server
             await responses.FlushHeldAsync().ConfigureAwait(false);
 
             // Trama a medias al cerrar: su cuerpo, hueco y presupuesto nunca llegaron a un handler.
-            if (filling is not null)
+            if (filling)
             {
-                ArrayPool<byte>.Shared.Return(filling);
-                budget.Release(fillLength);
+                fill.Return();
+                budget.Release(fill.Length);
                 slots.Release();
             }
 
