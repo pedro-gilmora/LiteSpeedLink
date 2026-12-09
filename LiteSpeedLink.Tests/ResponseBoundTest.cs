@@ -1,4 +1,8 @@
+using System.Buffers;
+using System.IO.Pipelines;
 using System.Net;
+using System.Net.Quic;
+using System.Runtime.Versioning;
 using FluentAssertions;
 using Microsoft.Extensions.Caching.Distributed;
 using SourceCrafter.LiteSpeedLink;
@@ -6,7 +10,10 @@ using SourceCrafter.LiteSpeedLink.Client;
 
 namespace LiteSpeedLink.Tests;
 
-/// <summary>Cuerpos y valores de L2 acotados a una trama: lo que no cabe falla su llamada o es un fallo de cache, sin cortar la conexion.</summary>
+/// <summary>
+/// Limites de respuesta: lo enmarcado que no cabe falla solo su llamada o su stream, sin cortar la conexion; lo sin longitud (QUIC dedicado)
+/// llega entero; un valor de L2 que no cabe es un fallo de cache.
+/// </summary>
 public class ResponseBoundTest
 {
     static CancellationToken Within(int ms = 5000) => new CancellationTokenSource(ms).Token;
@@ -30,6 +37,82 @@ public class ResponseBoundTest
         error.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain("Execution failed");
         (await concurrent).Should().Be(42);
         (await client.GetAsync<int, int>(1, 9, Within())).Should().Be(10);
+    }
+
+    /// <summary>
+    /// QUIC dedicado no tiene longitud: su respuesta cruda sin enmarcar llega entera aunque pase de <see cref="Framing.MaxResponseBody"/>, como
+    /// la tipada del mismo tamano. El limite solo aplica a las respuestas enmarcadas (TCP, UDP y los lotes).
+    /// </summary>
+    [Fact]
+    [RequiresPreviewFeatures]
+    [SupportedOSPlatform("windows")]
+    public async Task AnUnframedQuicRawBodyOverTheLimitIsServed()
+    {
+        if (!QuicListener.IsSupported) return;
+
+        var cert = Constants.GetDevCert();
+        var body = new byte[Framing.MaxResponseBody + 1];
+        await using var server = await Server.StartQuicServerAsync(0, (op, ctx, _) => ctx.ReturnRawAsync(body), () => { }, cert);
+        await using var client = new DnsEndPoint("localhost", server.LocalEndPoint.Port).AsQuicConnection(cert, unaryStreams: 0);
+
+        (await client.GetRawAsync(0, 0, static (_, _) => { }, static (ReadOnlySpan<byte> raw) => raw.Length, Within())).Should().Be(Framing.MaxResponseBody + 1);
+    }
+
+    /// <summary>
+    /// Un lote con un item de mas de <see cref="Framing.MaxResponseBody"/> bytes: su Failed termina el stream en el host. El productor no
+    /// sigue (ni produce ni escribe mas, ni StreamEnd): antes el Failed del lote se descartaba y el productor corria hasta el final.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedBatchStopsItsStream(bool synchronous)
+    {
+        int afterFailure = 0;
+        var producerEnded = new TaskCompletionSource();
+
+        IEnumerable<byte[]> Sync()
+        {
+            try
+            {
+                yield return new byte[Framing.MaxResponseBody];
+                for (int i = 0; i < 100; i++) { afterFailure++; yield return [1]; }
+            }
+            finally { producerEnded.TrySetResult(); }
+        }
+
+        async IAsyncEnumerable<byte[]> Async()
+        {
+            try
+            {
+                yield return new byte[Framing.MaxResponseBody];
+                for (int i = 0; i < 100; i++) { afterFailure++; yield return [1]; }
+            }
+            finally { producerEnded.TrySetResult(); }
+        }
+
+        var input = new Pipe();
+        var output = new Pipe();
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer,
+            new DelegateRequestHandler((op, ctx, _) => synchronous ? ctx.EnumerateAsync(Sync()) : ctx.EnumerateAsync(Async())), default);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1, 0, Array.Empty<byte>()));
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+        await producerEnded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        afterFailure.Should().Be(0, "el productor no se reanuda tras el lote fallido");
+
+        var sent = new MemoryStream();
+        await output.Reader.CopyToAsync(sent);
+        var frames = new ReadOnlySequence<byte>(sent.ToArray());
+        var statuses = new List<ResponseStatus>();
+        while (Framing.TryReadFrame(ref frames, out int id, out var content))
+        {
+            id.Should().Be(1);
+            statuses.Add(Framing.ReadStatus(content));
+        }
+
+        statuses.Should().Equal(new[] { ResponseStatus.Failed }, "un unico Failed: sin lotes ni StreamEnd detras");
     }
 
     /// <summary>

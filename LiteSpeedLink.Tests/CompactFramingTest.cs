@@ -99,40 +99,62 @@ public class CompactFramingTest
     /// contenido (lo que LEB128 de 4 bytes no guarda) la longitud se anunciaba como 4 y el lector seguia la trama como si fuera valida.
     /// </summary>
     [Fact]
-    public async Task ALengthAtTheLimitIsKeptAndOneMoreIsInvalid()
+    public void ALengthAtTheLimitIsKeptAndOneMoreIsInvalid()
     {
-        var atLimit = await FrameAsync(Framing.MaxFrameSize);
-        Framing.TryReadLength(atLimit, out int length, out _).Should().BeTrue();
+        var atLimit = LengthOf(Framing.MaxFrameSize);
+        Framing.TryReadLength(new ReadOnlySequence<byte>(atLimit), out int length, out _).Should().BeTrue();
         length.Should().Be(Framing.MaxFrameSize);
 
-        var overLimit = await FrameAsync(Framing.MaxFrameSize + 1);
-        var over = () => Framing.TryReadLength(overLimit, out _, out _);
-        over.Should().Throw<InvalidDataException>();
+        var overLimit = () => Framing.TryReadLength(new ReadOnlySequence<byte>(LengthOf(Framing.MaxFrameSize + 1)), out _, out _);
+        overLimit.Should().Throw<InvalidDataException>();
 
-        var wrapped = await FrameAsync((1 << 28) + 4);
-        var wrap = () => Framing.TryReadLength(wrapped, out _, out _);
-        wrap.Should().Throw<InvalidDataException>();
+        var wrapped = () => Framing.TryReadLength(new ReadOnlySequence<byte>(LengthOf((1 << 28) + 4)), out _, out _);
+        wrapped.Should().Throw<InvalidDataException>();
     }
 
-    /// <summary>Trama con <paramref name="content"/> bytes de contenido (su valor no importa, solo la longitud) escrita por un <see cref="FrameWriter"/> sobre un pipe.</summary>
-    static async Task<ReadOnlySequence<byte>> FrameAsync(int content)
+    /// <summary>
+    /// Prefijo de longitud que escribe un <see cref="FrameWriter"/> para <paramref name="content"/> bytes de contenido. El contenido no se
+    /// guarda: <see cref="CountingWriter"/> solo cuenta lo escrito, asi que el coste es su bloque de 1 MB y no el tamano de la trama.
+    /// </summary>
+    static byte[] LengthOf(long content)
     {
-        // Sin umbral de pausa: el contenido se acumula entero antes del flush (con el umbral por defecto, el flush esperaria al lector).
-        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: long.MaxValue, resumeWriterThreshold: long.MaxValue));
-        var frames = new FrameWriter(pipe.Writer, correlated: false);
+        var writer = new CountingWriter();
+        var frames = new FrameWriter(writer, correlated: false);
         frames.BeginFrame(0, 0);
 
-        for (int written = 0; written < content;)
+        for (long written = 0; written < content;)
         {
-            int n = Math.Min(1 << 20, content - written);
+            int n = (int)Math.Min(CountingWriter.BlockSize, content - written);
             frames.GetSpan(n);
             frames.Advance(n);
             written += n;
         }
 
         frames.EndFrame();
-        await pipe.Writer.FlushAsync();
-        return (await pipe.Reader.ReadAsync()).Buffer;
+        writer.Written.Should().Be(Framing.LengthPrefixSize + content);
+        return writer.Header;
+    }
+
+    /// <summary>Primer bloque: la cabecera donde <see cref="FrameWriter"/> escribe la longitud; el contenido va a un unico bloque reutilizado.</summary>
+    sealed class CountingWriter : IBufferWriter<byte>
+    {
+        public const int BlockSize = 1 << 20;
+        public readonly byte[] Header = new byte[Framing.LengthPrefixSize];
+        readonly byte[] _block = new byte[BlockSize];
+        bool _headerHanded;
+
+        public long Written { get; private set; }
+
+        public void Advance(int count) => Written += count;
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            if (_headerHanded) return _block;
+            _headerHanded = true;
+            return Header;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
     }
 
     /// <summary>Cliente: <c>[len][corrId][opId:4][cuerpo]</c> con la longitud mas corta (el cuerpo se desplaza en su buffer contiguo).</summary>

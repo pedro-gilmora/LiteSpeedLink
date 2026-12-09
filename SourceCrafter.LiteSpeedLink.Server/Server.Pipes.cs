@@ -871,8 +871,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     public ValueTask<ResponseStatus> WriteRawAsync(int correlationId, ResponseStatus status, ReadOnlyMemory<byte> body, CancellationToken token, bool deferFlush = true)
     {
         // Falla solo esta llamada, con motivo: el cliente decodifica como texto el cuerpo de todo Failed (uno vacio no se decodifica).
-        // Enviarlo tal cual dejaria una longitud invalida y cortaria la conexion.
-        if (body.Length > Framing.MaxResponseBody)
+        // Enviarlo tal cual dejaria una longitud invalida y cortaria la conexion. Sin longitud (QUIC dedicado, Unframed) no hay limite.
+        if (body.Length > Framing.MaxResponseBody && !Unframed(status, deferFlush))
             return WriteAsync(correlationId, ResponseStatus.Failed, $"The response exceeds the frame limit of {Framing.MaxResponseBody} bytes.", token, deferFlush);
 
         // Camino sincrono: candado libre -> sin maquina de estados por lote.
@@ -1218,15 +1218,16 @@ public sealed class RequestContext
             {
                 var next = e.MoveNextAsync();
 
-                // El productor va a esperar: lo acumulado sale ya, no espera a llenar el lote.
+                // El productor va a esperar: lo acumulado sale ya, no espera a llenar el lote. Un lote a medias queda bajo BatchFlushBytes
+                // (lo que lo llena sale en AddToBatchAsync), asi que este flush no falla.
                 if (!next.IsCompleted) await FlushBatchAsync().ConfigureAwait(false);
 
                 if (!await next.ConfigureAwait(false)) break;
 
-                await AddToBatchAsync<TData, TPolicy>(e.Current).ConfigureAwait(false);
+                if (await AddToBatchAsync<TData, TPolicy>(e.Current).ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
             }
 
-            await FlushBatchAsync().ConfigureAwait(false);
+            if (await FlushBatchAsync().ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
 
             return await EndStreamingAsync().ConfigureAwait(false);
         }
@@ -1260,10 +1261,10 @@ public sealed class RequestContext
                 foreach (var item in value)
                 {
                     token.ThrowIfCancellationRequested();
-                    await AddToBatchAsync<TData, TPolicy>(item).ConfigureAwait(false);
+                    if (await AddToBatchAsync<TData, TPolicy>(item).ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
                 }
 
-                await FlushBatchAsync().ConfigureAwait(false);
+                if (await FlushBatchAsync().ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
             }
 
             return await EndStreamingAsync().ConfigureAwait(false);
@@ -1283,6 +1284,13 @@ public sealed class RequestContext
 
     /// <summary>El cliente ya no escucha: sin respuesta final (la descartaria), solo se libera el lote.</summary>
     private ResponseStatus Abandon()
+    {
+        Complete();
+        return ResponseStatus.Failed;
+    }
+
+    /// <summary>Un lote rechazado: su Failed ya salio y termina el stream; sin mas items ni StreamEnd para este id.</summary>
+    private ResponseStatus BatchFailed()
     {
         Complete();
         return ResponseStatus.Failed;
@@ -1322,16 +1330,17 @@ public sealed class RequestContext
 
         if (!write.IsCompletedSuccessfully) return AwaitBatchAsync(write);
 
+        var status = write.Result;
         ResetBatch();
-        return new(ResponseStatus.Success);
+        return new(status is ResponseStatus.Failed ? status : ResponseStatus.Success);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ResponseStatus> AwaitBatchAsync(ValueTask<ResponseStatus> write)
     {
-        await write.ConfigureAwait(false);
+        var status = await write.ConfigureAwait(false);
         ResetBatch();
-        return ResponseStatus.Success;
+        return status is ResponseStatus.Failed ? status : ResponseStatus.Success;
     }
 
     private void ResetBatch()
