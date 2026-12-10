@@ -100,6 +100,40 @@ public class StreamCancellationTest
         await serving.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    /// <summary>
+    /// Revision MEM-1: un handler que llega a su stream despues de caer la conexion (esperaba antes de EnumerateAsync) recibe un token ya
+    /// cancelado; antes le tocaba uno nuevo que nadie cancelaba y el cierre de la conexion esperaba para siempre.
+    /// </summary>
+    [Fact]
+    public async Task AStreamThatBeginsAfterTheConnectionDroppedIsCancelled()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async IAsyncEnumerable<int> Produce([EnumeratorCancellation] CancellationToken token = default)
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { if (token.IsCancellationRequested) cancelled.TrySetResult(); }
+            yield break;
+        }
+
+        var input = new System.IO.Pipelines.Pipe();
+        var output = new System.IO.Pipelines.Pipe();
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer, new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            await gate.Task;
+            return await ctx.EnumerateAsync<int, Unbatched>(Produce());
+        }), default);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1, 1, ReadOnlySpan<byte>.Empty));
+        await input.Writer.CompleteAsync();
+        await Task.Delay(200);
+        gate.SetResult();
+
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     /// <summary>Salir del <c>await foreach</c> avisa al host: el productor infinito se cancela y la conexion sigue sana.</summary>
     [Theory]
     [InlineData(false, false)]

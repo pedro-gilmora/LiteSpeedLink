@@ -448,6 +448,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     // Dictionary + lock: sin nodo por stream. Los CTS enlazados al token del servidor se reutilizan por conexion.
     private readonly Dictionary<int, CancellationTokenSource>? _streams = correlated ? [] : null;
     private Stack<CancellationTokenSource>? _spareStreams;
+    // Bajo el candado de _streams: tras CancelStreams, un stream nuevo nace cancelado.
+    private bool _closed;
 
     /// <summary>Token del stream <paramref name="correlationId"/>: cancelable por el cliente y por el servidor.</summary>
     internal CancellationToken BeginStream(int correlationId, CancellationToken token, out CancellationTokenSource? cts)
@@ -460,14 +462,24 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
 
         lock (streams)
         {
-            cts = _spareStreams is { Count: > 0 } spare ? spare.Pop() : CancellationTokenSource.CreateLinkedTokenSource(token);
-
-            // Id repetido mientras el primero sigue vivo: pisarlo filtraria este CTS y dejaria que uno cancele al otro.
-            if (!streams.TryAdd(correlationId, cts))
+            // Conexion ya cerrada (CancelStreams): el handler llego a su stream despues (esperaba antes de EnumerateAsync). Nace cancelado y
+            // termina sin escribir (Abandon); sin enlazar ni temporizador, no hace falta liberarlo y EndStream no lo encuentra.
+            if (_closed)
             {
-                (_spareStreams ??= new()).Push(cts);
-                cts = null;
-                throw new InvalidDataException($"Stream {correlationId} is already running on this connection.");
+                cts = new CancellationTokenSource();
+                cts.Cancel();
+            }
+            else
+            {
+                cts = _spareStreams is { Count: > 0 } spare ? spare.Pop() : CancellationTokenSource.CreateLinkedTokenSource(token);
+
+                // Id repetido mientras el primero sigue vivo: pisarlo filtraria este CTS y dejaria que uno cancele al otro.
+                if (!streams.TryAdd(correlationId, cts))
+                {
+                    (_spareStreams ??= new()).Push(cts);
+                    cts = null;
+                    throw new InvalidDataException($"Stream {correlationId} is already running on this connection.");
+                }
             }
         }
 
@@ -517,6 +529,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
         CancellationTokenSource[] open;
         lock (streams)
         {
+            _closed = true;
             if (streams.Count == 0) return;
             open = [.. streams.Values];
             streams.Clear();
@@ -1387,9 +1400,15 @@ public sealed class RequestContext
 
     private void ResetBatch()
     {
-        _batch!.ResetWrittenCount();
+        // Con el uso real del lote (en Complete ya es 0): un buffer grande y estable se queda; un pico se suelta en el siguiente lote pequeno.
+        var b = _batch!;
+        BufferWriters.ResetOrShrink(ref b);
+        _batch = b;
         _batched = 0;
     }
+
+    // ponytail: el pool estatico no tiene limite; solo vuelve un lote de tamano normal. Un stream de items grandes asigna su lote al empezar.
+    private const int MaxPooledBatchBytes = 2 * BatchFlushBytes;
 
     private void Complete()
     {
@@ -1398,8 +1417,9 @@ public sealed class RequestContext
         if (_batch is { } b)
         {
             _batch = null;
-            // Pool sin limite: un lote que crecio por un item grande no se queda en el pool con su pico.
-            BufferWriters.ResetOrShrink(ref b);
+            if (b.Capacity > MaxPooledBatchBytes) return;
+
+            b.ResetWrittenCount();
             _batches.Add(b);
         }
     }

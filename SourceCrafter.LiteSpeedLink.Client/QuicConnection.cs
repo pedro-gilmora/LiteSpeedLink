@@ -73,8 +73,8 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
                 return created;
             }
 
-            // Otra llamada lo sustituyo antes: el stream que abrio esta sobra.
-            _ = created.ContinueWith(static c => { if (c.IsCompletedSuccessfully) _ = DisposeQuietlyAsync(c.Result); },
+            // Otra llamada lo sustituyo antes: el stream que abrio esta sobra (y si fallo al abrirse, su excepcion se observa).
+            _ = created.ContinueWith(static c => { if (c.IsCompletedSuccessfully) _ = DisposeQuietlyAsync(c.Result); else _ = c.Exception; },
                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return seen!;
         }
