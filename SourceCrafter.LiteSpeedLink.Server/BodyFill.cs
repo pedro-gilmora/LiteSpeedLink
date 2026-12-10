@@ -3,13 +3,12 @@ using System.Buffers;
 namespace SourceCrafter.LiteSpeedLink;
 
 /// <summary>
-/// Cuerpo de una trama a medias: reserva lo recibido, no lo anunciado. Hasta 64 KB se alquila de una vez con su tamano; por encima crece
-/// por octavas (8 veces lo recibido) segun llega, con tope en el anunciado.
+/// Cuerpo de una trama a medias que se copia a su buffer final segun llega (el transporte no retiene el mensaje). Se alquila de una vez con
+/// el tamano anunciado: crecer segun llega (x8) costaba +20 % en un cuerpo de 1 MB por las copias, y el plazo ya cuenta solo lo recibido
+/// (un emisor lento se corta tras la gracia) y ByteBudget acota lo reservado por conexion.
 /// </summary>
 internal sealed class BodyFill
 {
-    private const int Initial = 64 * 1024;
-
     /// <summary>Longitud del cuerpo anunciada en la cabecera.</summary>
     public int Length { get; private set; }
 
@@ -24,7 +23,7 @@ internal sealed class BodyFill
     {
         Length = announced;
         Filled = 0;
-        Buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(announced, Math.Max(Initial, available.Length)));
+        Buffer = ArrayPool<byte>.Shared.Rent(announced);
         Append(ref available);
     }
 
@@ -32,7 +31,6 @@ internal sealed class BodyFill
     public bool Append(ref ReadOnlySequence<byte> buffer)
     {
         int take = (int)Math.Min(buffer.Length, Length - Filled);
-        if (Filled + take > Buffer.Length) Grow(Filled + take);
         buffer.Slice(0, take).CopyTo(Buffer.AsSpan(Filled));
         Filled += take;
         buffer = buffer.Slice(take);
@@ -44,14 +42,5 @@ internal sealed class BodyFill
     {
         ArrayPool<byte>.Shared.Return(Buffer);
         Buffer = [];
-    }
-
-    // ponytail: crecer x8 deja hasta 8 veces lo recibido en memoria (+64 KB) a cambio de copias de ~1/7 del cuerpo; una lista de segmentos evitaria la copia. El techo de memoria sigue siendo el anunciado que reserva ByteBudget.
-    private void Grow(int needed)
-    {
-        var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(Length, Math.Max(8L * Filled, needed)));
-        Buffer.AsSpan(0, Filled).CopyTo(grown);
-        ArrayPool<byte>.Shared.Return(Buffer);
-        Buffer = grown;
     }
 }

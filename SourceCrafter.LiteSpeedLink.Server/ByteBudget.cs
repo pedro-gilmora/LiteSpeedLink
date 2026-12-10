@@ -17,8 +17,8 @@ internal sealed class ByteBudget(long limit)
     private const int WaiterShift = 40;
     private const long OneWaiter = 1L << WaiterShift, UsedMask = OneWaiter - 1;
     private long _state;
-    // Cola de esperas; solo se toca con alguien esperando (camino lento), bajo su propio candado.
-    private readonly LinkedList<Waiter> _queue = [];
+    // Cola de esperas; se crea con la primera espera (antes de contarla en la palabra) y solo se toca bajo su propio candado.
+    private LinkedList<Waiter>? _queue;
 
     /// <summary>Camino rapido sin esperar ni asignar: una operacion atomica por peticion aqui y otra en <see cref="Release"/>.</summary>
     public ValueTask EnterAsync(int bytes, CancellationToken token)
@@ -38,7 +38,7 @@ internal sealed class ByteBudget(long limit)
     public void Release(int bytes)
     {
         if (Interlocked.Add(ref _state, -bytes) >= OneWaiter)
-            lock (_queue) AdmitLocked();
+            lock (_queue!) AdmitLocked();
     }
 
     private bool Fits(long state, int bytes)
@@ -50,8 +50,9 @@ internal sealed class ByteBudget(long limit)
     private ValueTask WaitAsync(int bytes, CancellationToken token)
     {
         Waiter waiter;
+        var queue = _queue ?? Interlocked.CompareExchange(ref _queue, [], null) ?? _queue!;
 
-        lock (_queue)
+        lock (queue)
         {
             // Bajo el candado: o entra (sin cola y cabe) o se pone en cola y cuenta en la palabra en la misma operacion. Una liberacion que ya
             // vio esta espera en la palabra toma el candado despues y la encuentra en la cola: ningun despertar se pierde.
@@ -72,7 +73,7 @@ internal sealed class ByteBudget(long limit)
             }
 
             waiter = new Waiter(this, bytes);
-            waiter.Node = _queue.AddLast(waiter);
+            waiter.Node = queue.AddLast(waiter);
         }
 
         return waiter.WaitAsync(token);
@@ -81,7 +82,7 @@ internal sealed class ByteBudget(long limit)
     /// <summary>Admite desde la cabeza mientras quepa; la reserva pasa a la espera (que ya no compite al despertar).</summary>
     private void AdmitLocked()
     {
-        while (_queue.First is { } node)
+        while (_queue!.First is { } node)
         {
             var waiter = node.Value;
             long state = Volatile.Read(ref _state);
@@ -115,11 +116,11 @@ internal sealed class ByteBudget(long limit)
         // Cancelada antes de ser admitida: sale de la cola sin retener nada y la siguiente puede entrar. Admitida antes: la reserva es suya.
         private void Cancel(CancellationToken cancelled)
         {
-            lock (budget._queue)
+            lock (budget._queue!)
             {
                 if (Node?.List is null || !Admitted.TrySetCanceled(cancelled)) return;
 
-                budget._queue.Remove(Node);
+                budget._queue!.Remove(Node);
                 Interlocked.Add(ref budget._state, -OneWaiter);
                 budget.AdmitLocked();
             }

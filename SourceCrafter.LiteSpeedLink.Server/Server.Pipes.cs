@@ -86,21 +86,21 @@ public static partial class Server
     /// </summary>
     public const int IdleTimeoutMs = 130_000;
 
-    public static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, int maxInFlight = MaxInFlightPerConnection,
+    public static Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, int maxInFlight = MaxInFlightPerConnection,
         int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
         int maxBufferedBytes = MaxBufferedBytesPerConnection, int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs)
         where THandler : struct, IRequestHandler
-    {
-        using var slots = new SemaphoreSlim(maxInFlight);
+        // Sin otra maquina de estados por conexion: el bucle libera los huecos que le pertenecen.
+        => ServePipeAsync(reader, writer, handlers, token, new ByteBudget(maxBufferedBytes), new SemaphoreSlim(maxInFlight), partialFrameTimeoutMs, minDataRate,
+            dataRateGraceMs, maxMessageSize, idleTimeoutMs, ownsSlots: true);
 
-        await ServePipeAsync(reader, writer, handlers, token, new ByteBudget(maxBufferedBytes), slots, partialFrameTimeoutMs, minDataRate, dataRateGraceMs, maxMessageSize, idleTimeoutMs)
-            .ConfigureAwait(false);
-    }
-
-    /// <summary>Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten los de la conexion); no los libera.</summary>
+    /// <summary>
+    /// Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten los de la conexion); los huecos solo los libera
+    /// con <paramref name="ownsSlots"/>.
+    /// </summary>
     internal static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, ByteBudget budget, SemaphoreSlim slots,
         int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
-        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs)
+        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs, bool ownsSlots = false)
         where THandler : struct, IRequestHandler
     {
         var inflight = new Inflight();
@@ -111,9 +111,9 @@ public static partial class Server
         bool pending = false;
         // Primer byte (Stopwatch) de la trama a medias en curso; 0 = ninguna empezada.
         long frameStart = 0;
-        // Cuerpo de una trama a medias que se copia a su buffer segun llega (crece con lo recibido, no con lo anunciado): el transporte no retiene
-        // el mensaje (sin doble buffer ni dependencia de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N).
-        var fill = new BodyFill();
+        // Cuerpo de una trama a medias que se copia a su buffer segun llega: el transporte no retiene el mensaje (sin doble buffer ni dependencia
+        // de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N). Solo si llega una.
+        BodyFill? fill = null;
         bool filling = false;
         int fillCorrelation = 0;
         long fillOp = 0;
@@ -162,7 +162,7 @@ public static partial class Server
 
                 if (filling)
                 {
-                    if (fill.Append(ref buffer))
+                    if (fill!.Append(ref buffer))
                     {
                         // Desde aqui el buffer lo posee Dispatch: filling se baja antes para que el finally no lo devuelva otra vez.
                         filling = false;
@@ -211,16 +211,16 @@ public static partial class Server
                     // Si tuvo que esperar hueco o presupuesto (handlers de esta conexion o, en QUIC, de otros streams), su plazo cuenta desde ahora.
                     if (await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false)) frameStart = 0;
 
-                    fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
+                    (fill ??= new()).Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
                     filling = true;
                     buffer = buffer.Slice(buffer.End);
                 }
 
                 await responses.FlushHeldAsync().ConfigureAwait(false);
 
-                long partialFrame = filling ? fill.Length - fill.Filled : buffer.Length;
+                long partialFrame = filling ? fill!.Length - fill.Filled : buffer.Length;
                 // El ritmo minimo se mide sobre lo recibido de la trama, no sobre su longitud anunciada.
-                long received = filling ? fill.Filled : buffer.Length;
+                long received = filling ? fill!.Filled : buffer.Length;
 
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 idle?.Touch(partialFrame != 0);
@@ -264,7 +264,7 @@ public static partial class Server
             // Trama a medias al cerrar: su cuerpo, hueco y presupuesto nunca llegaron a un handler.
             if (filling)
             {
-                fill.Return();
+                fill!.Return();
                 budget.Release(fill.Length);
                 slots.Release();
             }
@@ -275,6 +275,8 @@ public static partial class Server
             // Respuestas en cola o con el flush diferido aun pendiente: salen antes de completar el writer.
             await responses.FlushHeldAsync().ConfigureAwait(false);
             responses.DisposeStreams();
+            // Tras vaciar los handlers (liberan su hueco al terminar): nadie mas los usa.
+            if (ownsSlots) slots.Dispose();
 
             await reader.CompleteAsync().ConfigureAwait(false);
             await writer.CompleteAsync().ConfigureAwait(false);
