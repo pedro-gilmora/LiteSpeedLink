@@ -822,6 +822,48 @@ public class PartitionMachineTest
         c[l].NextDeadline.Should().Be(long.MaxValue, "nothing is parked");
     }
 
+    // S1 (revision): un Propose negado (MaxUncommittedEntries) cortaba el Flush antes de comprobar los lotes siguientes. En una unidad Log el
+    // siguiente handler de una clave arranca sin esperar a que su lote se proponga, asi que el lote enorme se rechazaba despues, con otra llamada
+    // ya corrida sobre la activacion descartada (y grabada en el lote rechazado: se reaplicaba como operacion 0 sin args). Ahora se rechaza en
+    // el mismo Flush, y una llamada que aun se grabe en el lote rechazado falla con el mismo motivo.
+    [Fact]
+    public void AnOversizeLogBatchBehindARefusedProposeIsRejectedInTheSameFlush()
+    {
+        LogReplayer<long> fold = (key, state, found, calls) => new byte[8];
+        var source = new SizedSource(-1, 0);
+        var c = new PartitionTestCluster(raftOptions: new RaftOptions { MaxUncommittedEntries = 1 }, source: source, replayer: fold);
+        int l = c.WaitForReadyLeader();
+
+        // La clave 1 ocupa el unico entry sin comprometer; la 2 queda detras de la negativa y la 3, enorme, tras ella.
+        c[l].RecordLog(c.Admit(l, 1, 1, 1).Ticket, op: 1, args: new byte[] { 1 }, result: default, failed: false, c.Now(l)).Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        c[l].RecordLog(c.Admit(l, 1, 2, 1).Ticket, op: 1, args: new byte[] { 2 }, result: default, failed: false, c.Now(l)).Should().BeTrue();
+        var big = c.Admit(l, 1, 3, 1, durable: true);
+        c[l].RecordLog(big.Ticket, op: 1, args: new byte[PartitionMachine<long, LongCodec>.MaxEntryBytes], result: default, failed: false, c.Now(l))
+            .Should().BeTrue();
+        c[l].Flush(c.Now(l));
+        source.Discarded.Should().Equal(3);
+
+        // Defensa: una llamada de la clave 3 que aun se grabase en el lote rechazado (el host no la arranca hasta asentarse el descarte).
+        var late = c.Admit(l, 1, 3, 2);
+        late.Kind.Should().Be(AdmissionKind.Execute);
+        c[l].RecordLog(late.Ticket, op: 1, args: new byte[] { 9 }, result: default, failed: false, c.Now(l)).Should().BeTrue();
+
+        c.Run(1000);
+        foreach (long ticket in new[] { big.Ticket, late.Ticket })
+        {
+            Publication failed = c.PublicationsOf(l, ticket).Should().ContainSingle().Subject;
+            failed.Status.Should().Be(CallStatus.Failed);
+            System.Text.Encoding.UTF8.GetString(failed.Result.Span).Should().Contain("exceeds");
+        }
+
+        foreach (PartitionMachine<long, LongCodec> machine in c.Machines)
+        {
+            machine.State.TryGetState(2, out _).Should().BeTrue();
+            machine.State.TryGetState(3, out _).Should().BeFalse("no call of key 3 is replayed");
+        }
+    }
+
     [Fact]
     public void RecordWithSourceSerializesOncePerFlush()
     {

@@ -380,6 +380,17 @@ public sealed class PartitionMachine<TKey, TCodec>
             _stagedOrder.Add(t.Key);
         }
 
+        if (batch!.Rejected)
+        {
+            // Defensa (no deberia ocurrir: la clave no arranca hasta asentarse el descarte): una llamada grabada en un lote ya rechazado corrio
+            // sobre la activacion descartada; falla con el mismo motivo, sin estado, eventos ni args.
+            mode = StateMode.None;
+            log = null;
+            failed = true;
+            result = batch.Reason;
+            events = default;
+        }
+
         if (mode != StateMode.None)
         {
             batch!.HasState = true;
@@ -453,12 +464,13 @@ public sealed class PartitionMachine<TKey, TCodec>
                 _writer.ResetWrittenCount();
                 KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                     CollectionsMarshal.AsSpan(batch.Events), batch.Log);
-                if (_writer.WrittenCount > MaxEntryBytes) Reject(key, batch, now);
+                if (batch.Checked != batch.Calls.Count) Check(key, batch, now);
 
                 // El log copia los bytes a sus bloques: el writer se reutiliza en la siguiente clave.
                 if (!Node.Propose(_writer.WrittenMemory, now, send: false))
                 {
                     _pushedBack = true;
+                    CheckStaged(proposed + 1, now);
                     break;
                 }
 
@@ -482,6 +494,35 @@ public sealed class PartitionMachine<TKey, TCodec>
         Node.Replicate(now);
     }
 
+    // S1: tope del entry, una vez por cambio del lote (cada Record anade una llamada) y antes de que el siguiente handler de la clave pueda
+    // arrancar: los handlers solo arrancan tras un Flush (StartReady), y este comprueba todo lote cambiado, tambien tras un Propose negado.
+    // La cota no depende del sello: re-sellar un lote ya comprobado (re-Flush) alarga su sello y, en una unidad Log, cada delta de reloj,
+    // como mucho 9 bytes por varint; asi un lote sin cambios nunca se rechaza con otro handler de su clave ya en curso.
+    // ponytail: rechaza lotes a menos de 9 * (llamadas + 1) bytes del tope que si cabrian; exacto pediria fijar el sello del lote, y debe
+    // crecer con cada llamada nueva (reloj <= sello).
+    void Check(TKey key, Batch batch, long now)
+    {
+        if (_writer.WrittenCount + 9L * (1 + (batch.Log ? batch.Calls.Count : 0)) > MaxEntryBytes) Reject(key, batch, now);
+        batch.Checked = batch.Calls.Count;
+    }
+
+    // Tras un Propose negado, el resto de lotes cambiados se comprueba ya: en una unidad Log el siguiente handler de la clave arranca sin esperar
+    // a que su lote se proponga. Uno aun por serializar espera: su clave no arranca hasta que un Flush lo serialice (y lo compruebe).
+    void CheckStaged(int from, long now)
+    {
+        for (int i = from; i < _stagedOrder.Count; i++)
+        {
+            TKey key = _stagedOrder[i];
+            Batch batch = _staged[key];
+            if (batch.Serialize || batch.Checked == batch.Calls.Count) continue;
+
+            _writer.ResetWrittenCount();
+            KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
+                CollectionsMarshal.AsSpan(batch.Events), batch.Log);
+            Check(key, batch, now);
+        }
+    }
+
     // S1: el entry de la clave pasa de MaxEntryBytes; ninguna trama de par lo llevaria y la particion se atascaria. El lote pasa a un
     // entry solo de registros (sin estado, eventos ni args; cada llamada fallida con el motivo) que avanza los seqs por el commit normal:
     // sin hueco, la siguiente llamada del cliente no aparca y una repeticion tras un failover ve el mismo Failed. Sus fallos salen al
@@ -503,6 +544,8 @@ public sealed class PartitionMachine<TKey, TCodec>
         batch.HasState = batch.Serialize = batch.Log = false;
         batch.State = default;
         batch.Events.Clear();
+        batch.Rejected = true;
+        batch.Reason = reason;
         _writer.ResetWrittenCount();
         KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, false, default, calls);
         _stateSource?.Discard(key);
@@ -962,12 +1005,22 @@ public sealed class PartitionMachine<TKey, TCodec>
         // Unidad Log: llamadas con operacion, reloj y args, sin estado.
         public bool Log;
 
+        // Llamadas de Calls ya comprobadas contra MaxEntryBytes (Check); distinto de Calls.Count = el lote cambio.
+        public int Checked;
+
+        // Rechazado (Reject): entry solo de registros fallidos con Reason como motivo.
+        public bool Rejected;
+        public byte[]? Reason;
+
         public void Reset()
         {
             HasState = false;
             Log = false;
             Serialize = false;
             State = default;
+            Checked = 0;
+            Rejected = false;
+            Reason = null;
             Calls.Clear();
             Tickets.Clear();
             Events.Clear();

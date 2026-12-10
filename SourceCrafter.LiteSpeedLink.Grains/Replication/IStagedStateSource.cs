@@ -11,7 +11,8 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// <item>Fallos: si Serialize lanza, Flush deja la maquina consistente y propaga la excepcion, que es fatal para la replica (se
 /// descarta y se reconstruye como learner).</item>
 /// <item>Entry de mas de <c>PartitionMachine.MaxEntryBytes</c>: Flush no propaga nada; el lote de la clave falla (sus llamadas se
-/// comprometen como fallidas, sin estado ni eventos) y la fuente recibe <see cref="Discard"/>.</item>
+/// comprometen como fallidas, sin estado ni eventos, salvo un input sin <c>[Durable]</c> ya publicado Ok, que se queda Ok sin sus
+/// mutaciones) y la fuente recibe <see cref="Discard"/>.</item>
 /// </list>
 /// </summary>
 public interface IStagedStateSource<TKey>
