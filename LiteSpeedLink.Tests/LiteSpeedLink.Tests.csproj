@@ -38,6 +38,7 @@
 		<Compile Include="..\external\SourceCrafter.DependencyInjection\Solution\Utils\CodeBuilder.cs" Link="Shared\CodeBuilder.cs" />
 		<Compile Include="..\SourceCrafter.LiteSpeedLink.Server\BodyFill.cs" Link="Shared\BodyFill.cs" />
 		<Compile Include="..\SourceCrafter.LiteSpeedLink.Server\ByteBudget.cs" Link="Shared\ByteBudget.cs" />
+		<Compile Include="..\SourceCrafter.LiteSpeedLink.Server\BufferWriters.cs" Link="Shared\BufferWriters.cs" />
 	</ItemGroup>
 
 	<!--

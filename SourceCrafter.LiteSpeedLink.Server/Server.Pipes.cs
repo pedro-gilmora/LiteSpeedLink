@@ -1398,7 +1398,8 @@ public sealed class RequestContext
         if (_batch is { } b)
         {
             _batch = null;
-            b.ResetWrittenCount();
+            // Pool sin limite: un lote que crecio por un item grande no se queda en el pool con su pico.
+            BufferWriters.ResetOrShrink(ref b);
             _batches.Add(b);
         }
     }

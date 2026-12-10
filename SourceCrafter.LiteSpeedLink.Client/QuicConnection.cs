@@ -64,9 +64,27 @@ public sealed class QuicConnection(QuicClientConnectionOptions options, int unar
         if (t is null or { IsFaulted: true } or { IsCanceled: true } or { IsCompletedSuccessfully: true, Result.IsUsable: false })
         {
             var created = OpenMuxAsync();
-            t = Interlocked.CompareExchange(ref _mux[i], created, t) == t ? created : Volatile.Read(ref _mux[i])!;
+            var seen = Interlocked.CompareExchange(ref _mux[i], created, t);
+
+            if (seen == t)
+            {
+                // El canal sustituido ya no lo usa nadie mas: su stream y su lector se liberan ya, no al recolectarlo.
+                if (t is { IsCompletedSuccessfully: true }) _ = DisposeQuietlyAsync(t.Result);
+                return created;
+            }
+
+            // Otra llamada lo sustituyo antes: el stream que abrio esta sobra.
+            _ = created.ContinueWith(static c => { if (c.IsCompletedSuccessfully) _ = DisposeQuietlyAsync(c.Result); },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return seen!;
         }
         return t;
+
+        static async Task DisposeQuietlyAsync(MultiplexedChannel channel)
+        {
+            try { await channel.DisposeAsync().ConfigureAwait(false); }
+            catch { }
+        }
     }
 
     private async Task<MultiplexedChannel> OpenMuxAsync()

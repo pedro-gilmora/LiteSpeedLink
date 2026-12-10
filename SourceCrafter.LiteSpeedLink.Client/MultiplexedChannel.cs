@@ -171,7 +171,9 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
         finally
         {
             Unregister(id, sink);
-            // Consumido (resultado, fallo o cancelacion): el id del armado impide que una entrega tardia lo toque.
+            // Consumido (resultado, fallo o cancelacion): el id del armado impide que una entrega tardia lo toque. Sin su resultado ni la
+            // continuacion de quien esperaba: el pool no retiene nada de la llamada.
+            sink.Release();
             _sinks.Add(sink);
         }
     }
@@ -189,6 +191,9 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
             _core.Reset();
             Volatile.Write(ref _armed, id);
         }
+
+        /// <summary>De vuelta al pool, ya consumida: suelta su resultado y la continuacion de quien la espero.</summary>
+        public void Release() => _core.Reset();
 
         public bool TrySet(int id, Response response, bool runAsync = true)
         {
@@ -316,6 +321,8 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
                 while (_items.TryDequeue(out var left)) left.Dispose();
                 _bufferedBytes = 0;
                 if (trim) _items.TrimExcess();
+                // Sin esperas pendientes (el enumerador ya termino): suelta la continuacion del ultimo MoveNext.
+                _core.Reset();
             }
         }
 
@@ -529,7 +536,8 @@ internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 
             _linked?.Dispose();
             _linked = null;
-            (channel, payload, _current, _token) = (null!, default, default, default);
+            // Pool estatico: ni el registro (retendria el CTS de quien llamo) ni el lote ya devuelto se quedan en el enumerador reciclado.
+            (channel, payload, _current, _token, _cancel, _batch) = (null!, default, default, default, default, default);
             s_pool.Add(this);
             return default;
         }
