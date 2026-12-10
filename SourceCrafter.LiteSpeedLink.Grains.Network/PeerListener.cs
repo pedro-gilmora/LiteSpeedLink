@@ -204,7 +204,8 @@ internal sealed class PeerListener : IAsyncDisposable
                     throw;
                 }
 
-                X509Certificate? certificate = ssl.RemoteCertificate;
+                // Leerlo hace al llamante su dueno (SslStream ya no lo libera): se libera al terminar la sesion, que ya no lo consulta.
+                using X509Certificate? certificate = ssl.RemoteCertificate;
                 var host = new GrainsPeerHost { Session = new PeerSession(_sink, () => ClusterTrust.IdentityOf(certificate, Volatile.Read(ref _hosts))) };
                 await host.ServeAsync(PipeReader.Create(ssl), PipeWriter.Create(ssl), token).ConfigureAwait(false);
             }

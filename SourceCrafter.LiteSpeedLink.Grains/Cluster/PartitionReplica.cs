@@ -59,7 +59,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     readonly List<RaftMessage> _messages = new();
     readonly List<Publication> _publications = new();
     readonly List<Admission> _released = new();
-    readonly ArrayBufferWriter<byte> _stateWriter = new();
+    ArrayBufferWriter<byte> _stateWriter = new();
     long _epoch;
     bool _faulted;
     bool _disposed;
@@ -593,7 +593,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     ReadOnlyMemory<byte> Write(TState state)
     {
-        _stateWriter.ResetWrittenCount();
+        // Solo al empezar a serializar: la memoria devuelta antes sigue valida hasta proponerse (si se cambia el writer, el anterior queda).
+        BufferWriters.ResetOrShrink(ref _stateWriter);
         TStateCodec.Write(_stateWriter, state);
         return _stateWriter.WrittenMemory;
     }

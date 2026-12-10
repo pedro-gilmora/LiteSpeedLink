@@ -67,7 +67,7 @@ public sealed class PartitionMachine<TKey, TCodec>
     readonly List<Publication> _out = new();
     readonly List<(Publication Publication, long StartTerm)> _held = new();
     readonly List<RaftEntry> _committed = new();
-    readonly ArrayBufferWriter<byte> _writer = new();
+    ArrayBufferWriter<byte> _writer = new();
 
     // Llamadas del entry que se aplica (KeyEntryCodec.Read con scratch): sin un array por entry aplicado.
     CallRecord[]? _callScratch;
@@ -461,7 +461,7 @@ public sealed class PartitionMachine<TKey, TCodec>
                     batch.Serialize = false;
                 }
 
-                _writer.ResetWrittenCount();
+                BufferWriters.ResetOrShrink(ref _writer);
                 KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                     CollectionsMarshal.AsSpan(batch.Events), batch.Log);
                 if (batch.Checked != batch.Calls.Count) Check(key, batch, now);
@@ -516,7 +516,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             Batch batch = _staged[key];
             if (batch.Serialize || batch.Checked == batch.Calls.Count) continue;
 
-            _writer.ResetWrittenCount();
+            BufferWriters.ResetOrShrink(ref _writer);
             KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                 CollectionsMarshal.AsSpan(batch.Events), batch.Log);
             Check(key, batch, now);
@@ -546,7 +546,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         batch.Events.Clear();
         batch.Rejected = true;
         batch.Reason = reason;
-        _writer.ResetWrittenCount();
+        BufferWriters.ResetOrShrink(ref _writer);
         KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, false, default, calls);
         _stateSource?.Discard(key);
     }

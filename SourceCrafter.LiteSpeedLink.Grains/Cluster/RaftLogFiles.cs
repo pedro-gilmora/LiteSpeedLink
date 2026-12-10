@@ -77,6 +77,8 @@ internal sealed class RaftLogFiles : IDisposable
 
     readonly Timer? _timer;
     long _fsyncs;
+    // FlushTick en curso (1): el siguiente tic no se solapa.
+    int _flushing;
     long _copyForwards;
     volatile Exception? _fault;
 
@@ -561,6 +563,21 @@ internal sealed class RaftLogFiles : IDisposable
     }
 
     void FlushTick()
+    {
+        // El temporizador no espera a la llamada anterior: un fsync mas lento que el intervalo solaparia el siguiente sobre el mismo fichero.
+        if (Interlocked.Exchange(ref _flushing, 1) == 1) return;
+
+        try
+        {
+            FlushHead();
+        }
+        finally
+        {
+            Volatile.Write(ref _flushing, 0);
+        }
+    }
+
+    void FlushHead()
     {
         SafeFileHandle head;
         long mark;

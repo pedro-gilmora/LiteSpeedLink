@@ -864,6 +864,26 @@ public class PartitionMachineTest
         }
     }
 
+    // MEM-4: un entry grande puntual no deja su capacidad en el writer de la maquina (vive lo que la replica): el siguiente uso pequeno la suelta.
+    [Fact]
+    public void AOneOffLargeEntryReleasesTheWriter()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        c.Record(l, c.Admit(l, 1, 1, 1).Ticket, state: new byte[1024 * 1024]).Should().BeTrue();
+        c.Flush(l);
+
+        for (long seq = 2; seq <= 11; seq++)
+        {
+            c.Record(l, c.Admit(l, 1, 1, seq, ack: seq - 1).Ticket, state: new byte[100]).Should().BeTrue();
+            c.Flush(l);
+        }
+
+        var writer = (System.Buffers.ArrayBufferWriter<byte>)typeof(PartitionMachine<long, LongCodec>)
+            .GetField("_writer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(c[l])!;
+        writer.Capacity.Should().BeLessThanOrEqualTo(64 * 1024);
+    }
+
     [Fact]
     public void RecordWithSourceSerializesOncePerFlush()
     {
