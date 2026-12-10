@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 using SourceCrafter.LiteSpeedLink.Raft;
 
@@ -34,6 +35,13 @@ public sealed class PartitionMachine<TKey, TCodec>
     where TKey : notnull, IEquatable<TKey>
     where TCodec : struct, IKeyCodec<TKey>
 {
+    /// <summary>
+    /// Tope de un entry de clave: Framing.MaxMessageSize - 4096 (escrito a mano: este proyecto no referencia el nucleo de LSL; WireTest
+    /// fija la igualdad). Un Append con un solo entry, que RaftLog.Slice siempre manda, cabe asi en una trama de par (PeerSendQueue);
+    /// Flush hace fallar el lote de una clave que lo pasa en vez de atascar la particion.
+    /// </summary>
+    public const int MaxEntryBytes = 16 * 1024 * 1024 - 8 - 4096;
+
     readonly PartitionOptions _options;
     readonly Dictionary<long, Ticket> _tickets = new();
 
@@ -388,6 +396,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         batch!.Calls.Add(record);
+        batch.Tickets.Add(ticket);
         foreach (ReadOnlyMemory<byte> e in events) batch.Events.Add(e);
 
         ref Pair pair = ref CollectionsMarshal.GetValueRefOrNullRef(_pairs, (t.ClientId, t.Key));
@@ -444,6 +453,8 @@ public sealed class PartitionMachine<TKey, TCodec>
                 _writer.ResetWrittenCount();
                 KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                     CollectionsMarshal.AsSpan(batch.Events), batch.Log);
+                if (_writer.WrittenCount > MaxEntryBytes) Reject(key, batch, now);
+
                 // El log copia los bytes a sus bloques: el writer se reutiliza en la siguiente clave.
                 if (!Node.Propose(_writer.WrittenMemory, now, send: false))
                 {
@@ -469,6 +480,48 @@ public sealed class PartitionMachine<TKey, TCodec>
         }
 
         Node.Replicate(now);
+    }
+
+    // S1: el entry de la clave pasa de MaxEntryBytes; ninguna trama de par lo llevaria y la particion se atascaria. El lote pasa a un
+    // entry solo de registros (sin estado, eventos ni args; cada llamada fallida con el motivo) que avanza los seqs por el commit normal:
+    // sin hueco, la siguiente llamada del cliente no aparca y una repeticion tras un failover ve el mismo Failed. Sus fallos salen al
+    // aplicarse, como todos. Un input ya publicado Ok se queda asi (un input confirmado puede perderse, como al caer el lider); uno aun
+    // retenido espera su entry y publica Failed. La fuente descarta la activacion, que lleva las mutaciones del lote.
+    void Reject(TKey key, Batch batch, long now)
+    {
+        byte[] reason = Encoding.UTF8.GetBytes($"Grain entry of {_writer.WrittenCount} bytes exceeds {MaxEntryBytes}.");
+        Span<CallRecord> calls = CollectionsMarshal.AsSpan(batch.Calls);
+        for (int i = 0; i < calls.Length; i++)
+        {
+            CallRecord call = calls[i];
+            bool published = !call.Durable && !call.Failed && !AwaitEntry(batch.Tickets[i], in call, key);
+            calls[i] = published
+                ? new CallRecord(call.ClientId, call.Seq, call.ClientAck, false, false, default)
+                : new CallRecord(call.ClientId, call.Seq, call.ClientAck, call.Durable, true, reason);
+        }
+
+        batch.HasState = batch.Serialize = batch.Log = false;
+        batch.State = default;
+        batch.Events.Clear();
+        _writer.ResetWrittenCount();
+        KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, false, default, calls);
+        _stateSource?.Discard(key);
+    }
+
+    // Input grabado Ok cuya publicacion aun retiene el lease: pasa a esperar su entry, como un fallo. false si ya se publico.
+    bool AwaitEntry(long ticket, in CallRecord call, TKey key)
+    {
+        for (int i = 0; i < _held.Count; i++)
+        {
+            (Publication publication, long startTerm) = _held[i];
+            if (publication.Ticket != ticket) continue;
+            _held.RemoveAt(i);
+            _tickets.Add(ticket, new Ticket(call.ClientId, key, call.Seq, call.ClientAck, false, startTerm, TicketPhase.Applying, 0, 0));
+            _awaiting.Add((call.ClientId, key, call.Seq), ticket);
+            return true;
+        }
+
+        return false;
     }
 
     bool _snapshotRequested;
@@ -639,7 +692,8 @@ public sealed class PartitionMachine<TKey, TCodec>
     /// <summary>
     /// Claves cuyo estado comprometido aun no es el ultimo grabado: preparadas sin proponer o con entries propuestos sin aplicar (todo
     /// entry lleva registros de llamada, y cada uno cuenta en su par hasta aplicarse). El resto puede recrear su activacion de
-    /// <see cref="State"/> sin perder nada.
+    /// <see cref="State"/> sin perder nada. Una llamada admitida que aun no se grabo no cuenta: su handler no ha tocado la activacion o
+    /// sigue en curso, y eso lo ve el host (su turno).
     /// </summary>
     public void CollectUnsettled(HashSet<TKey> into)
     {
@@ -651,7 +705,7 @@ public sealed class PartitionMachine<TKey, TCodec>
 
         foreach (var (id, pair) in _pairs)
         {
-            if (pair.Uncommitted > 0 || pair.Executing != 0)
+            if (pair.Uncommitted > 0)
             {
                 into.Add(id.Key);
             }
@@ -900,6 +954,9 @@ public sealed class PartitionMachine<TKey, TCodec>
         public bool Serialize;
         public ReadOnlyMemory<byte> State;
         public readonly List<CallRecord> Calls = new();
+
+        // Ticket de cada llamada de Calls (mismo orden): un lote rechazado (Reject) encuentra los inputs aun retenidos.
+        public readonly List<long> Tickets = new();
         public readonly List<ReadOnlyMemory<byte>> Events = new();
 
         // Unidad Log: llamadas con operacion, reloj y args, sin estado.
@@ -912,6 +969,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             Serialize = false;
             State = default;
             Calls.Clear();
+            Tickets.Clear();
             Events.Clear();
         }
     }

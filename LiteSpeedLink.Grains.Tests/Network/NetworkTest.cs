@@ -235,6 +235,145 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }
     }
 
+    // S1: una clave de mas de GrainsNode.MaxKeyBytes (bytes del codec de clave, prefijo incluido, como la columna de Postgres) se rechaza
+    // antes de la replica; una de 2048 bytes se sirve. Codec de la unidad: 4 bytes de longitud + UTF-8.
+    [LoopbackAliasFact]
+    public async Task AKeyOverTwoKilobytesIsRejected()
+    {
+        const int stringUnit = 2;
+        GrainOperation<string, CounterState>[] operations =
+        [
+            new(0, static (call, _, _) =>
+            {
+                call.State.Shadow = ++call.State.Value;
+                return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+            }, Durable: true),
+        ];
+        var units = new GrainUnit<string, NullableStringCodec, CounterState, CounterCodec>[3];
+        await using var cluster = new NetworkCluster();
+        int adding = 0;
+        cluster.BeforeStart = node =>
+        {
+            units[adding++] = node.AddUnit<string, NullableStringCodec, CounterState, CounterCodec>(stringUnit,
+                new GrainUnitOptions { Partitions = 1, Replicas = 3 }, new PartitionOptions(), operations);
+            return Task.CompletedTask;
+        };
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        _ = units[0].InvokeAsync(new CallRequest<string>(99, "kick", 1, 0, true), operations[0].Handler, default, default).AsTask();
+        Eventually(() => units.Any(u => u.Replica(0) is { IsLeader: true }));
+        int leader = Array.FindIndex(units, u => u.Replica(0) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        await using var link = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(10_000));
+
+        static byte[] Body(int keyBytes)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            GrainWire.WriteRequestPrefix(writer, 7, 1, 0);
+            NullableStringCodec.Write(writer, new string('k', keyBytes - sizeof(int)));
+            BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), 0);
+            writer.Advance(sizeof(int));
+            return writer.WrittenSpan.ToArray();
+        }
+
+        long rejected = cluster.Nodes[leader]!.RejectedCalls;
+        await FluentActions.Awaiting(async () => await link.GrainsPeer.InvokeAsync(cluster.Id, stringUnit, Body(GrainsNode.MaxKeyBytes + 1), limit.Token))
+            .Should().ThrowAsync<InvalidOperationException>();
+        cluster.Nodes[leader]!.RejectedCalls.Should().Be(rejected + 1);
+
+        GrainReply served = GrainWire.ReadResponse(await link.GrainsPeer.InvokeAsync(cluster.Id, stringUnit, Body(GrainsNode.MaxKeyBytes), limit.Token));
+        served.Status.Should().Be(CallStatus.Ok);
+        Decode(served.Result).Should().Be(1);
+    }
+
+    // S5: el cuerpo de Subscribe (clave + cursor) vive lo que la suscripcion; su tope es 64 KB. Un cliente que no aplica el limite (el
+    // generado rechaza antes de enviar) anuncia una trama mayor y el host corta la conexion; un cliente nuevo se suscribe con normalidad.
+    [LoopbackAliasFact]
+    public async Task ASubscribeBodyOver64KbClosesTheConnection()
+    {
+        // Id de LSL de IGrainsPeer.Subscribe (FNV-1a de su firma); el error del cliente generado lo fija abajo.
+        const int subscribeOpId = 1141960434;
+        GrainOperation<long, CounterState>[] operations =
+        [
+            .. Operations,
+            new(6, static (_, _, _) => throw new InvalidOperationException(), Durable: false, Stream: true),
+        ];
+        await using var cluster = new NetworkCluster(operations: operations, publishesEvents: true);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        cluster.Kick(0);
+        Eventually(cluster.AllLed);
+
+        const long key = 5;
+        int partition = cluster.Units[0]!.PartitionOf(key);
+        int leader = Enumerable.Range(0, 3).Single(i => cluster.Units[i]!.Replica(partition) is { IsLeader: true });
+        int port = int.Parse(cluster.Options(leader).Hosts[leader].Address.Split(':')[1]);
+        using var limit = new CancellationTokenSource(ClusterTime.Ms(10_000));
+
+        // El cliente generado aplica el mismo limite y no envia; su error nombra la operacion que usa la trama cruda.
+        await using (var generated = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca)))
+        {
+            await FluentActions.Awaiting(async () => await generated.GrainsPeer.Subscribe(cluster.Id, Unit, new byte[65_537], limit.Token).GetAsyncEnumerator(limit.Token).MoveNextAsync())
+                .Should().ThrowAsync<ArgumentException>().WithMessage($"*operation {subscribeOpId}*");
+        }
+
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Parse(Ip(leader)), port);
+            await using var ssl = new SslStream(tcp.GetStream());
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = Ip(leader),
+                ClientCertificates = [ClientCert],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true
+            });
+
+            // [longitud][corrId][opId][(epoch, unidad, cuerpo de 65 537 bytes)]: el host no llega a leer el cuerpo.
+            var frame = new byte[Framing.FrameHeaderSize + Framing.OpIdSize + sizeof(long) + sizeof(int) + sizeof(int) + 65_537];
+            Framing.WriteLength(frame, frame.Length - Framing.LengthPrefixSize);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(Framing.LengthPrefixSize), 1);
+            Framing.WriteOpId(frame.AsSpan(Framing.FrameHeaderSize), subscribeOpId);
+            try
+            {
+                await ssl.WriteAsync(frame);
+                await ssl.FlushAsync();
+            }
+            catch (IOException)
+            {
+                // El host pudo cortar antes de recibirlo todo.
+            }
+
+            (await ClosedAsync(ssl)).Should().BeTrue("the host drops a connection whose Subscribe body exceeds 64 KB");
+        }
+
+        await using var link = new GrainsPeerLink(Ip(leader), port, ClientCert, TestCertificates.TrustOnly(Ca));
+        await using IAsyncEnumerator<ReadOnlyMemory<byte>> normal = link.GrainsPeer.Subscribe(cluster.Id, Unit, SubscribeBody(key, 6), limit.Token).GetAsyncEnumerator(limit.Token);
+        (await normal.MoveNextAsync()).Should().BeTrue();
+        GrainWire.ReadResponse(normal.Current).Status.Should().Be(CallStatus.Ok);
+
+        // Lee hasta el cierre (fin de flujo o error de E/S); false si la conexion sigue abierta pasado el plazo.
+        static async Task<bool> ClosedAsync(Stream stream)
+        {
+            using var wait = new CancellationTokenSource(ClusterTime.Ms(10_000));
+            var buffer = new byte[4096];
+            try
+            {
+                while (await stream.ReadAsync(buffer, wait.Token) > 0)
+                {
+                }
+
+                return true;
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }
+    }
+
     [LoopbackAliasFact]
     public async Task NetworkSubscriptionResumesAfterLeaderLoss()
     {

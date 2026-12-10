@@ -227,6 +227,24 @@ public class WireTest
         AssertMessageEquals(decoded[0].Message, FullMessage());
     }
 
+    // S1: el mayor entry que Flush deja proponer cabe, solo en su Append (RaftLog.Slice manda al menos uno) y con cabeceras de valores
+    // maximos, en una trama de par: Framing.MaxMessageSize - 64 es PeerSendQueue.MaxFrameBytes (interno), que tira lo que lo pasa.
+    [Fact]
+    public void TheLargestEntryFitsOnePeerFrame()
+    {
+        PartitionMachine<long, LongCodec>.MaxEntryBytes.Should().Be(Framing.MaxMessageSize - 4096);
+
+        RaftMessage append = FullMessage();
+        append.From = append.To = int.MaxValue;
+        append.Term = append.LogTerm = append.Index = append.Commit = append.Round = append.Incarnation = long.MaxValue;
+        append.Entries = [new RaftEntry(long.MaxValue, long.MaxValue, RaftEntryKind.Normal, new byte[PartitionMachine<long, LongCodec>.MaxEntryBytes])];
+        var frame = new ArrayBufferWriter<byte>();
+        RaftWire.WriteBatch(frame, [new RaftEnvelope(int.MaxValue, int.MaxValue, append)]);
+
+        const int maxFrameBytes = Framing.MaxMessageSize - 64;
+        frame.WrittenCount.Should().BeLessThanOrEqualTo(maxFrameBytes);
+    }
+
     // Posicion y tamano viajan solo en los mensajes de snapshot; un Append no paga sus bytes.
     [Theory]
     [InlineData(RaftMessageType.Snapshot)]

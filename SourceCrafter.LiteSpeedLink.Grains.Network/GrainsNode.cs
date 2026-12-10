@@ -44,6 +44,13 @@ public readonly record struct GrainOperation<TKey, TState>(int Id, GrainHandler<
 /// </summary>
 public sealed class GrainsNode : IAsyncDisposable, IPeerSink
 {
+    /// <summary>
+    /// Tope de la clave de una llamada, lectura o suscripcion: los bytes que consume el codec de clave de la unidad (prefijo incluido),
+    /// el mismo tope y la misma cuenta que la clave de PostgresGrainStorage. Por encima el cuerpo se rechaza antes de la replica
+    /// (<see cref="RejectedCalls"/>).
+    /// </summary>
+    public const int MaxKeyBytes = 2048;
+
     readonly GrainsHost _host;
     readonly LslRaftTransport _transport;
     readonly PeerListener _listener;
@@ -743,11 +750,20 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
             return replica.LatestSnapshot;
         }
 
+        // La clave la elige el cliente (entrada no confiable): con mas de MaxKeyBytes el cuerpo se rechaza antes de la replica.
+        static TKey ReadKey(ref ReadOnlySpan<byte> source)
+        {
+            int length = source.Length;
+            TKey key = TCodec.Read(ref source);
+            if (length - source.Length > MaxKeyBytes) throw new InvalidDataException($"Grain key of {length - source.Length} bytes exceeds {MaxKeyBytes}.");
+            return key;
+        }
+
         public ValueTask<byte[]> InvokeAsync(byte[] body)
         {
             ReadOnlySpan<byte> source = body;
             GrainWire.ReadRequestPrefix(ref source, out ulong clientId, out long seq, out long clientAck);
-            TKey key = TCodec.Read(ref source);
+            TKey key = ReadKey(ref source);
             if (source.Length < sizeof(int)) throw new InvalidDataException("Grain call without an operation id.");
 
             int id = BinaryPrimitives.ReadInt32LittleEndian(source);
@@ -771,7 +787,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         public ValueTask<byte[]> ReadAsync(byte[] body)
         {
             ReadOnlySpan<byte> source = body;
-            TKey key = TCodec.Read(ref source);
+            TKey key = ReadKey(ref source);
             if (source.Length < sizeof(int)) throw new InvalidDataException("Grain read without an operation id.");
 
             int id = BinaryPrimitives.ReadInt32LittleEndian(source);
@@ -786,7 +802,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         public IAsyncEnumerable<ReadOnlyMemory<byte>> Subscribe(byte[] body, CancellationToken token)
         {
             ReadOnlySpan<byte> source = body;
-            TKey key = TCodec.Read(ref source);
+            TKey key = ReadKey(ref source);
             if (source.Length < sizeof(int)) throw new InvalidDataException("Grain subscription without an operation id.");
             int id = BinaryPrimitives.ReadInt32LittleEndian(source);
             source = source[sizeof(int)..];

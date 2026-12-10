@@ -21,7 +21,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Network;
 /// <item><see cref="Read"/>: lectura <c>[ReadOnly]</c> de una unidad replicada, cuerpo <c>[clave][id de op, 4 bytes LE][argumentos]</c> (sin
 /// prefijo de sesion) y respuesta de <see cref="Cluster.GrainWire"/>. Una op que no es de lectura responde Failed y no se ejecuta.</item>
 /// <item><see cref="Subscribe"/>: suscripcion a una operacion stream; el primer elemento es una respuesta de admision de
-/// <see cref="Cluster.GrainWire"/> y los siguientes son eventos o elementos terminales. La cancelacion libera la suscripcion.</item>
+/// <see cref="Cluster.GrainWire"/> y los siguientes son eventos o elementos terminales. La cancelacion libera la suscripcion. Su cuerpo
+/// (clave y cursor) vive lo que la suscripcion: hasta 64 KB.</item>
 /// </list>
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -36,7 +37,7 @@ public interface IGrainsPeer : IServiceUnit
     [MaxMessageSize(Framing.MaxMessageSize)]
     ValueTask<byte[]> Read(long epoch, int unit, byte[] body);
 
-    [MaxMessageSize(Framing.MaxMessageSize), Stream(Batch = 0)]
+    [MaxMessageSize(64 * 1024), Stream(Batch = 0)]
     IAsyncEnumerable<ReadOnlyMemory<byte>> Subscribe(long epoch, int unit, byte[] body, CancellationToken token);
 }
 

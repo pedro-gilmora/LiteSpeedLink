@@ -515,6 +515,37 @@ public class PartitionReplicaTest
         Decode(read.Result).Should().Be(1);
     }
 
+    // S1: una llamada cuyo estado no cabe en un entry falla sin parar la particion (otra clave compromete mientras tanto); su activacion se
+    // descarta y la siguiente llamada de la clave parte del estado comprometido, sin el incremento de la rechazada.
+    [Fact]
+    public async Task ADiscardedKeyRestartsFromCommittedState()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (_, first) = await cluster.InvokeOnLeaderAsync(1, 10, 1, durable: true, Increment);
+        Decode(first.Result).Should().Be(1);
+
+        GrainHandler<long, CounterState> oversized = (call, args, token) =>
+        {
+            call.State.Shadow = ++call.State.Value;
+            call.State.Padding = PartitionMachine<long, LongCodec>.MaxEntryBytes;
+            return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+        };
+
+        Task<(int, GrainReply)> failing = cluster.InvokeOnLeaderAsync(1, 10, 2, durable: true, oversized);
+        Task<(int, GrainReply)> other = cluster.InvokeOnLeaderAsync(2, 11, 1, durable: true, Increment);
+        var (_, failed) = await failing;
+        failed.Status.Should().Be(CallStatus.Failed);
+        Encoding.UTF8.GetString(failed.Result.Span).Should().Contain("exceeds");
+        var (_, committed) = await other;
+        committed.Status.Should().Be(CallStatus.Ok);
+        Decode(committed.Result).Should().Be(1);
+
+        var (_, next) = await cluster.InvokeOnLeaderAsync(1, 10, 3, durable: true, ReadValue);
+        next.Status.Should().Be(CallStatus.Ok);
+        Decode(next.Result).Should().Be(1);
+        cluster.Faults.Should().Be(0);
+    }
+
     [Fact]
     public async Task FollowerAnswersNotLeaderWithHint()
     {

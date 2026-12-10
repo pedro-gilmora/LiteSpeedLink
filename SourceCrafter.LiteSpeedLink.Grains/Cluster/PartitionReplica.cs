@@ -21,8 +21,8 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// <item>Turno por clave: FIFO de admisiones Execute (directas y liberadas), un handler a la vez. El siguiente de una clave solo
 /// arranca tras el Flush que serializo la llamada anterior: Serialize nunca coincide con un handler de esa clave.</item>
 /// <item>Activaciones: se crean de los bytes comprometidos (o <c>Create()</c>) y se descartan al cambiar
-/// <see cref="PartitionMachine{TKey, TCodec}.ActivationEpoch"/> o tras <see cref="PartitionOptions.ActivationIdleMs"/> sin llamadas y
-/// sin nada por comprometer.</item>
+/// <see cref="PartitionMachine{TKey, TCodec}.ActivationEpoch"/>, tras <see cref="PartitionOptions.ActivationIdleMs"/> sin llamadas y
+/// sin nada por comprometer, o cuando Flush rechaza el lote de su clave (<see cref="IStagedStateSource{TKey}.Discard"/>).</item>
 /// <item>Una excepcion en el executor es fatal: <see cref="Faulted"/> salta una vez, lo pendiente responde Electing y la replica
 /// queda inutil (el host la reconstruye como learner).</item>
 /// </list>
@@ -47,6 +47,10 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // Activaciones vivas: hasta el cambio de epoch o hasta ActivationIdleMs sin llamadas y sin nada por comprometer (EvictIdle).
     readonly Dictionary<TKey, Activation> _activations = new();
     readonly HashSet<TKey> _unsettled = new();
+
+    // Claves cuyo lote rechazo Flush (Discard): su activacion lleva mutaciones que no se comprometen. Sus turnos esperan a que nada de la
+    // clave quede sin aplicar ni en curso; entonces se tira la activacion y el siguiente parte de lo comprometido (SettleDiscarded).
+    readonly HashSet<TKey> _discard = new();
     readonly long _activationIdleMs;
 
     // Siguiente barrido de activaciones inactivas (long.MaxValue = ninguna viva); entra en el plazo armado.
@@ -583,6 +587,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
         return _machine.State.TryGetState(key, out ReadOnlyMemory<byte> committed) ? committed : Write(TStateCodec.Create());
     }
+
+    // Llamado por Flush en el executor: ver _discard.
+    void IStagedStateSource<TKey>.Discard(TKey key) => _discard.Add(key);
 
     ReadOnlyMemory<byte> Write(TState state)
     {
@@ -1130,9 +1137,14 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     // Tras el Flush y el drenaje del lote: arranca la cabeza de cada clave sin handler en curso y ya serializada.
     void StartReady()
     {
+        if (_discard.Count > 0)
+        {
+            SettleDiscarded();
+        }
+
         foreach (TKey key in _startable)
         {
-            if (!_turns.TryGetValue(key, out Turn? turn) || turn.Running || turn.Dirty)
+            if (!_turns.TryGetValue(key, out Turn? turn) || turn.Running || turn.Dirty || _discard.Contains(key))
             {
                 continue;
             }
@@ -1158,6 +1170,28 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         }
 
         _startable.Clear();
+    }
+
+    // Claves descartadas ya asentadas (nada sin aplicar ni handler en curso): fuera la activacion, y su turno arranca de lo comprometido.
+    void SettleDiscarded()
+    {
+        _unsettled.Clear();
+        _machine.CollectUnsettled(_unsettled);
+        _discard.RemoveWhere(Settled);
+        _unsettled.Clear();
+        _activationCount = _activations.Count;
+    }
+
+    bool Settled(TKey key)
+    {
+        if (_unsettled.Contains(key) || (_turns.TryGetValue(key, out Turn? turn) && turn.Running))
+        {
+            return false;
+        }
+
+        _activations.Remove(key);
+        _startable.Add(key);
+        return true;
     }
 
     void Start(TKey key, Pending pending)
@@ -1193,6 +1227,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _epoch = epoch;
         _activations.Clear();
         _activationCount = 0;
+        _discard.Clear();
         foreach (var (key, turn) in _turns)
         {
             turn.Dirty = false;

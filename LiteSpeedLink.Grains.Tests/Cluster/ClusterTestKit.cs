@@ -54,6 +54,9 @@ public sealed class CounterState
     public long Value;
     public long Shadow;
     public long LastWritten;
+
+    // Bytes a cero tras Value y Shadow (Read los ignora): un estado que no cabe en un entry (PartitionMachine.MaxEntryBytes).
+    public int Padding;
 }
 
 public readonly struct CounterCodec : IStateCodec<CounterState>
@@ -100,6 +103,11 @@ public readonly struct CounterCodec : IStateCodec<CounterState>
         BinaryPrimitives.WriteInt64LittleEndian(span, value);
         BinaryPrimitives.WriteInt64LittleEndian(span[8..], shadow);
         writer.Advance(16);
+        if (state.Padding > 0)
+        {
+            writer.GetSpan(state.Padding)[..state.Padding].Clear();
+            writer.Advance(state.Padding);
+        }
     }
 
     public static CounterState Read(ReadOnlySpan<byte> data)

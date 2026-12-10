@@ -10,9 +10,18 @@ namespace SourceCrafter.LiteSpeedLink.Replication;
 /// de Advance.</item>
 /// <item>Fallos: si Serialize lanza, Flush deja la maquina consistente y propaga la excepcion, que es fatal para la replica (se
 /// descarta y se reconstruye como learner).</item>
+/// <item>Entry de mas de <c>PartitionMachine.MaxEntryBytes</c>: Flush no propaga nada; el lote de la clave falla (sus llamadas se
+/// comprometen como fallidas, sin estado ni eventos) y la fuente recibe <see cref="Discard"/>.</item>
 /// </list>
 /// </summary>
 public interface IStagedStateSource<TKey>
 {
     ReadOnlyMemory<byte> Serialize(TKey key);
+
+    /// <summary>
+    /// El estado vivo de la clave ya no es el que se compromete (lleva mutaciones de un lote rechazado). Descartar su activacion en
+    /// cuanto nada de la clave quede sin comprometer (<see cref="PartitionMachine{TKey, TCodec}.CollectUnsettled"/>), y retener hasta
+    /// entonces sus siguientes turnos: la siguiente llamada parte del estado comprometido. Se llama dentro de Flush.
+    /// </summary>
+    void Discard(TKey key);
 }

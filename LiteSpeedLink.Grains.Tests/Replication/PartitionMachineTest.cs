@@ -759,6 +759,67 @@ public class PartitionMachineTest
             Calls++;
             return new byte[] { (byte)key, Next++ };
         }
+
+        public void Discard(long key) => throw new InvalidOperationException("No entry of these tests exceeds MaxEntryBytes.");
+    }
+
+    // La clave big serializa bigBytes; las demas, 8 bytes.
+    sealed class SizedSource(long big, int bigBytes) : IStagedStateSource<long>
+    {
+        public readonly List<long> Discarded = new();
+
+        public ReadOnlyMemory<byte> Serialize(long key) => new byte[key == big ? bigBytes : 8];
+
+        public void Discard(long key) => Discarded.Add(key);
+    }
+
+    // S1: un entry mayor que una trama de par atascaba la particion (RaftLog.Slice siempre manda al menos uno). Solo falla el lote de su
+    // clave: un entry de solo registros fallidos (sin estado, eventos ni args) hace avanzar sus seqs por el commit normal.
+    [Fact]
+    public void AnEntryOverTheLimitFailsOnlyItsBatch()
+    {
+        const long a = 1, b = 2;
+        var source = new SizedSource(a, PartitionMachine<long, LongCodec>.MaxEntryBytes + 1);
+        var c = new PartitionTestCluster(source: source);
+        int l = c.WaitForReadyLeader();
+        var node = c[l].Node;
+        var input = c.Admit(l, 1, a, 1);
+        var durable = c.Admit(l, 2, a, 1, durable: true);
+        var other = c.Admit(l, 1, b, 1, durable: true);
+        c[l].Record(input.Ticket, default, false, c.Now(l), new ReadOnlyMemory<byte>[] { new byte[] { 7 } }).Should().BeTrue();
+        c[l].Record(durable.Ticket, default, false, c.Now(l)).Should().BeTrue();
+        c[l].Record(other.Ticket, default, false, c.Now(l)).Should().BeTrue();
+        long before = node.Log.LastIndex;
+        c[l].Flush(c.Now(l));
+
+        // El log crece en el entry de B y el de solo registros de A, que no lleva estado.
+        var entries = new List<RaftEntry>();
+        node.Log.Slice(before + 1, (int)(node.Log.LastIndex - before), entries);
+        entries.Should().HaveCount(2);
+        KeyEntry<long> rejected = KeyEntryCodec<long, LongCodec>.Read(entries[0].Data);
+        rejected.Key.Should().Be(a);
+        rejected.HasState.Should().BeFalse();
+        rejected.Events.IsEmpty.Should().BeTrue();
+        rejected.Calls.ToArray().Should().HaveCount(2).And.OnlyContain(call => call.Failed);
+        KeyEntryCodec<long, LongCodec>.Read(entries[1].Data).Key.Should().Be(b);
+        source.Discarded.Should().Equal(a);
+
+        c.Drain(l);
+        foreach (long ticket in new[] { input.Ticket, durable.Ticket })
+        {
+            Publication failed = c.PublicationsOf(l, ticket).Should().ContainSingle().Subject;
+            failed.Status.Should().Be(CallStatus.Failed);
+            System.Text.Encoding.UTF8.GetString(failed.Result.Span).Should().Contain("exceeds");
+        }
+
+        c.PublicationsOf(l, other.Ticket).Should().ContainSingle().Which.Status.Should().Be(CallStatus.Ok);
+        c[l].State.TryGetState(a, out _).Should().BeFalse();
+        c[l].State.TryGetState(b, out var stateB).Should().BeTrue();
+        stateB.Length.Should().Be(8);
+
+        // La siguiente llamada de A, con el ack del cliente tras su Failed, se admite sin aparcar.
+        c.Admit(l, 1, a, 2, ack: 1).Kind.Should().Be(AdmissionKind.Execute);
+        c[l].NextDeadline.Should().Be(long.MaxValue, "nothing is parked");
     }
 
     [Fact]
