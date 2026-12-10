@@ -66,6 +66,40 @@ public class StreamCancellationTest
         }
     }
 
+    /// <summary>
+    /// MEM-1: una conexion que cae con un stream abierto lo cancela. Sin cliente ya no llega la trama de cancelacion; antes el productor
+    /// esperaba para siempre y la conexion no terminaba de cerrarse (su hueco, su presupuesto y el propio handler seguian retenidos).
+    /// </summary>
+    [Fact]
+    public async Task ADroppedConnectionCancelsItsOpenStreams()
+    {
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async IAsyncEnumerable<int> Produce([EnumeratorCancellation] CancellationToken token = default)
+        {
+            yield return 1;
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { if (token.IsCancellationRequested) cancelled.TrySetResult(); }
+        }
+
+        var input = new System.IO.Pipelines.Pipe();
+        var output = new System.IO.Pipelines.Pipe();
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer,
+            new DelegateRequestHandler((op, ctx, _) => ctx.EnumerateAsync<int, Unbatched>(Produce())), default);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1, 1, ReadOnlySpan<byte>.Empty));
+        using var within = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var first = await output.Reader.ReadAsync(within.Token);
+        first.Buffer.IsEmpty.Should().BeFalse("the stream sent its first item");
+        output.Reader.AdvanceTo(first.Buffer.End);
+
+        // El cliente cae: la entrada se completa sin trama de cancelacion.
+        await input.Writer.CompleteAsync();
+
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     /// <summary>Salir del <c>await foreach</c> avisa al host: el productor infinito se cancela y la conexion sigue sana.</summary>
     [Theory]
     [InlineData(false, false)]

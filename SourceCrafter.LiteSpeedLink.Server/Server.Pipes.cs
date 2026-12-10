@@ -269,6 +269,8 @@ public static partial class Server
                 slots.Release();
             }
 
+            // El cliente ya no puede cancelar sus streams: se cancelan antes de esperar a sus handlers (MEM-1).
+            responses.CancelStreams();
             await inflight.DrainAsync().ConfigureAwait(false);
             // Respuestas en cola o con el flush diferido aun pendiente: salen antes de completar el writer.
             await responses.FlushHeldAsync().ConfigureAwait(false);
@@ -502,6 +504,31 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
     {
         if (_spareStreams is not { } spare) return;
         while (spare.TryPop(out var cts)) cts.Dispose();
+    }
+
+    /// <summary>
+    /// Conexion cerrada: el cliente ya no puede cancelar sus streams, asi que se cancelan todos antes de esperar a sus handlers. En linea:
+    /// el lector ya salio, nada que liberar a tiempo.
+    /// </summary>
+    internal void CancelStreams()
+    {
+        if (_streams is not { } streams) return;
+
+        CancellationTokenSource[] open;
+        lock (streams)
+        {
+            if (streams.Count == 0) return;
+            open = [.. streams.Values];
+            streams.Clear();
+        }
+
+        // Fuera del diccionario: EndStream no los encuentra y quien los cancela los libera, como CancelStream.
+        foreach (var cts in open)
+        {
+            try { cts.Cancel(); }
+            catch { }
+            finally { cts.Dispose(); }
+        }
     }
 
     internal void CancelStream(int correlationId)
