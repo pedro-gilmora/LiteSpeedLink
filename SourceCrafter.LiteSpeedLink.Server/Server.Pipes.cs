@@ -113,7 +113,8 @@ public static partial class Server
         long frameStart = 0;
         // Cuerpo de una trama a medias que se copia a su buffer segun llega: el transporte no retiene el mensaje (sin doble buffer ni dependencia
         // de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N). Solo si llega una.
-        BodyFill? fill = null;
+        // Struct en un local de la maquina de estados (sin objeto por conexion): sus metodos la modifican en sitio.
+        BodyFill fill = default;
         bool filling = false;
         int fillCorrelation = 0;
         long fillOp = 0;
@@ -162,7 +163,7 @@ public static partial class Server
 
                 if (filling)
                 {
-                    if (fill!.Append(ref buffer))
+                    if (fill.Append(ref buffer))
                     {
                         // Desde aqui el buffer lo posee Dispatch: filling se baja antes para que el finally no lo devuelva otra vez.
                         filling = false;
@@ -211,16 +212,16 @@ public static partial class Server
                     // Si tuvo que esperar hueco o presupuesto (handlers de esta conexion o, en QUIC, de otros streams), su plazo cuenta desde ahora.
                     if (await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false)) frameStart = 0;
 
-                    (fill ??= new()).Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
+                    fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
                     filling = true;
                     buffer = buffer.Slice(buffer.End);
                 }
 
                 await responses.FlushHeldAsync().ConfigureAwait(false);
 
-                long partialFrame = filling ? fill!.Length - fill.Filled : buffer.Length;
+                long partialFrame = filling ? fill.Length - fill.Filled : buffer.Length;
                 // El ritmo minimo se mide sobre lo recibido de la trama, no sobre su longitud anunciada.
-                long received = filling ? fill!.Filled : buffer.Length;
+                long received = filling ? fill.Filled : buffer.Length;
 
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 idle?.Touch(partialFrame != 0);
@@ -264,7 +265,7 @@ public static partial class Server
             // Trama a medias al cerrar: su cuerpo, hueco y presupuesto nunca llegaron a un handler.
             if (filling)
             {
-                fill!.Return();
+                fill.Return();
                 budget.Release(fill.Length);
                 slots.Release();
             }

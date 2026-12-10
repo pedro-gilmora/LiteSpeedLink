@@ -7,7 +7,7 @@ namespace SourceCrafter.LiteSpeedLink;
 /// el tamano anunciado: crecer segun llega (x8) costaba +20 % en un cuerpo de 1 MB por las copias, y el plazo ya cuenta solo lo recibido
 /// (un emisor lento se corta tras la gracia) y ByteBudget acota lo reservado por conexion.
 /// </summary>
-internal sealed class BodyFill
+internal struct BodyFill
 {
     /// <summary>Longitud del cuerpo anunciada en la cabecera.</summary>
     public int Length { get; private set; }
@@ -15,8 +15,8 @@ internal sealed class BodyFill
     /// <summary>Bytes del cuerpo recibidos hasta ahora (los primeros de <see cref="Buffer"/>).</summary>
     public int Filled { get; private set; }
 
-    /// <summary>Buffer alquilado; al completarse pasa al llamador, que lo devuelve al pool.</summary>
-    public byte[] Buffer { get; private set; } = [];
+    /// <summary>Buffer alquilado (tras <see cref="Start"/>); al completarse pasa al llamador, que lo devuelve al pool.</summary>
+    public byte[] Buffer { get; private set; }
 
     /// <summary><paramref name="available"/> son los bytes del cuerpo ya presentes en el pipe.</summary>
     public void Start(int announced, ReadOnlySequence<byte> available)
