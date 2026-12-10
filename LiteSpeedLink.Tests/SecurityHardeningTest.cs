@@ -524,6 +524,88 @@ public class SecurityHardeningTest
         (await third.GetAsync<int, int>(0, 3, Within())).Should().Be(3);
     }
 
+    /// <summary>
+    /// S2: presupuesto de bytes y huecos por conexion QUIC, no por stream (antes ~1 GB por conexion: 256 streams x 4 MB, y los dedicados sin
+    /// limite). Dos cuerpos de 3 MB por dos streams multiplexados de la misma conexion: el segundo no llega a su handler mientras el primero
+    /// ocupa el presupuesto de 4 MB.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.RequiresPreviewFeatures]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public Task QuicMuxStreamsShareOneConnectionBudget() => TwoUploadsShareTheConnectionBudget(SourceCrafter.LiteSpeedLink.Client.QuicConnection.DefaultUnaryStreams);
+
+    /// <summary>S2: un stream dedicado (<c>[DedicatedStream]</c>, un stream por llamada) reserva del mismo presupuesto al recibir su FIN.</summary>
+    [Fact]
+    [System.Runtime.Versioning.RequiresPreviewFeatures]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public Task ADedicatedStreamWaitsForTheConnectionBudget() => TwoUploadsShareTheConnectionBudget(unaryStreams: 0);
+
+    [System.Runtime.Versioning.RequiresPreviewFeatures]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static async Task TwoUploadsShareTheConnectionBudget(int unaryStreams)
+    {
+        if (!QuicListener.IsSupported) return;
+
+        var cert = Constants.GetDevCert();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        await using var server = await Server.StartQuicServerAsync(0, async (op, ctx, _) =>
+        {
+            Interlocked.Increment(ref started);
+            await gate.Task;
+            return await ctx.ReturnRawAsync(BitConverter.GetBytes(ctx.Body.Length));
+        }, () => { }, cert);
+        await using var client = new DnsEndPoint("localhost", server.LocalEndPoint.Port).AsQuicConnection(cert, unaryStreams: unaryStreams);
+
+        var upload = new byte[3 * 1024 * 1024];
+        // El pool reparte por turno: dos llamadas seguidas van por dos streams multiplexados distintos (con 0, cada una por su stream).
+        var first = Upload();
+        var second = Upload();
+
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); Volatile.Read(ref started) == 0 && waited.Elapsed < TimeSpan.FromSeconds(10);)
+            await Task.Delay(10);
+
+        await Task.Delay(500);
+        Volatile.Read(ref started).Should().Be(1, "the second 3 MB body does not fit in what the first leaves of the 4 MB connection budget");
+
+        gate.SetResult();
+        (await first).Should().Be(upload.Length);
+        (await second).Should().Be(upload.Length);
+        Volatile.Read(ref started).Should().Be(2);
+
+        Task<int> Upload() => client.GetRawAsync(0, upload, static (writer, body) => writer.Write(body),
+            static (ReadOnlySpan<byte> raw) => BinaryPrimitives.ReadInt32LittleEndian(raw), Within(20_000)).AsTask();
+    }
+
+    /// <summary>
+    /// S2: con un presupuesto compartido muchos lectores reservan a la vez. 4 streams multiplexados x 64 ecos de 256 KB, 10 rondas: ninguna
+    /// espera se pierde ni un stream se corta por plazo mientras espera su turno.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.RequiresPreviewFeatures]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task ManyMuxStreamsShareTheBudgetWithoutStalling()
+    {
+        if (!QuicListener.IsSupported) return;
+
+        var cert = Constants.GetDevCert();
+        await using var server = await Server.StartQuicServerAsync(0, (op, ctx, _) => ctx.ReturnRawAsync(ctx.Body), () => { }, cert);
+        await using var client = new DnsEndPoint("localhost", server.LocalEndPoint.Port).AsQuicConnection(cert, unaryStreams: 4);
+
+        var payload = new byte[256 * 1024];
+        Random.Shared.NextBytes(payload);
+        var deadline = Within(30_000);
+
+        for (int round = 0; round < 10; round++)
+        {
+            var echoes = Enumerable.Range(0, 4 * 64)
+                .Select(_ => client.GetRawAsync(0, payload, static (writer, body) => writer.Write(body), (ReadOnlySpan<byte> raw) => raw.SequenceEqual(payload), deadline).AsTask())
+                .ToArray();
+
+            (await Task.WhenAll(echoes)).Should().OnlyContain(echoed => echoed);
+        }
+    }
+
     /// <summary>Revision del diff: goteando bytes por debajo del plazo sin bytes, la trama a medias se corta por ritmo minimo (plazo total).</summary>
     [Fact]
     public async Task ATrickledFrameIsClosedByTheMinimumDataRate()

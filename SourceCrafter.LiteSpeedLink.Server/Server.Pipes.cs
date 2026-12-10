@@ -91,10 +91,27 @@ public static partial class Server
         int maxBufferedBytes = MaxBufferedBytesPerConnection, int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs)
         where THandler : struct, IRequestHandler
     {
-        var inflight = new Inflight();
-        var responses = new ResponseChannel(writer, inflight: inflight);
         using var slots = new SemaphoreSlim(maxInFlight);
         var budget = new ByteBudget(maxBufferedBytes);
+
+        try
+        {
+            await ServePipeAsync(reader, writer, handlers, token, budget, slots, partialFrameTimeoutMs, minDataRate, dataRateGraceMs, maxMessageSize, idleTimeoutMs).ConfigureAwait(false);
+        }
+        finally
+        {
+            budget.Dispose();
+        }
+    }
+
+    /// <summary>Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten los de la conexion); no los libera.</summary>
+    internal static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, ByteBudget budget, SemaphoreSlim slots,
+        int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
+        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs)
+        where THandler : struct, IRequestHandler
+    {
+        var inflight = new Inflight();
+        var responses = new ResponseChannel(writer, inflight: inflight);
         using var idle = idleTimeoutMs > 0 ? new IdleWatch(reader, inflight, idleTimeoutMs) : null;
         // Uno por conexion y solo si llega una trama a medias: rearmar el temporizador no asigna.
         CancellationTokenSource? partial = null;
@@ -262,7 +279,6 @@ public static partial class Server
             // Respuestas en cola o con el flush diferido aun pendiente: salen antes de completar el writer.
             await responses.FlushHeldAsync().ConfigureAwait(false);
             responses.DisposeStreams();
-            budget.Dispose();
 
             await reader.CompleteAsync().ConfigureAwait(false);
             await writer.CompleteAsync().ConfigureAwait(false);
@@ -325,7 +341,8 @@ public static partial class Server
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim? slots, CancellationToken token)
+    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim slots, ByteBudget budget, int budgeted,
+        CancellationToken token)
         where THandler : struct, IRequestHandler
     {
         try
@@ -346,7 +363,9 @@ public static partial class Server
         {
             ctx.Return();
             ArrayPool<byte>.Shared.Return(body);
-            slots?.Release();
+            // Presupuesto antes que el hueco, como RequestContext.Release.
+            budget.Release(budgeted);
+            slots.Release();
         }
     }
 }

@@ -37,6 +37,40 @@ public static partial class Server
     public const int MaxQuicStreamsPerConnection = 256;
 
     /// <summary>
+    /// Streams dedicados de una conexion QUIC que reciben su cuerpo a la vez: lo retienen entero hasta el FIN antes de reservarlo del presupuesto
+    /// de la conexion, asi que acotan esa memoria (4 x limite de la operacion). Los demas esperan sin leerse: QUIC frena al cliente.
+    /// </summary>
+    public const int MaxReceivingDedicatedStreams = 4;
+
+    /// <summary>
+    /// Limites de una conexion QUIC compartidos por todos sus streams, multiplexados o dedicados: el presupuesto de bytes y los huecos de una
+    /// conexion TCP (antes uno por stream: ~1 GB por conexion) y los dedicados que reciben. Se liberan al terminar la aceptacion y el ultimo stream.
+    /// </summary>
+    private sealed class QuicLimits
+    {
+        public readonly ByteBudget Budget = new(MaxBufferedBytesPerConnection);
+        public readonly SemaphoreSlim Slots = new(MaxInFlightPerConnection);
+        public readonly SemaphoreSlim Receiving = new(MaxReceivingDedicatedStreams);
+        // La aceptacion de streams cuenta como uno.
+        private int _users = 1;
+
+        public QuicLimits Enter()
+        {
+            Interlocked.Increment(ref _users);
+            return this;
+        }
+
+        public void Exit()
+        {
+            if (Interlocked.Decrement(ref _users) != 0) return;
+
+            Budget.Dispose();
+            Slots.Dispose();
+            Receiving.Dispose();
+        }
+    }
+
+    /// <summary>
     /// Plazos de lectura de un stream QUIC, los mismos que una trama a medias en TCP: sin bytes nuevos <see cref="PartialFrameTimeoutMs"/> y,
     /// en total, gracia + bytes recibidos / ritmo minimo. Un stream abierto que no envia nada ya no retiene uno de sus 256 huecos.
     /// </summary>
@@ -144,13 +178,15 @@ public static partial class Server
             System.Net.IPAddress? address,
             CancellationToken token)
         {
+            var limits = new QuicLimits();
+
             try
             {
                 await using (connection)
                 {
                     try
                     {
-                    DO: _ = HandleStreamAsync(await connection.AcceptInboundStreamAsync(token).ConfigureAwait(false), handlers, deadline, token); goto DO;
+                    DO: _ = HandleStreamAsync(await connection.AcceptInboundStreamAsync(token).ConfigureAwait(false), handlers, deadline, limits.Enter(), token); goto DO;
                     }
                     catch
                     {
@@ -164,6 +200,7 @@ public static partial class Server
             }
             finally
             {
+                limits.Exit();
                 addresses.Exit(address);
                 connections.Release();
             }
@@ -173,33 +210,42 @@ public static partial class Server
             QuicStream stream,
             THandler handlers,
             StreamDeadline deadline,
+            QuicLimits limits,
             CancellationToken token)
         {
-            await using (stream)
+            try
             {
-                try
+                await using (stream)
                 {
-                    long started = Stopwatch.GetTimestamp();
-                    var reader = PipeReader.Create(stream);
-                    // Los 8 primeros bytes tambien tienen plazo: un stream abierto que no envia nada no retiene su hueco.
-                    var head = await ReadWithinAsync(reader, Framing.OpIdSize, deadline, started, 0, token).ConfigureAwait(false);
-                    if (head.Buffer.Length >= Framing.OpIdSize && Framing.ReadOpId(head.Buffer) == MuxMarker)
+                    try
                     {
-                        reader.AdvanceTo(head.Buffer.GetPosition(Framing.OpIdSize));
-                        // Multiplexado: como una conexion TCP (ocioso sin plazo; trama a medias con plazo y ritmo minimo).
-                        await ServePipeAsync(reader, PipeWriter.Create(stream), handlers, token,
-                            partialFrameTimeoutMs: deadline.TimeoutMs, minDataRate: deadline.MinDataRate, dataRateGraceMs: deadline.GraceMs).ConfigureAwait(false);
+                        long started = Stopwatch.GetTimestamp();
+                        var reader = PipeReader.Create(stream);
+                        // Los 8 primeros bytes tambien tienen plazo: un stream abierto que no envia nada no retiene su hueco.
+                        var head = await ReadWithinAsync(reader, Framing.OpIdSize, deadline, started, 0, token).ConfigureAwait(false);
+                        if (head.Buffer.Length >= Framing.OpIdSize && Framing.ReadOpId(head.Buffer) == MuxMarker)
+                        {
+                            reader.AdvanceTo(head.Buffer.GetPosition(Framing.OpIdSize));
+                            // Multiplexado: como una conexion TCP (ocioso sin plazo; trama a medias con plazo y ritmo minimo), con los limites de la conexion.
+                            await ServePipeAsync(reader, PipeWriter.Create(stream), handlers, token, limits.Budget, limits.Slots,
+                                partialFrameTimeoutMs: deadline.TimeoutMs, minDataRate: deadline.MinDataRate, dataRateGraceMs: deadline.GraceMs).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            reader.AdvanceTo(head.Buffer.Start);
+                            await ServeQuicStreamAsync(reader, PipeWriter.Create(stream), handlers, deadline, started, limits, token).ConfigureAwait(false);
+                        }
                     }
-                    else
+                    // Al salir, await using aborta el stream: el cliente ve el corte.
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or QuicException or InvalidDataException or TimeoutException)
                     {
-                        reader.AdvanceTo(head.Buffer.Start);
-                        await ServeQuicStreamAsync(reader, PipeWriter.Create(stream), handlers, deadline, started, token).ConfigureAwait(false);
                     }
                 }
-                // Al salir, await using aborta el stream: el cliente ve el corte.
-                catch (Exception ex) when (ex is OperationCanceledException or IOException or QuicException or InvalidDataException or TimeoutException)
-                {
-                }
+            }
+            finally
+            {
+                // Sus handlers ya terminaron (vaciado o DispatchAsync esperado): no vuelven a tocar los limites.
+                limits.Exit();
             }
         }
     }
@@ -258,37 +304,64 @@ public static partial class Server
     /// Un stream QUIC es un RPC: la peticion <c>[opId][cuerpo]</c> la delimita el FIN y el propio
     /// stream empareja las respuestas <c>[len][estado][cuerpo]</c>, asi que no hace falta corrId.
     /// </summary>
-    private static async Task ServeQuicStreamAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, StreamDeadline deadline, long started, CancellationToken token)
+    private static async Task ServeQuicStreamAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, StreamDeadline deadline, long started,
+        QuicLimits limits, CancellationToken token)
         where THandler : struct, IRequestHandler
     {
         try
         {
-            ReadResult result;
-            long received = 0;
+            byte[] body;
+            long op;
+            int length;
 
-            while (!(result = await ReadWithinAsync(reader, 0, deadline, started, received, token).ConfigureAwait(false)).IsCompleted)
+            // Pocos dedicados reciben a la vez (el cuerpo se retiene hasta el FIN). Uno que espera no se lee, asi que su plazo cuenta desde que
+            // se lee: no se corta por no enviar mientras no se le deja.
+            if (!limits.Receiving.Wait(0))
             {
-                received = result.Buffer.Length;
-
-                // Limite de la operacion en cuanto se conoce (primeros 8 bytes): no se retiene un cuerpo mayor hasta el FIN.
-                if (received >= Framing.OpIdSize)
-                    CheckSize(handlers, Framing.ReadOpId(result.Buffer), (int)Math.Min(received - Framing.OpIdSize, int.MaxValue));
-
-                reader.AdvanceTo(result.Buffer.Start, result.Buffer.End);
+                await limits.Receiving.WaitAsync(token).ConfigureAwait(false);
+                started = Stopwatch.GetTimestamp();
             }
 
-            var request = result.Buffer;
+            try
+            {
+                ReadResult result;
+                long received = 0;
 
-            if (request.Length is < Framing.OpIdSize or > Framing.MaxFrameSize) throw new InvalidDataException($"Invalid request length: {request.Length}.");
+                while (!(result = await ReadWithinAsync(reader, 0, deadline, started, received, token).ConfigureAwait(false)).IsCompleted)
+                {
+                    received = result.Buffer.Length;
 
-            long op = Framing.ReadOpId(request);
-            int length = (int)request.Length - Framing.OpIdSize;
-            CheckSize(handlers, op, length);
-            byte[] body = ArrayPool<byte>.Shared.Rent(length);
-            request.Slice(Framing.OpIdSize).CopyTo(body);
-            reader.AdvanceTo(request.End);
+                    // Limite de la operacion en cuanto se conoce (primeros 8 bytes): no se retiene un cuerpo mayor hasta el FIN.
+                    if (received >= Framing.OpIdSize)
+                        CheckSize(handlers, Framing.ReadOpId(result.Buffer), (int)Math.Min(received - Framing.OpIdSize, int.MaxValue));
 
-            await DispatchAsync(handlers, op, RequestContext.Rent(0, body.AsMemory(0, length), new ResponseChannel(writer, correlated: false), token), body, null, token).ConfigureAwait(false);
+                    reader.AdvanceTo(result.Buffer.Start, result.Buffer.End);
+                }
+
+                var request = result.Buffer;
+
+                if (request.Length is < Framing.OpIdSize or > Framing.MaxFrameSize) throw new InvalidDataException($"Invalid request length: {request.Length}.");
+
+                op = Framing.ReadOpId(request);
+                length = (int)request.Length - Framing.OpIdSize;
+                CheckSize(handlers, op, length);
+
+                // Hueco y presupuesto de la conexion en el orden de AdmitAsync: sin espera circular con los streams multiplexados.
+                await limits.Slots.WaitAsync(token).ConfigureAwait(false);
+                try { await limits.Budget.EnterAsync(length, token).ConfigureAwait(false); }
+                catch { limits.Slots.Release(); throw; }
+
+                body = ArrayPool<byte>.Shared.Rent(length);
+                request.Slice(Framing.OpIdSize).CopyTo(body);
+                reader.AdvanceTo(request.End);
+            }
+            finally
+            {
+                limits.Receiving.Release();
+            }
+
+            await DispatchAsync(handlers, op, RequestContext.Rent(0, body.AsMemory(0, length), new ResponseChannel(writer, correlated: false), token), body,
+                limits.Slots, limits.Budget, length, token).ConfigureAwait(false);
         }
         finally
         {
