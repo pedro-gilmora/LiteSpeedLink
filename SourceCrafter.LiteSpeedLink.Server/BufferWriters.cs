@@ -8,14 +8,14 @@ internal static class BufferWriters
     private const int KeepUpTo = 64 * 1024;
 
     /// <summary>
-    /// Vacia <paramref name="writer"/> para reutilizarlo. Si pasa de 64 KB y su ultimo uso no llego a la cuarta parte, se cambia por uno del
-    /// tamano de ese uso: un pico puntual se suelta tras el siguiente uso pequeno y un uso grande y estable conserva su buffer.
+    /// Si <paramref name="writer"/> pasa de 64 KB y <paramref name="peak"/> (el mayor uso desde la comprobacion anterior) no llega a su cuarta
+    /// parte, lo cambia por uno de ese tamano: un pico puntual se suelta y un uso grande conserva su buffer aunque alterne con otros pequenos.
+    /// Se comprueba una vez por ronda (un Flush, un lote de la replica), no por uso: por uso, cada uso pequeno tras uno grande lo soltaria y el
+    /// siguiente grande lo volveria a asignar. No vacia el writer: si no lo cambia, lo ya devuelto sigue igual.
     /// </summary>
-    public static void ResetOrShrink(ref ArrayBufferWriter<byte> writer)
+    public static void Shrink(ref ArrayBufferWriter<byte> writer, int peak)
     {
-        if (writer.Capacity > KeepUpTo && writer.WrittenCount < writer.Capacity / 4)
-            writer = new ArrayBufferWriter<byte>(Math.Max(writer.WrittenCount, 1));
-        else
-            writer.ResetWrittenCount();
+        if (writer.Capacity > KeepUpTo && peak < writer.Capacity / 4)
+            writer = new ArrayBufferWriter<byte>(Math.Max(peak, 1));
     }
 }

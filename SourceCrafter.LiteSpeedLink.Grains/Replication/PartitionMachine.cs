@@ -68,6 +68,7 @@ public sealed class PartitionMachine<TKey, TCodec>
     readonly List<(Publication Publication, long StartTerm)> _held = new();
     readonly List<RaftEntry> _committed = new();
     ArrayBufferWriter<byte> _writer = new();
+    int _writerPeak;
 
     // Llamadas del entry que se aplica (KeyEntryCodec.Read con scratch): sin un array por entry aplicado.
     CallRecord[]? _callScratch;
@@ -461,7 +462,7 @@ public sealed class PartitionMachine<TKey, TCodec>
                     batch.Serialize = false;
                 }
 
-                BufferWriters.ResetOrShrink(ref _writer);
+                ResetWriter();
                 KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                     CollectionsMarshal.AsSpan(batch.Events), batch.Log);
                 if (batch.Checked != batch.Calls.Count) Check(key, batch, now);
@@ -489,9 +490,22 @@ public sealed class PartitionMachine<TKey, TCodec>
             {
                 _pushedBack = false;
             }
+
+            // Una vez por Flush, con su mayor entry (Propose ya copio lo escrito): un pico se suelta y un grain grande que alterna con otros
+            // pequenos no reasigna el writer en cada Flush.
+            ResetWriter();
+            BufferWriters.Shrink(ref _writer, _writerPeak);
+            _writerPeak = 0;
         }
 
         Node.Replicate(now);
+    }
+
+    // Entre entries del mismo Flush: vacia el writer y recuerda el mayor uso de la ronda (ver el final de Flush).
+    void ResetWriter()
+    {
+        _writerPeak = Math.Max(_writerPeak, _writer.WrittenCount);
+        _writer.ResetWrittenCount();
     }
 
     // S1: tope del entry, una vez por cambio del lote (cada Record anade una llamada) y antes de que el siguiente handler de la clave pueda
@@ -516,7 +530,7 @@ public sealed class PartitionMachine<TKey, TCodec>
             Batch batch = _staged[key];
             if (batch.Serialize || batch.Checked == batch.Calls.Count) continue;
 
-            BufferWriters.ResetOrShrink(ref _writer);
+            ResetWriter();
             KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, batch.HasState, batch.State, CollectionsMarshal.AsSpan(batch.Calls),
                 CollectionsMarshal.AsSpan(batch.Events), batch.Log);
             Check(key, batch, now);
@@ -546,7 +560,7 @@ public sealed class PartitionMachine<TKey, TCodec>
         batch.Events.Clear();
         batch.Rejected = true;
         batch.Reason = reason;
-        BufferWriters.ResetOrShrink(ref _writer);
+        ResetWriter();
         KeyEntryCodec<TKey, TCodec>.Write(_writer, Stamp(now), key, false, default, calls);
         _stateSource?.Discard(key);
     }

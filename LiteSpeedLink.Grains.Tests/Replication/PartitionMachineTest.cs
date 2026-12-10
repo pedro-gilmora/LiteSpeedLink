@@ -884,6 +884,28 @@ public class PartitionMachineTest
         writer.Capacity.Should().BeLessThanOrEqualTo(64 * 1024);
     }
 
+    // Revision MEM-4: un grain grande y otro pequeno en cada Flush no reasignan el writer en cada Flush (se decide una vez por Flush con su
+    // mayor entry; decidido por entry, el pequeno lo soltaba y el grande lo volvia a pedir al LOH).
+    [Fact]
+    public void AFlushThatMixesALargeAndASmallEntryKeepsTheWriter()
+    {
+        var c = new PartitionTestCluster();
+        int l = c.WaitForReadyLeader();
+        var field = typeof(PartitionMachine<long, LongCodec>).GetField("_writer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        object? kept = null;
+
+        for (long seq = 1; seq <= 5; seq++)
+        {
+            c.Record(l, c.Admit(l, 1, 1, seq, ack: seq - 1).Ticket, state: new byte[200 * 1024]).Should().BeTrue();
+            c.Record(l, c.Admit(l, 1, 2, seq, ack: seq - 1).Ticket, state: new byte[1024]).Should().BeTrue();
+            c.Flush(l);
+
+            object writer = field.GetValue(c[l])!;
+            if (seq > 1) writer.Should().BeSameAs(kept, "flush {0} had a 200 KB entry", seq);
+            kept = writer;
+        }
+    }
+
     [Fact]
     public void RecordWithSourceSerializesOncePerFlush()
     {

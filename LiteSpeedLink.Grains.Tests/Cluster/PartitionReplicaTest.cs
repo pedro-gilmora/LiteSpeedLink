@@ -546,6 +546,28 @@ public class PartitionReplicaTest
         cluster.Faults.Should().Be(0);
     }
 
+    // MEM-4: un estado grande puntual no deja su capacidad en el writer de estado de la replica: el siguiente lote pequeno lo suelta.
+    [Fact]
+    public async Task AOneOffLargeStateReleasesTheStateWriter()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        GrainHandler<long, CounterState> padded(int bytes) => (call, args, token) =>
+        {
+            call.State.Padding = bytes;
+            call.State.Shadow = ++call.State.Value;
+            return ValueTask.FromResult<ReadOnlyMemory<byte>>(Encode(call.State.Value));
+        };
+
+        var (leader, big) = await cluster.InvokeOnLeaderAsync(1, 10, 1, durable: true, padded(1024 * 1024));
+        big.Status.Should().Be(CallStatus.Ok);
+        for (long seq = 2; seq <= 6; seq++)
+            (await cluster.InvokeOnLeaderAsync(1, 10, seq, durable: true, padded(0))).Reply.Status.Should().Be(CallStatus.Ok);
+
+        var writer = (System.Buffers.ArrayBufferWriter<byte>)cluster[leader].GetType()
+            .GetField("_stateWriter", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(cluster[leader])!;
+        writer.Capacity.Should().BeLessThanOrEqualTo(64 * 1024);
+    }
+
     [Fact]
     public async Task FollowerAnswersNotLeaderWithHint()
     {

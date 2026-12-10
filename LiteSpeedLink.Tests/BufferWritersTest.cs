@@ -7,27 +7,28 @@ namespace LiteSpeedLink.Tests;
 public class BufferWritersTest
 {
     [Fact]
-    public void AOneOffSpikeIsReleasedAndASteadySizeIsKept()
+    public void ARoundWithALargeUseKeepsTheWriterAndASmallRoundReleasesIt()
     {
-        const int Spike = 1024 * 1024;
+        const int Large = 1024 * 1024;
         var writer = new ArrayBufferWriter<byte>(256);
+        writer.GetSpan(Large);
+        writer.Advance(Large);
+        var big = writer;
 
-        // Uso grande y estable: conserva su buffer.
-        for (int i = 0; i < 3; i++)
-        {
-            var kept = writer;
-            writer.GetSpan(Spike);
-            writer.Advance(Spike);
-            BufferWriters.ResetOrShrink(ref writer);
-            writer.Should().BeSameAs(kept);
-            writer.WrittenCount.Should().Be(0);
-        }
+        // La ronda tuvo un uso grande (aunque el ultimo fuese pequeno): se queda.
+        BufferWriters.Shrink(ref writer, peak: Large);
+        writer.Should().BeSameAs(big);
+        BufferWriters.Shrink(ref writer, peak: writer.Capacity / 4);
+        writer.Should().BeSameAs(big);
 
-        // Tras el pico, el siguiente uso pequeno lo suelta.
-        writer.GetSpan(100);
-        writer.Advance(100);
-        BufferWriters.ResetOrShrink(ref writer);
+        // Ronda pequena tras el pico: se cambia por uno de su tamano.
+        BufferWriters.Shrink(ref writer, peak: 100);
+        writer.Should().NotBeSameAs(big);
         writer.Capacity.Should().BeLessThanOrEqualTo(64 * 1024);
-        writer.WrittenCount.Should().Be(0);
+
+        // Uno pequeno nunca se toca.
+        var small = writer;
+        BufferWriters.Shrink(ref writer, peak: 0);
+        writer.Should().BeSameAs(small);
     }
 }

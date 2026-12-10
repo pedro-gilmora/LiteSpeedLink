@@ -60,6 +60,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     readonly List<Publication> _publications = new();
     readonly List<Admission> _released = new();
     ArrayBufferWriter<byte> _stateWriter = new();
+    int _stateWriterPeak;
     long _epoch;
     bool _faulted;
     bool _disposed;
@@ -593,8 +594,10 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     ReadOnlyMemory<byte> Write(TState state)
     {
-        // Solo al empezar a serializar: la memoria devuelta antes sigue valida hasta proponerse (si se cambia el writer, el anterior queda).
-        BufferWriters.ResetOrShrink(ref _stateWriter);
+        // Entre claves: vacia y recuerda el mayor uso del lote (AfterBatch decide una vez si lo cambia). Lo devuelto antes ya se copio al entry
+        // del Flush, o es el de una clave aplazada que no se vuelve a serializar hasta proponerse.
+        _stateWriterPeak = Math.Max(_stateWriterPeak, _stateWriter.WrittenCount);
+        _stateWriter.ResetWrittenCount();
         TStateCodec.Write(_stateWriter, state);
         return _stateWriter.WrittenMemory;
     }
@@ -611,6 +614,9 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         _machine.Flush(now);
         Drain(now);
         StartReady();
+        // Una vez por lote, con su mayor estado: cambiar el writer deja intacto lo que ya devolvio (una clave aplazada sigue apuntando ahi).
+        BufferWriters.Shrink(ref _stateWriter, Math.Max(_stateWriterPeak, _stateWriter.WrittenCount));
+        _stateWriterPeak = 0;
         if (_node.Log.Snapshot is { } snapshot && !ReferenceEquals(snapshot, _latestSnapshot)) Volatile.Write(ref _latestSnapshot, snapshot);
         Volatile.Write(ref _appliedIndex, _node.AppliedIndex);
         Arm();

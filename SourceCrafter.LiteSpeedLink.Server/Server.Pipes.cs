@@ -1400,14 +1400,12 @@ public sealed class RequestContext
 
     private void ResetBatch()
     {
-        // Con el uso real del lote (en Complete ya es 0): un buffer grande y estable se queda; un pico se suelta en el siguiente lote pequeno.
-        var b = _batch!;
-        BufferWriters.ResetOrShrink(ref b);
-        _batch = b;
+        _batch!.ResetWrittenCount();
         _batched = 0;
     }
 
-    // ponytail: el pool estatico no tiene limite; solo vuelve un lote de tamano normal. Un stream de items grandes asigna su lote al empezar.
+    // ponytail: el pool estatico no tiene limite; solo vuelve un lote de tamano normal (sin achicar dentro del stream: un stream que alterna
+    // items grandes y pequenos no reasigna). Un stream de items grandes retiene su pico mientras dura y asigna su lote al empezar.
     private const int MaxPooledBatchBytes = 2 * BatchFlushBytes;
 
     private void Complete()

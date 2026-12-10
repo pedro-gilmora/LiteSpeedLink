@@ -271,6 +271,30 @@ public class RaftLogFilesTest
         store.LogFsyncs.Should().Be(1, "a clean WAL is not fsynced again");
     }
 
+    // PG-5: el temporizador no espera al tic anterior; uno que llega con otro aun en curso no hace un segundo fsync del mismo fichero. El tic
+    // en curso se simula marcandolo (bloquear un fsync de verdad pediria un enganche en produccion); al terminar, el siguiente tic sincroniza.
+    [Fact]
+    public async Task AFlushTickThatOverlapsARunningOneIsSkipped()
+    {
+        using var dir = new TestDirectory();
+        await using var store = new FileRaftStateStore(dir.File, logFlushMs: 50);
+        const System.Reflection.BindingFlags Private = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        object log = typeof(FileRaftStateStore).GetField("_log", Private)!.GetValue(store)!;
+        var flushing = log.GetType().GetField("_flushing", Private)!;
+
+        Fresh(store, (1, 0));
+        flushing.SetValue(log, 1);
+        store.StageEntries(1, 0, 1, [E(1, 1)], sync: false);
+        await CommitAsync(store);
+        await Task.Delay(300);
+        store.LogFsyncs.Should().Be(0, "a tick is still running");
+
+        flushing.SetValue(log, 0);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (store.LogFsyncs == 0 && watch.ElapsedMilliseconds < 2000) await Task.Delay(10);
+        store.LogFsyncs.Should().Be(1, "the next tick syncs what the skipped one did not");
+    }
+
     [Fact]
     public async Task IdlePartitionDoesNotPinOldSegments()
     {
