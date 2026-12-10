@@ -92,16 +92,9 @@ public static partial class Server
         where THandler : struct, IRequestHandler
     {
         using var slots = new SemaphoreSlim(maxInFlight);
-        var budget = new ByteBudget(maxBufferedBytes);
 
-        try
-        {
-            await ServePipeAsync(reader, writer, handlers, token, budget, slots, partialFrameTimeoutMs, minDataRate, dataRateGraceMs, maxMessageSize, idleTimeoutMs).ConfigureAwait(false);
-        }
-        finally
-        {
-            budget.Dispose();
-        }
+        await ServePipeAsync(reader, writer, handlers, token, new ByteBudget(maxBufferedBytes), slots, partialFrameTimeoutMs, minDataRate, dataRateGraceMs, maxMessageSize, idleTimeoutMs)
+            .ConfigureAwait(false);
     }
 
     /// <summary>Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten los de la conexion); no los libera.</summary>
@@ -215,7 +208,8 @@ public static partial class Server
                     (fillCorrelation, fillOp) = ReadIds(buffer, prefix);
                     CheckSize(handlers, fillOp, fillLength, maxMessageSize);
 
-                    await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false);
+                    // Si tuvo que esperar hueco o presupuesto (handlers de esta conexion o, en QUIC, de otros streams), su plazo cuenta desde ahora.
+                    if (await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false)) frameStart = 0;
 
                     fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
                     filling = true;
@@ -296,16 +290,19 @@ public static partial class Server
 
     /// <summary>
     /// Hueco y presupuesto de una peticion. Si hay que esperar (limite lleno), lo retenido de esta lectura sale antes: sus respuestas no
-    /// esperan a que termine otra peticion.
+    /// esperan a que termine otra peticion. Devuelve si espero.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask AdmitAsync(SemaphoreSlim slots, ByteBudget budget, int length, ResponseChannel responses, CancellationToken token)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> AdmitAsync(SemaphoreSlim slots, ByteBudget budget, int length, ResponseChannel responses, CancellationToken token)
     {
+        bool waited = false;
+
         if (!slots.Wait(0))
         {
             await responses.FlushHeldAsync().ConfigureAwait(false);
             await slots.WaitAsync(token).ConfigureAwait(false);
             responses.Hold();
+            waited = true;
         }
 
         var enter = budget.EnterAsync(length, token);
@@ -315,8 +312,11 @@ public static partial class Server
             await responses.FlushHeldAsync().ConfigureAwait(false);
             await enter.ConfigureAwait(false);
             responses.Hold();
+            return true;
         }
-        else enter.GetAwaiter().GetResult();
+
+        enter.GetAwaiter().GetResult();
+        return waited;
     }
 
     /// <summary>corrId y opId de una trama a medias (al menos longitud + corrId + opId en <paramref name="buffer"/>).</summary>

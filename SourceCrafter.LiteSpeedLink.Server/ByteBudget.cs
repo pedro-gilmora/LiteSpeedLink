@@ -5,57 +5,124 @@ namespace SourceCrafter.LiteSpeedLink;
 /// (back-pressure TCP) hasta que terminen peticiones. Con la conexion vacia se admite siempre la siguiente, mayor o no: sin interbloqueo
 /// con mensajes mayores que el presupuesto. Reservan a la vez varios lectores (los streams de una conexion QUIC); la liberacion llega de los handlers.
 /// </summary>
+/// <remarks>
+/// Las esperas entran en orden de llegada: con alguna en cola nadie se adelanta (tampoco quien si cabria), y cada liberacion admite desde la
+/// cabeza mientras quepa. Asi una reserva grande (hasta el presupuesto entero, que solo cabe con la conexion vacia) entra en cuanto terminan
+/// los handlers que ya tenian bytes: los que retienen presupuesto son handlers o cuerpos ya admitidos, que avanzan sin esperar presupuesto.
+/// </remarks>
 internal sealed class ByteBudget(long limit)
 {
-    // Bytes en uso (bits bajos) y esperas registradas (bits altos) en una sola palabra: comprobar que no cabe y registrarse es una operacion
-    // atomica, asi cada registro es exactamente una espera y un permiso del semaforo (ni se pierde un despertar ni sobran permisos).
-    // ponytail: 2^24 esperas a la vez (una por lector: streams de una conexion) y 2^40 bytes en uso.
+    // Bytes en uso (bits bajos) y esperas en cola (bits altos) en una sola palabra: el camino rapido ve en la misma lectura si cabe y si hay cola.
+    // ponytail: 2^23 esperas a la vez (el bit de signo es el 63; una por lector: streams de una conexion) y 2^40 bytes en uso.
     private const int WaiterShift = 40;
     private const long OneWaiter = 1L << WaiterShift, UsedMask = OneWaiter - 1;
     private long _state;
-    private SemaphoreSlim? _released;
+    // Cola de esperas; solo se toca con alguien esperando (camino lento), bajo su propio candado.
+    private readonly LinkedList<Waiter> _queue = [];
 
     /// <summary>Camino rapido sin esperar ni asignar: una operacion atomica por peticion aqui y otra en <see cref="Release"/>.</summary>
     public ValueTask EnterAsync(int bytes, CancellationToken token)
     {
-        if (TryEnter(bytes, register: false)) return default;
+        long state = Volatile.Read(ref _state);
+
+        while (state < OneWaiter && Fits(state, bytes))
+        {
+            long seen = Interlocked.CompareExchange(ref _state, state + bytes, state);
+            if (seen == state) return default;
+            state = seen;
+        }
 
         return WaitAsync(bytes, token);
     }
 
     public void Release(int bytes)
     {
-        // Con esperas registradas se recogen todas (And) y se despiertan: cada una reintenta y, si aun no cabe, se registra otra vez.
-        if (Interlocked.Add(ref _state, -bytes) >= OneWaiter && Interlocked.And(ref _state, UsedMask) >> WaiterShift is var waiters and > 0)
-            Volatile.Read(ref _released)!.Release((int)waiters);
+        if (Interlocked.Add(ref _state, -bytes) >= OneWaiter)
+            lock (_queue) AdmitLocked();
     }
 
-    /// <summary>Reserva si cabe (con la conexion vacia, siempre); si no, con <paramref name="register"/> se registra como espera en la misma operacion.</summary>
-    private bool TryEnter(int bytes, bool register)
+    private bool Fits(long state, int bytes)
     {
-        long state = Volatile.Read(ref _state);
+        long used = state & UsedMask;
+        return used == 0 || used + bytes <= limit;
+    }
 
-        while (true)
+    private ValueTask WaitAsync(int bytes, CancellationToken token)
+    {
+        Waiter waiter;
+
+        lock (_queue)
         {
-            long used = state & UsedMask;
-            bool fits = used == 0 || used + bytes <= limit;
-            if (!fits && !register) return false;
+            // Bajo el candado: o entra (sin cola y cabe) o se pone en cola y cuenta en la palabra en la misma operacion. Una liberacion que ya
+            // vio esta espera en la palabra toma el candado despues y la encuentra en la cola: ningun despertar se pierde.
+            long state = Volatile.Read(ref _state);
 
-            long seen = Interlocked.CompareExchange(ref _state, fits ? state + bytes : state + OneWaiter, state);
-            if (seen == state) return fits;
-            state = seen;
+            while (true)
+            {
+                bool enter = state < OneWaiter && Fits(state, bytes);
+                long seen = Interlocked.CompareExchange(ref _state, enter ? state + bytes : state + OneWaiter, state);
+                if (seen != state)
+                {
+                    state = seen;
+                    continue;
+                }
+
+                if (enter) return default;
+                break;
+            }
+
+            waiter = new Waiter(this, bytes);
+            waiter.Node = _queue.AddLast(waiter);
+        }
+
+        return waiter.WaitAsync(token);
+    }
+
+    /// <summary>Admite desde la cabeza mientras quepa; la reserva pasa a la espera (que ya no compite al despertar).</summary>
+    private void AdmitLocked()
+    {
+        while (_queue.First is { } node)
+        {
+            var waiter = node.Value;
+            long state = Volatile.Read(ref _state);
+
+            while (true)
+            {
+                if (!Fits(state, waiter.Bytes)) return;
+
+                long seen = Interlocked.CompareExchange(ref _state, state + waiter.Bytes - OneWaiter, state);
+                if (seen == state) break;
+                state = seen;
+            }
+
+            _queue.RemoveFirst();
+            waiter.Admitted.TrySetResult();
         }
     }
 
-    private async ValueTask WaitAsync(int bytes, CancellationToken token)
+    private sealed class Waiter(ByteBudget budget, int bytes)
     {
-        // Antes de registrarse: la liberacion que vea el registro ya encuentra el semaforo.
-        var released = Volatile.Read(ref _released) ?? Interlocked.CompareExchange(ref _released, new SemaphoreSlim(0), null) ?? _released;
+        public readonly int Bytes = bytes;
+        public readonly TaskCompletionSource Admitted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public LinkedListNode<Waiter>? Node;
 
-        // ponytail: una espera cancelada (solo al parar el servidor) deja su registro, y su permiso despierta en vano a otra espera, que reintenta.
-        while (!TryEnter(bytes, register: true))
-            await released.WaitAsync(token).ConfigureAwait(false);
+        public async ValueTask WaitAsync(CancellationToken token)
+        {
+            await using var registration = token.UnsafeRegister(static (state, cancelled) => ((Waiter)state!).Cancel(cancelled), this);
+            await Admitted.Task.ConfigureAwait(false);
+        }
+
+        // Cancelada antes de ser admitida: sale de la cola sin retener nada y la siguiente puede entrar. Admitida antes: la reserva es suya.
+        private void Cancel(CancellationToken cancelled)
+        {
+            lock (budget._queue)
+            {
+                if (Node?.List is null || !Admitted.TrySetCanceled(cancelled)) return;
+
+                budget._queue.Remove(Node);
+                Interlocked.Add(ref budget._state, -OneWaiter);
+                budget.AdmitLocked();
+            }
+        }
     }
-
-    public void Dispose() => _released?.Dispose();
 }

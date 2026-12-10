@@ -64,7 +64,6 @@ public static partial class Server
         {
             if (Interlocked.Decrement(ref _users) != 0) return;
 
-            Budget.Dispose();
             Slots.Dispose();
             Receiving.Dispose();
         }

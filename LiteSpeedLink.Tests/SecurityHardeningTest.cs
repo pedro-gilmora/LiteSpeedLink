@@ -711,6 +711,56 @@ public class SecurityHardeningTest
         await serving.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    /// <summary>
+    /// Revision S2: la espera de presupuesto de una trama cuya cabecera llego partida no cuenta contra su ritmo minimo: su plazo cuenta desde
+    /// que se admite, como un stream dedicado tras esperar su turno. Antes contaba desde el primer trozo y se cortaba el lector mientras esperaba
+    /// a handlers (en QUIC, de otros streams de la conexion). Es el mismo bucle de un stream multiplexado; aqui ocupa el presupuesto otra peticion.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetWaitAfterASplitHeaderDoesNotCountAgainstTheDataRate()
+    {
+        const int Body = 1024;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var input = new Pipe();
+        var output = new Pipe();
+        // Presupuesto de un cuerpo: la segunda trama espera a que termine el handler de la primera.
+        var serving = Server.ServePipeAsync(input.Reader, output.Writer, new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            if (op == 1) await gate.Task;
+            return await ctx.ReturnAsync(ctx.Body.Length);
+        }), default, minDataRate: 240, dataRateGraceMs: 300, maxBufferedBytes: Body);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1, 1, new byte[Body]));
+
+        // Cabecera de la segunda en dos lecturas: el primer trozo fija el inicio de la trama y el resto la deja esperando presupuesto.
+        var second = TestFrames.Request(2, 2, new byte[Body]);
+        int head = TestFrames.HeaderSize(Framing.OpIdSize + Body) + Framing.OpIdSize;
+        await input.Writer.WriteAsync(second.AsMemory(0, 2));
+        await Task.Delay(100);
+        await input.Writer.WriteAsync(second.AsMemory(2, head - 2));
+
+        // Espera mucho mayor que gracia + recibidos / ritmo (~300 ms) desde el primer trozo.
+        await Task.Delay(1000);
+        gate.SetResult();
+        await input.Writer.WriteAsync(second.AsMemory(head));
+
+        var answered = new List<int>();
+        using var within = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (answered.Count < 2)
+        {
+            var read = await output.Reader.ReadAsync(within.Token);
+            var buffer = read.Buffer;
+            while (Framing.TryReadFrame(ref buffer, out int corrId, out _)) answered.Add(corrId);
+            output.Reader.AdvanceTo(buffer.Start, buffer.End);
+            if (read.IsCompleted) break;
+        }
+
+        answered.Should().BeEquivalentTo([1, 2], "the frame was admitted after waiting and then arrived at once");
+
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     const string Source = """
         using SourceCrafter.DependencyInjection.Attributes;
         using SourceCrafter.LiteSpeedLink;
