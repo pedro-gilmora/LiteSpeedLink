@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net.Quic;
@@ -43,13 +43,14 @@ public static partial class Server
     public const int MaxReceivingDedicatedStreams = 4;
 
     /// <summary>
-    /// Limites de una conexion QUIC compartidos por todos sus streams, multiplexados o dedicados: el presupuesto de bytes y los huecos de una
-    /// conexion TCP (antes uno por stream: ~1 GB por conexion) y los dedicados que reciben. Se liberan al terminar la aceptacion y el ultimo stream.
+    /// Limites de una conexion QUIC compartidos por todos sus streams, multiplexados o dedicados: el presupuesto de bytes (antes uno por stream:
+    /// ~1 GB por conexion) y los dedicados que reciben. Cada peticion reserva ademas <see cref="QuicRequestCost"/>, asi que el presupuesto acota
+    /// tambien las peticiones en curso de la conexion (como mucho <see cref="MaxInFlightPerConnection"/>) sin un semaforo compartido entre los
+    /// lectores de sus streams: medido, compartirlo costaba ~5 % por llamada. Se liberan al terminar la aceptacion y el ultimo stream.
     /// </summary>
     private sealed class QuicLimits
     {
         public readonly ByteBudget Budget = new(MaxBufferedBytesPerConnection);
-        public readonly SemaphoreSlim Slots = new(MaxInFlightPerConnection);
         public readonly SemaphoreSlim Receiving = new(MaxReceivingDedicatedStreams);
         // La aceptacion de streams cuenta como uno.
         private int _users = 1;
@@ -64,10 +65,12 @@ public static partial class Server
         {
             if (Interlocked.Decrement(ref _users) != 0) return;
 
-            Slots.Dispose();
             Receiving.Dispose();
         }
     }
+
+    /// <summary>Bytes de presupuesto que reserva cada peticion QUIC ademas de su cuerpo: el presupuesto de la conexion entre sus huecos.</summary>
+    private const int QuicRequestCost = MaxBufferedBytesPerConnection / MaxInFlightPerConnection;
 
     /// <summary>
     /// Plazos de lectura de un stream QUIC, los mismos que una trama a medias en TCP: sin bytes nuevos <see cref="PartialFrameTimeoutMs"/> y,
@@ -225,9 +228,11 @@ public static partial class Server
                         if (head.Buffer.Length >= Framing.OpIdSize && Framing.ReadOpId(head.Buffer) == MuxMarker)
                         {
                             reader.AdvanceTo(head.Buffer.GetPosition(Framing.OpIdSize));
-                            // Multiplexado: como una conexion TCP (ocioso sin plazo; trama a medias con plazo y ritmo minimo), con los limites de la conexion.
-                            await ServePipeAsync(reader, PipeWriter.Create(stream), handlers, token, limits.Budget, limits.Slots,
-                                partialFrameTimeoutMs: deadline.TimeoutMs, minDataRate: deadline.MinDataRate, dataRateGraceMs: deadline.GraceMs).ConfigureAwait(false);
+                            // Multiplexado: como una conexion TCP (ocioso sin plazo; trama a medias con plazo y ritmo minimo), con el presupuesto de la
+                            // conexion y huecos propios (un semaforo por lector: el tope de la conexion lo pone QuicRequestCost en el presupuesto).
+                            await ServePipeAsync(reader, PipeWriter.Create(stream), handlers, token, limits.Budget, new SemaphoreSlim(MaxInFlightPerConnection),
+                                partialFrameTimeoutMs: deadline.TimeoutMs, minDataRate: deadline.MinDataRate, dataRateGraceMs: deadline.GraceMs, ownsSlots: true,
+                                requestCost: QuicRequestCost).ConfigureAwait(false);
                         }
                         else
                         {
@@ -345,10 +350,8 @@ public static partial class Server
                 length = (int)request.Length - Framing.OpIdSize;
                 CheckSize(handlers, op, length);
 
-                // Hueco y presupuesto de la conexion en el orden de AdmitAsync: sin espera circular con los streams multiplexados.
-                await limits.Slots.WaitAsync(token).ConfigureAwait(false);
-                try { await limits.Budget.EnterAsync(length, token).ConfigureAwait(false); }
-                catch { limits.Slots.Release(); throw; }
+                // Presupuesto de la conexion, con el coste de una peticion (su hueco en la conexion).
+                await limits.Budget.EnterAsync(length + QuicRequestCost, token).ConfigureAwait(false);
 
                 body = ArrayPool<byte>.Shared.Rent(length);
                 request.Slice(Framing.OpIdSize).CopyTo(body);
@@ -360,7 +363,7 @@ public static partial class Server
             }
 
             await DispatchAsync(handlers, op, RequestContext.Rent(0, body.AsMemory(0, length), new ResponseChannel(writer, correlated: false), token), body,
-                limits.Slots, limits.Budget, length, token).ConfigureAwait(false);
+                null, limits.Budget, length + QuicRequestCost, token).ConfigureAwait(false);
         }
         finally
         {

@@ -606,6 +606,42 @@ public class SecurityHardeningTest
         }
     }
 
+    /// <summary>
+    /// S2 (revision): las peticiones en curso de una conexion QUIC estan acotadas entre todos sus streams multiplexados, cada uno con huecos
+    /// propios (compartir un semaforo costaba ~5 % por llamada): cada peticion reserva su parte del presupuesto de la conexion. 600 llamadas
+    /// vacias por 4 streams que esperan: como mucho 256 empiezan; al abrir, todas terminan.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.RequiresPreviewFeatures]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task QuicInFlightRequestsAreCappedPerConnectionAcrossMuxStreams()
+    {
+        if (!QuicListener.IsSupported) return;
+
+        var cert = Constants.GetDevCert();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        await using var server = await Server.StartQuicServerAsync(0, async (op, ctx, _) =>
+        {
+            Interlocked.Increment(ref started);
+            await gate.Task;
+            return await ctx.ReturnAsync(ctx.Get<int>());
+        }, () => { }, cert);
+        await using var client = new DnsEndPoint("localhost", server.LocalEndPoint.Port).AsQuicConnection(cert, unaryStreams: 4);
+
+        var deadline = Within(30_000);
+        var calls = Enumerable.Range(0, 600).Select(i => client.GetAsync<int, int>(0, i, deadline).AsTask()).ToArray();
+
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); Volatile.Read(ref started) < Server.MaxInFlightPerConnection && waited.Elapsed < TimeSpan.FromSeconds(10);)
+            await Task.Delay(20);
+
+        await Task.Delay(500);
+        Volatile.Read(ref started).Should().BeLessThanOrEqualTo(Server.MaxInFlightPerConnection, "the connection's in-flight cap holds across its mux streams");
+
+        gate.SetResult();
+        (await Task.WhenAll(calls)).Should().Equal(Enumerable.Range(0, 600));
+    }
+
     /// <summary>Revision del diff: goteando bytes por debajo del plazo sin bytes, la trama a medias se corta por ritmo minimo (plazo total).</summary>
     [Fact]
     public async Task ATrickledFrameIsClosedByTheMinimumDataRate()

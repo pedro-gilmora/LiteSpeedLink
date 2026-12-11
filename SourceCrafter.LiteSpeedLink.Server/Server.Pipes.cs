@@ -95,12 +95,13 @@ public static partial class Server
             dataRateGraceMs, maxMessageSize, idleTimeoutMs, ownsSlots: true);
 
     /// <summary>
-    /// Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten los de la conexion); los huecos solo los libera
-    /// con <paramref name="ownsSlots"/>.
+    /// Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten su presupuesto); los huecos solo los libera
+    /// con <paramref name="ownsSlots"/>. <paramref name="requestCost"/>: bytes que cada peticion reserva ademas de su cuerpo; con un presupuesto
+    /// compartido acota tambien las peticiones en curso de la conexion (QUIC), sin compartir un semaforo entre lectores.
     /// </summary>
     internal static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, ByteBudget budget, SemaphoreSlim slots,
         int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
-        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs, bool ownsSlots = false)
+        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs, bool ownsSlots = false, int requestCost = 0)
         where THandler : struct, IRequestHandler
     {
         var inflight = new Inflight();
@@ -167,7 +168,7 @@ public static partial class Server
                     {
                         // Desde aqui el buffer lo posee Dispatch: filling se baja antes para que el finally no lo devuelva otra vez.
                         filling = false;
-                        Dispatch(handlers, fillOp, fillCorrelation, fill.Buffer, fill.Length, responses, slots, budget, inflight, token);
+                        Dispatch(handlers, fillOp, fillCorrelation, fill.Buffer, fill.Length, fill.Length + requestCost, responses, slots, budget, inflight, token);
                         consumed = true;
                     }
                 }
@@ -190,14 +191,14 @@ public static partial class Server
                     CheckSize(handlers, op, length, maxMessageSize);
 
                     // Hueco y presupuesto antes de alquilar: con el limite lleno no se retiene un cuerpo mas (la trama sigue en el pipe).
-                    await AdmitAsync(slots, budget, length, responses, token).ConfigureAwait(false);
+                    await AdmitAsync(slots, budget, length + requestCost, responses, token).ConfigureAwait(false);
 
                     // El lector avanza antes de que el handler termine: el cuerpo se copia a un
                     // buffer alquilado que vive lo que dura la peticion.
                     var body = ArrayPool<byte>.Shared.Rent(length);
                     content.Slice(Framing.OpIdSize).CopyTo(body);
 
-                    Dispatch(handlers, op, correlationId, body, length, responses, slots, budget, inflight, token);
+                    Dispatch(handlers, op, correlationId, body, length, length + requestCost, responses, slots, budget, inflight, token);
                 }
 
                 // Trama a medias con cabecera y opId: se valida su tamano antes de retener nada y su cuerpo pasa a llenarse segun llega.
@@ -210,7 +211,7 @@ public static partial class Server
                     CheckSize(handlers, fillOp, fillLength, maxMessageSize);
 
                     // Si tuvo que esperar hueco o presupuesto (handlers de esta conexion o, en QUIC, de otros streams), su plazo cuenta desde ahora.
-                    if (await AdmitAsync(slots, budget, fillLength, responses, token).ConfigureAwait(false)) frameStart = 0;
+                    if (await AdmitAsync(slots, budget, fillLength + requestCost, responses, token).ConfigureAwait(false)) frameStart = 0;
 
                     fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
                     filling = true;
@@ -266,7 +267,7 @@ public static partial class Server
             if (filling)
             {
                 fill.Return();
-                budget.Release(fill.Length);
+                budget.Release(fill.Length + requestCost);
                 slots.Release();
             }
 
@@ -333,12 +334,12 @@ public static partial class Server
         return (System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(ids), Framing.ReadOpId(ids[Framing.CorrelationIdSize..]));
     }
 
-    private static void Dispatch<THandler>(THandler handlers, long op, int correlationId, byte[] body, int length, ResponseChannel responses,
+    private static void Dispatch<THandler>(THandler handlers, long op, int correlationId, byte[] body, int length, int budgeted, ResponseChannel responses,
         SemaphoreSlim slots, ByteBudget budget, Inflight inflight, CancellationToken token)
         where THandler : struct, IRequestHandler
     {
         var ctx = RequestContext.Rent(correlationId, body.AsMemory(0, length), responses, token);
-        ctx.Track(body, slots, inflight, budget, length);
+        ctx.Track(body, slots, inflight, budget, budgeted);
         ValueTask<ResponseStatus> request;
         try { request = handlers.HandleAsync(op, ctx, token); }
         catch (Exception ex) { request = ValueTask.FromException<ResponseStatus>(ex); }
@@ -346,7 +347,7 @@ public static partial class Server
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim slots, ByteBudget budget, int budgeted,
+    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim? slots, ByteBudget budget, int budgeted,
         CancellationToken token)
         where THandler : struct, IRequestHandler
     {
@@ -370,7 +371,7 @@ public static partial class Server
             ArrayPool<byte>.Shared.Return(body);
             // Presupuesto antes que el hueco, como RequestContext.Release.
             budget.Release(budgeted);
-            slots.Release();
+            slots?.Release();
         }
     }
 }
