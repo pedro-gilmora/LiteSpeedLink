@@ -21,6 +21,9 @@ Con -Rate (prueba 4, carga con forma de pasarela) el driver emite pagos/s en laz
 uno de -Hot comercios calientes, con -PadBytes de estado por cuenta; -Faults elige los fallos ('none' = sin fallos). -Durability Sync
 compila el contrato con LocalLogSync (por defecto LocalLog).
 
+Con -LatencyMs N cada host tiene un retardo de salida de N ms (tc netem) toda la prueba, tambien tras curar cada fallo (los fallos netem
+lo suman); el driver sale sin retardo. Linea base entre zonas: -Faults none.
+
 .EXAMPLE
 .\chaos.ps1 -Seconds 600 -Seed 1
 .\chaos.ps1 -Seconds 120 -Rate 2000 -Accounts 5000 -Hot 50 -PadBytes 1024 -Faults none -Name load2000
@@ -59,10 +62,15 @@ function Note([string]$text) { $line = "{0:HH:mm:ss.fff} {1}" -f [DateTime]::Utc
 function Dk { $out = & docker.exe @args 2>&1; if ($LASTEXITCODE -ne 0) { throw "docker.exe $($args -join ' '): $out" }; $out }
 function Quiet { & docker.exe @args 2>&1 | Out-Null }
 function InHost([int]$i, [string]$cmd) { Dk exec $hosts[$i] sh -c $cmd | Out-Null }
-# El retardo base (-LatencyMs) de un host; un host arrancado de nuevo vuelve sin qdisc.
-function Baseline([int]$i) { if ($LatencyMs -gt 0) { InHost $i "tc qdisc replace dev eth0 root netem delay ${LatencyMs}ms" } }
-# Quita el netem de un fallo y deja el retardo base.
-function ClearNetem([int]$i) { InHost $i 'tc qdisc del dev eth0 root 2>/dev/null; true'; Baseline $i }
+# El retardo base (-LatencyMs) de un host, con cola de netem amplia (el tope de 1000 paquetes tiraria rafagas y falsearia el p99); un host
+# arrancado de nuevo vuelve sin qdisc. Un host que no corre (no arranco o cayo) se anota y no para la prueba.
+function Baseline([int]$i) {
+    if ($LatencyMs -le 0) { return }
+    if ((& docker.exe inspect -f '{{.State.Running}}' $hosts[$i] 2>$null) -ne 'true') { Note "baseline delay skipped: h$i is not running"; return }
+    InHost $i "tc qdisc replace dev eth0 root netem delay ${LatencyMs}ms limit 100000"
+}
+# Quita el netem de un fallo: vuelve al retardo base (replace, sin hueco) o a ninguno.
+function ClearNetem([int]$i) { if ($LatencyMs -gt 0) { Baseline $i } else { InHost $i 'tc qdisc del dev eth0 root' } }
 
 function Cleanup {
     foreach ($c in $hosts + 'lsl-chaos-driver') { Quiet rm -f $c }
@@ -76,7 +84,7 @@ function HealAll {
     foreach ($i in 0..2) {
         Quiet unpause $hosts[$i]
         if ((& docker inspect -f '{{.State.Running}}' $hosts[$i]) -ne 'true') { Quiet start $hosts[$i] }
-        Quiet exec $hosts[$i] sh -c 'iptables -F INPUT; iptables -F OUTPUT; tc qdisc del dev eth0 root 2>/dev/null; true'
+        Quiet exec $hosts[$i] sh -c $(if ($LatencyMs -gt 0) { 'iptables -F INPUT; iptables -F OUTPUT' } else { 'iptables -F INPUT; iptables -F OUTPUT; tc qdisc del dev eth0 root 2>/dev/null; true' })
         Baseline $i
     }
 }
@@ -139,13 +147,13 @@ try {
                 InHost $a 'iptables -F INPUT; iptables -F OUTPUT'
             }
             'netem' {
-                InHost $a 'tc qdisc replace dev eth0 root netem delay 40ms 20ms loss 3%'
-                Note "netem h$a 40+-20 ms 3% loss ($hold s)"; Start-Sleep $hold
+                InHost $a "tc qdisc replace dev eth0 root netem delay $(40 + $LatencyMs)ms 20ms loss 3%"
+                Note "netem h$a $(40 + $LatencyMs)+-20 ms 3% loss ($hold s)"; Start-Sleep $hold
                 ClearNetem $a
             }
             'netem-all' {
-                foreach ($i in 0..2) { InHost $i 'tc qdisc replace dev eth0 root netem delay 20ms loss 1%' }
-                Note "netem all 20 ms 1% loss ($hold s)"; Start-Sleep $hold
+                foreach ($i in 0..2) { InHost $i "tc qdisc replace dev eth0 root netem delay $(20 + $LatencyMs)ms loss 1%" }
+                Note "netem all $(20 + $LatencyMs) ms 1% loss ($hold s)"; Start-Sleep $hold
                 foreach ($i in 0..2) { ClearNetem $i }
             }
             'restart-all' {
