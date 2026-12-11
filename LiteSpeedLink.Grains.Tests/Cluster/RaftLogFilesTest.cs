@@ -364,13 +364,53 @@ public class RaftLogFilesTest
         busy.LastIndex.Should().Be(index);
     }
 
-    // PG-3: un snapshot de hasta 1 MB (y dentro de un cuarto del segmento, para todos los del frame) va en el frame del copy-forward: un
-    // fsync para todas las particiones en vez de fichero, fsync y renombrado por cada una.
+    // PG-3: un snapshot de hasta 1 MB (y dentro de un cuarto del segmento, para todos los del frame) que cambio desde su ultima copia va en el
+    // frame del copy-forward: un fsync para todas las particiones en vez de fichero, fsync y renombrado por cada una.
     [Fact]
     public async Task ASnapshotUnder1MbIsInline()
     {
         using var dir = new TestDirectory();
-        byte[] medium = Enumerable.Range(0, 200_000).Select(i => (byte)i).ToArray();
+        long index = 0, quiet = 3;
+        byte[] last = Medium(2);
+        await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20))
+        {
+            Fresh(store, (1, 0), (1, 1));
+            store.StageEntries(1, 1, 1, [E(1, 1), E(1, 2), E(1, 3)], sync: false);
+            store.StageSnapshot(1, 1, new RaftSnapshot(2, 1, last), sync: false);
+            await CommitAsync(store);
+
+            for (int c = 0; c < 1200; c++)
+            {
+                store.StageEntries(1, 0, ++index, [E(1, (int)(index % 200), 10_000)], sync: false);
+                if (index % 10 == 0) store.StageSnapshot(1, 0, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
+                // Cada 100 commits la particion tranquila avanza y compacta: cada copy-forward encuentra su snapshot cambiado.
+                if (c % 100 == 50)
+                {
+                    store.StageEntries(1, 1, ++quiet, [E(1, (int)quiet)], sync: false);
+                    store.StageSnapshot(1, 1, new RaftSnapshot(quiet - 1, 1, last = Medium(quiet - 1)), sync: false);
+                }
+
+                await CommitAsync(store);
+            }
+
+            store.LogCopyForwards.Should().BeGreaterThan(2);
+        }
+
+        Directory.GetFiles(LogDir(dir), "snap-1-1-*").Should().BeEmpty("a changed 200 KB snapshot goes inside the copy-forward frame");
+        await using var reopened = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20);
+        var log = reopened.LoadLog(1, 1)!;
+        log.Snapshot!.Data.ToArray().Should().Equal(last);
+        Entries(log).Should().Equal((quiet, 1, (byte)quiet));
+        reopened.LoadLog(1, 0)!.LastIndex.Should().Be(index);
+    }
+
+    // Uno de 200 KB que no cambia va una vez en el frame y luego a su fichero, que el resto de copy-forwards solo referencian: no se reescribe
+    // en el WAL en cada vuelta de segmentos.
+    [Fact]
+    public async Task AnUnchangedLargeSnapshotMovesToItsFileOnce()
+    {
+        using var dir = new TestDirectory();
+        byte[] medium = Medium(2);
         long index = 0;
         await using (var store = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20))
         {
@@ -379,7 +419,7 @@ public class RaftLogFilesTest
             store.StageSnapshot(1, 1, new RaftSnapshot(2, 1, medium), sync: false);
             await CommitAsync(store);
 
-            for (int c = 0; c < 600; c++)
+            for (int c = 0; c < 1200; c++)
             {
                 store.StageEntries(1, 0, ++index, [E(1, (int)(index % 200), 10_000)], sync: false);
                 if (index % 10 == 0) store.StageSnapshot(1, 0, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
@@ -387,13 +427,14 @@ public class RaftLogFilesTest
             }
         }
 
-        Directory.GetFiles(LogDir(dir), "snap-1-1-*").Should().BeEmpty("a 200 KB snapshot goes inside the copy-forward frame");
+        Directory.GetFiles(LogDir(dir), "snap-1-1-*").Select(Path.GetFileName).Should().Equal("snap-1-1-2.bin");
         await using var reopened = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20);
         var quiet = reopened.LoadLog(1, 1)!;
         quiet.Snapshot!.Data.ToArray().Should().Equal(medium);
         Entries(quiet).Should().Equal((3, 1, 3));
-        reopened.LoadLog(1, 0)!.LastIndex.Should().Be(index);
     }
+
+    static byte[] Medium(long seed) => [.. Enumerable.Range(0, 200_000).Select(i => (byte)(i + seed))];
 
     // Revision: un log que no tiene todo lo que la replica confirmo (aprendiz a medias, unidad que fue Memory) no se entrega.
     [Fact]

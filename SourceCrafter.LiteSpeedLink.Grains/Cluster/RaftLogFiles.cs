@@ -32,8 +32,11 @@ internal sealed class RaftLogFiles : IDisposable
     // Snapshot con su contenido en el propio registro (copy-forward de uno pequeno): sin fichero, cubierto por el CRC y el fsync del frame.
     const byte InlineSnapshotKind = 5;
     // Tope por snapshot para ir en el frame; y, por copy-forward, un cuarto del segmento para todos: el frame no llena el segmento que libera.
-    // Fuera de el, cada snapshot paga fichero, fsync y renombrado con el commit parado (PG-3: 32 particiones de 50 KB, ~75 ms por copy-forward).
+    // Fuera de el, cada snapshot paga fichero, fsync y renombrado con el commit parado (PG-3, 32 particiones activas con snapshots de 50 KB:
+    // p99 del commit 2,2 -> 0,27 ms). Hasta AlwaysInlineMax va siempre en el frame; uno mayor solo si cambio desde su ultima copia en linea:
+    // si sigue igual va una vez a su fichero y desde ahi solo se referencia (no se reescribe en cada vuelta de segmentos).
     const int InlineSnapshotMax = 1024 * 1024;
+    const int AlwaysInlineMax = 16 * 1024;
     const byte ResetFlag = 1;
     // El log en disco de la particion esta completo (todo lo que la replica confirmo esta aqui): solo entonces se entrega a una replica.
     const byte TrustedFlag = 2;
@@ -89,6 +92,8 @@ internal sealed class RaftLogFiles : IDisposable
         public long Anchor;
         // Snapshot guardado en disco (-1 = ninguno) y su registro; el del log puede ser mas nuevo y aun no estar guardado.
         public long FileIndex = -1;
+        // Ultimo snapshot que fue en un frame (-1 = ninguno).
+        public long InlineIndex = -1;
         public long SnapshotLength;
         public uint SnapshotCrc;
         // Log completo: lo que la replica confirmo esta aqui (fresca, o aprendiz ya al dia). Si no, la replica vuelve como aprendiz.
@@ -465,13 +470,15 @@ internal sealed class RaftLogFiles : IDisposable
             log.Slice(log.FirstIndex, (int)(log.LastIndex - log.FirstIndex + 1), _slice);
             if (log.Snapshot is { } snapshot)
             {
-                if (snapshot.Data.Length <= InlineSnapshotMax && snapshot.Data.Length <= inlineBudget)
+                int size = snapshot.Data.Length;
+                if (size <= InlineSnapshotMax && size <= inlineBudget && (size <= AlwaysInlineMax || part.InlineIndex != snapshot.LastIndex))
                 {
-                    inlineBudget -= snapshot.Data.Length;
+                    inlineBudget -= size;
                     AppendInlineSnapshot(part, key, snapshot);
                     // El fichero anterior deja de hacer falta cuando este frame es durable (DeleteObsolete va tras el Sync).
                     if (part.FileIndex >= 0) _obsolete.Add(SnapshotPath(key.Unit, key.Partition, part.FileIndex));
                     part.FileIndex = -1;
+                    part.InlineIndex = snapshot.LastIndex;
                 }
                 else
                 {
@@ -821,6 +828,7 @@ internal sealed class RaftLogFiles : IDisposable
             {
                 log.Restore(inline);
                 part.FileIndex = -1;
+                part.InlineIndex = inline.LastIndex;
             }
             else if (mirror.Snapshot is { } placeholder)
             {
