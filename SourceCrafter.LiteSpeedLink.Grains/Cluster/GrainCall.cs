@@ -62,5 +62,29 @@ sealed class EventGrainCall<TKey, TState>(TKey key, TState state, long clock, ul
     internal override ReadOnlySpan<ReadOnlyMemory<byte>> Events => _events is null ? default : System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_events);
 }
 
+/// <summary>
+/// Escritor por hilo del codigo generado para el resultado y los eventos de un handler: <see cref="Rent"/>, escribir y <see cref="Take"/>
+/// (la copia exacta que se guarda) sin await entre medias, asi que el buffer no se asigna por llamada. Uno grande no queda en el hilo.
+/// </summary>
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class GrainBuffer
+{
+    [ThreadStatic] static System.Buffers.ArrayBufferWriter<byte>? t_buffer;
+
+    public static System.Buffers.ArrayBufferWriter<byte> Rent()
+    {
+        System.Buffers.ArrayBufferWriter<byte> buffer = t_buffer ??= new System.Buffers.ArrayBufferWriter<byte>(256);
+        buffer.ResetWrittenCount();
+        return buffer;
+    }
+
+    public static byte[] Take(System.Buffers.ArrayBufferWriter<byte> buffer)
+    {
+        byte[] bytes = buffer.WrittenSpan.ToArray();
+        if (buffer.Capacity > 64 * 1024) t_buffer = null;
+        return bytes;
+    }
+}
+
 // Lo devuelto por una llamada sin [Durable] se ignora; si lanza, se graba Failed con el mensaje en UTF-8.
 public delegate ValueTask<ReadOnlyMemory<byte>> GrainHandler<TKey, TState>(GrainCall<TKey, TState> call, ReadOnlyMemory<byte> args, CancellationToken token);

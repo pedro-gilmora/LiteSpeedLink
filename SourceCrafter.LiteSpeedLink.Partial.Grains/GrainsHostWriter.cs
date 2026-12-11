@@ -427,12 +427,12 @@ public sealed class GrainsHostWriter : LslHostWriter
 
             if (op.Result is { } result)
                 code.Append("\n    private static ").Append(Memory).Append(' ').Append(name).Append("_Result(").Append(Wire.Name(result)).Append(" value)\n    {\n")
-                    .Append("        var __buffer = new global::System.Buffers.ArrayBufferWriter<byte>(64);\n")
+                    .Append("        var __buffer = ").Append(Cluster).Append("GrainBuffer.Rent();\n")
                     .Append("        using (var __s = ").Append(Wire.WriterPool).Append(".Rent(null))\n        {\n")
                     .Append("            var __w = new ").Append(Wire.Writer).Append("<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buffer, __s);\n")
                     .Append("            ").Append(Wire.Write(result, "value")).Append("\n            __w.Flush();\n        }\n\n")
                     .Append("        // Copia exacta: el resultado queda guardado en el estado de dedup hasta retirarse.\n")
-                    .Append("        return __buffer.WrittenSpan.ToArray();\n    }\n");
+                    .Append("        return ").Append(Cluster).Append("GrainBuffer.Take(__buffer);\n    }\n");
 
             var arguments = string.Join(", ", op.Method.Parameters.Select(p =>
                 SymbolEqualityComparer.Default.Equals(p, op.Key) ? "__call.Key"
@@ -478,9 +478,9 @@ public sealed class GrainsHostWriter : LslHostWriter
                 code.Append("            __eventGrain.PublishedEvents = null;\n");
                 if (u.Disposal != 0) code.Append("            try\n            {\n");
                 code.Append("            if (!__call.Replaying)\n            foreach (var __event in __events)\n            {\n")
-                    .Append("                var __buffer = new global::System.Buffers.ArrayBufferWriter<byte>();\n")
+                    .Append("                var __buffer = ").Append(Cluster).Append("GrainBuffer.Rent();\n")
                     .Append("                ").Append(u.Field).Append("_Event.Write(__buffer, __event);\n")
-                    .Append("                __call.AddEvent(__buffer.WrittenSpan.ToArray());\n")
+                    .Append("                __call.AddEvent(").Append(Cluster).Append("GrainBuffer.Take(__buffer));\n")
                     .Append("            }\n");
                 if (u.Disposal != 0) code.Append("            }\n            finally\n            {\n");
             }

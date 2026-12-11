@@ -726,6 +726,18 @@ public class GeneratorTest
         Assert.Contains("__w.WriteUnmanaged((byte)1); __w.WriteString(__u);", string.Concat(r.Sources.Values));
     }
 
+    // PG-7: el resultado y cada evento se escriben en el buffer del hilo (GrainBuffer); solo se asigna la copia exacta que se guarda.
+    [Fact]
+    public void ResultsAndEventsReuseTheThreadBuffer()
+    {
+        var r = RunReplicated(Replicated(stateType: "CounterState, long"));
+        NoErrors(r);
+        string all = string.Concat(r.Sources.Values);
+        Assert.Contains("var __buffer = global::SourceCrafter.LiteSpeedLink.Grains.Cluster.GrainBuffer.Rent();", all);
+        Assert.Contains("return global::SourceCrafter.LiteSpeedLink.Grains.Cluster.GrainBuffer.Take(__buffer);", all);
+        Assert.Contains("__call.AddEvent(global::SourceCrafter.LiteSpeedLink.Grains.Cluster.GrainBuffer.Take(__buffer));", all);
+    }
+
     [Fact]
     public void DurableWithoutReplicationReportsLSLGR012()
     {
