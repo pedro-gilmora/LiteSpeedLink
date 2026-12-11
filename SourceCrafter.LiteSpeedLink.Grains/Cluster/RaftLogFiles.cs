@@ -32,7 +32,8 @@ internal sealed class RaftLogFiles : IDisposable
     // Snapshot con su contenido en el propio registro (copy-forward de uno pequeno): sin fichero, cubierto por el CRC y el fsync del frame.
     const byte InlineSnapshotKind = 5;
     // Tope por snapshot para ir en el frame; y, por copy-forward, un cuarto del segmento para todos: el frame no llena el segmento que libera.
-    const int InlineSnapshotMax = 16 * 1024;
+    // Fuera de el, cada snapshot paga fichero, fsync y renombrado con el commit parado (PG-3: 32 particiones de 50 KB, ~75 ms por copy-forward).
+    const int InlineSnapshotMax = 1024 * 1024;
     const byte ResetFlag = 1;
     // El log en disco de la particion esta completo (todo lo que la replica confirmo esta aqui): solo entonces se entrega a una replica.
     const byte TrustedFlag = 2;
