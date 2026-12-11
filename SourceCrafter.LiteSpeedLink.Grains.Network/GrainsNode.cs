@@ -49,7 +49,7 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     /// el mismo tope y la misma cuenta que la clave de PostgresGrainStorage. Por encima el cuerpo se rechaza antes de la replica
     /// (<see cref="RejectedCalls"/>).
     /// </summary>
-    public const int MaxKeyBytes = 2048;
+    public const int MaxKeyBytes = Placement.MaxKeyBytes;
 
     readonly GrainsHost _host;
     readonly LslRaftTransport _transport;

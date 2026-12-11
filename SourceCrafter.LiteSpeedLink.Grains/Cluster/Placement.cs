@@ -10,13 +10,21 @@ public static class Placement
     [ThreadStatic] static ArrayBufferWriter<byte>? _keyBuffer;
     const int MaxRetainedKeyBufferBytes = 4 * 1024;
 
+    /// <summary>Tope de una clave de grain replicado codificada (codec de clave, prefijo incluido): el host rechaza las mayores (S1).</summary>
+    public const int MaxKeyBytes = 2048;
+
     public static int Partition<TKey, TCodec>(TKey key, int partitions)
+        where TCodec : struct, IKeyCodec<TKey> => Partition<TKey, TCodec>(key, partitions, out _);
+
+    /// <summary>Como <see cref="Partition{TKey, TCodec}(TKey, int)"/>, con los bytes de la clave codificada.</summary>
+    public static int Partition<TKey, TCodec>(TKey key, int partitions, out int keyBytes)
         where TCodec : struct, IKeyCodec<TKey>
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(partitions, 1);
         ArrayBufferWriter<byte> writer = _keyBuffer ??= new ArrayBufferWriter<byte>(64);
         writer.ResetWrittenCount();
         TCodec.Write(writer, key);
+        keyBytes = writer.WrittenCount;
         ulong hash = StableHash.Hash(writer.WrittenSpan);
         // Una clave grande deja el buffer crecido: se descarta para no retener memoria en el hilo.
         if (writer.Capacity > MaxRetainedKeyBufferBytes) _keyBuffer = null;

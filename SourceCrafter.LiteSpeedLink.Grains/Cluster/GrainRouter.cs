@@ -222,7 +222,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            partition = PartitionOf(Placement.Partition<TKey, TCodec>(key, _partitions));
+            partition = PartitionOf(Partition(key));
         }
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, _stopping);
@@ -391,7 +391,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            partition = PartitionOf(Placement.Partition<TKey, TCodec>(key, _partitions));
+            partition = PartitionOf(Partition(key));
             cursor = maxStalenessMs > 0 ? _readCursor++ : 0;
         }
 
@@ -580,10 +580,20 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     {
         if (_keys.TryGetValue(key, out KeyState? state)) return state;
 
-        int partition = Placement.Partition<TKey, TCodec>(key, _partitions);
+        int partition = Partition(key);
         state = new KeyState(key, PartitionOf(partition));
         _keys.Add(key, state);
         return state;
+    }
+
+    // Una clave mayor que Placement.MaxKeyBytes la rechaza el host como cuerpo invalido (el router lo veria como host perdido y repetiria la
+    // llamada para siempre): falla aqui, antes de tomar seq.
+    int Partition(TKey key)
+    {
+        int partition = Placement.Partition<TKey, TCodec>(key, _partitions, out int keyBytes);
+        if (keyBytes > Placement.MaxKeyBytes)
+            throw new ArgumentException($"A replicated grain key encodes to {keyBytes} bytes; the limit is {Placement.MaxKeyBytes}.", nameof(key));
+        return partition;
     }
 
     PartitionState PartitionOf(int partition)

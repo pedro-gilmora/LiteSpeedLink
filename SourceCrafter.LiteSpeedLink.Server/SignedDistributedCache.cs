@@ -45,10 +45,11 @@ public sealed class SignedDistributedCache(IDistributedCache inner, ReadOnlyMemo
         return stored;
     }
 
-    // ponytail: la clave de L2 se reserva en stackalloc; las de DistributedServerCache son de longitud fija. Una clave de cientos de KB pediria ArrayPool.
+    // Claves de L2 de DistributedServerCache: cortas y de longitud fija, en la pila; una mas larga (usuario directo del decorador) va al heap.
     void Sign(string key, ReadOnlySpan<byte> value, Span<byte> tag)
     {
-        Span<byte> name = stackalloc byte[Encoding.UTF8.GetMaxByteCount(key.Length)];
+        int max = Encoding.UTF8.GetMaxByteCount(key.Length);
+        Span<byte> name = max <= 512 ? stackalloc byte[512] : new byte[max];
         Span<byte> entryKey = stackalloc byte[TagSize];
         HMACSHA256.HashData(_key, name[..Encoding.UTF8.GetBytes(key, name)], entryKey);
         HMACSHA256.HashData(entryKey, value, tag);

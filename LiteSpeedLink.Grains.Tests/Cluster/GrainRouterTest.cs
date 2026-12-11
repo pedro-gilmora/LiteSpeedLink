@@ -932,6 +932,41 @@ public class GrainRouterTest
         calls.Should().OnlyContain(call => !call.IsCompleted);
     }
 
+    // S1 (tarea 4): el host rechaza como cuerpo invalido una clave de mas de Placement.MaxKeyBytes, y el router lo veria como host perdido y
+    // repetiria la llamada en cada replica para siempre. Falla en el router, antes de tomar seq; una clave en el limite pasa.
+    [Fact]
+    public async Task AKeyOverTheLimitFailsBeforeSending()
+    {
+        var connector = new StringConnector();
+        await using var router = new GrainRouter<string, NullableStringCodec>(Topology, Unit, 1, 3, connector, new GrainRouterOptions(), clientId: 7);
+        // El codec escribe 4 bytes de longitud y el texto.
+        string over = new('k', Placement.MaxKeyBytes - 3), fits = new('k', Placement.MaxKeyBytes - 4);
+
+        FluentActions.Invoking(() => router.CallAsync(over, false, Encode(1), default)).Should().Throw<ArgumentException>().WithMessage("*2049 bytes*");
+        await FluentActions.Awaiting(() => router.ReadAsync(over, 0, Encode(1), default).AsTask()).Should().ThrowAsync<ArgumentException>();
+        router.PendingCalls.Should().Be(0);
+        connector.Calls.Should().Be(0);
+
+        Decode(await router.CallAsync(fits, false, Encode(1), default).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(1);
+    }
+
+    sealed class StringConnector : IGrainConnector<string>
+    {
+        public int Calls;
+
+        public ValueTask<GrainReply> CallAsync(int hostIndex, CallRequest<string> request, ReadOnlyMemory<byte> args, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            return Ok(request.Seq, 1);
+        }
+
+        public ValueTask<GrainReply> ReadAsync(int hostIndex, string key, ReadOnlyMemory<byte> args, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            return Ok(0, 1);
+        }
+    }
+
     [Fact]
     public async Task ThePendingCountReturnsToZeroAfterRecovery()
     {
