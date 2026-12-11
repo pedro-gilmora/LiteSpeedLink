@@ -42,6 +42,8 @@ param(
     [string]$Election = '',
     # Retardo base de salida de cada host (tc netem; la linea base entre zonas de las tareas 19-20): vuelve tras curar cada fallo. 0 = sin retardo.
     [int]$LatencyMs = 0,
+    # Deliver de Raft en vuelo por par en los hosts (GrainsOptions.PeerWindow).
+    [int]$PeerWindow = 1,
     [string]$Name = "seed$Seed",
     [string]$Out = "$PSScriptRoot\bin\chaos",
     [string]$Image = 'lsl-chaos',
@@ -105,7 +107,7 @@ try {
     Dk network create --subnet 10.77.0.0/24 $net | Out-Null
     Dk run --rm -v lsl-chaos-certs:/certs $Image certs /certs | Out-Null
     foreach ($i in 0..2) {
-        Dk run -d --name $hosts[$i] --network $net --ip $ips[$i] --cap-add NET_ADMIN -e "LEDGER_PAD_BYTES=$PadBytes" -e "CHAOS_ELECTION=$Election" -v lsl-chaos-certs:/certs -v "lsl-chaos-data${i}:/data" `
+        Dk run -d --name $hosts[$i] --network $net --ip $ips[$i] --cap-add NET_ADMIN -e "LEDGER_PAD_BYTES=$PadBytes" -e "CHAOS_ELECTION=$Election" -e "CHAOS_PEER_WINDOW=$PeerWindow" -v lsl-chaos-certs:/certs -v "lsl-chaos-data${i}:/data" `
             $Image host $i /certs /data | Out-Null
         Baseline $i
     }
@@ -113,7 +115,7 @@ try {
     $mode = if ($Rate -gt 0) { @('load', '/certs', $Seconds, $Rate, $Accounts, $Hot, $Seed, "/report/report-$Name.json") }
             else { @('driver', '/certs', $Seconds, $Workers, $Accounts, $Seed, "/report/report-$Name.json") }
     Dk run -d --name lsl-chaos-driver --network $net --ip $driverIp -v lsl-chaos-certs:/certs -v "${Out}:/report" $Image @mode | Out-Null
-    Note "cluster up; $($mode[0]) $Seconds s, rate $Rate, $Workers workers, $Accounts accounts, seed $Seed, latency $LatencyMs ms, faults $($Faults -join ',')"
+    Note "cluster up; $($mode[0]) $Seconds s, rate $Rate, $Workers workers, $Accounts accounts, seed $Seed, latency $LatencyMs ms, peer window $PeerWindow, faults $($Faults -join ',')"
 
     $rng = [Random]::new($Seed)
     $clock = [Diagnostics.Stopwatch]::StartNew()

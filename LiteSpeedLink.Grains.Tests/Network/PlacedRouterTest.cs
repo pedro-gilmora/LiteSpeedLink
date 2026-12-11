@@ -339,9 +339,9 @@ public sealed class PlacedRouterTest
     }
 
     // Transporte de Raft del host 0 hacia el par falso 1 (el 0 solo da la direccion propia).
-    static LslRaftTransport Transport(FakePeers peers) => new(
+    static LslRaftTransport Transport(FakePeers peers, int window = 1) => new(
         new GrainTopology(1, [new GrainHostInfo($"{peers[0].Ip}:{peers[0].Port}", null), new GrainHostInfo($"{peers[1].Ip}:{peers[1].Port}", null)]),
-        0, ClientCert, Ca);
+        0, ClientCert, Ca, peerWindow: window);
 
     // Siempre hay algo en cola hacia el par 1, como con los latidos de Raft.
     static async Task SendFor(LslRaftTransport transport, TimeSpan duration, Func<bool>? until = null)
@@ -351,6 +351,25 @@ public sealed class PlacedRouterTest
         {
             await transport.SendAsync(1, new byte[] { 1 }, default);
             await Task.Delay(10);
+        }
+    }
+
+    /// <summary>
+    /// PG-1: con ventana N hay N Deliver en vuelo hacia un par que no los responde (el falso los registra en Others), cada uno con las tramas
+    /// llegadas mientras tanto; con la ventana por defecto, uno. Nada vence antes de 2 s (SendTimeoutMs).
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task AWindowKeepsThatManyDeliversInFlight()
+    {
+        foreach (int window in new[] { 1, 4 })
+        {
+            await using var peers = new FakePeers(2, Ca);
+            await using LslRaftTransport transport = Transport(peers, window);
+
+            await SendFor(transport, TimeSpan.FromMilliseconds(600));
+
+            peers[1].Others.Count.Should().Be(window);
+            transport.Stats(1).Failed.Should().Be(0);
         }
     }
 

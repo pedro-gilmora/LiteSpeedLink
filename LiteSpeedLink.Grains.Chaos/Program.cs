@@ -60,7 +60,10 @@ static async Task<int> HostAsync(int self, string certs, string data)
         && election.Split(',') is [var min, var max, var heartbeat]
         ? new RaftOptions { ElectionTimeoutMinMs = int.Parse(min), ElectionTimeoutMaxMs = int.Parse(max), HeartbeatIntervalMs = int.Parse(heartbeat) }
         : null;
-    ChaosHost.Next = new GrainsSetup(Cluster.Options(self, data), Cluster.Load(certs, $"host-{self}"), Cluster.Load(certs, "ca")) { Raft = raft };
+    GrainsOptions options = Cluster.Options(self, data);
+    // CHAOS_PEER_WINDOW: Deliver en vuelo por par (GrainsOptions.PeerWindow; los tres hosts igual).
+    if (Environment.GetEnvironmentVariable("CHAOS_PEER_WINDOW") is { Length: > 0 } window) options.PeerWindow = int.Parse(window);
+    ChaosHost.Next = new GrainsSetup(options, Cluster.Load(certs, $"host-{self}"), Cluster.Load(certs, "ca")) { Raft = raft };
     // Puerto LSL por host: en local (sin contenedores) los tres escuchan en la misma maquina. El cliente no lo usa.
     TcpListener listener = ChaosHost.Start(Cluster.LslPort + self);
     var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

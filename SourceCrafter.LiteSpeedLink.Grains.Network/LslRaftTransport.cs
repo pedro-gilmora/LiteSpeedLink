@@ -16,23 +16,26 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
     readonly PeerSendQueue?[] _queues;
     readonly ClusterCredentials _credentials;
     readonly long _cluster;
+    readonly int _window;
     Action<int, ReadOnlyMemory<byte>>? _receive;
 
     public LslRaftTransport(GrainTopology topology, int selfIndex, X509Certificate2 certificate, X509Certificate2 clusterCa,
-        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs)
-        : this(topology, selfIndex, ClusterCredentials.Of(new GrainsOptions { ConnectTimeoutMs = connectTimeoutMs }, certificate, clusterCa, host: true))
+        int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, int peerWindow = 1)
+        : this(topology, selfIndex, ClusterCredentials.Of(new GrainsOptions { ConnectTimeoutMs = connectTimeoutMs }, certificate, clusterCa, host: true), peerWindow)
     {
     }
 
-    internal LslRaftTransport(GrainTopology topology, int selfIndex, ClusterCredentials credentials)
+    internal LslRaftTransport(GrainTopology topology, int selfIndex, ClusterCredentials credentials, int peerWindow = 1)
     {
         ArgumentNullException.ThrowIfNull(topology);
         ArgumentOutOfRangeException.ThrowIfNegative(selfIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(selfIndex, topology.Count);
+        ArgumentOutOfRangeException.ThrowIfLessThan(peerWindow, 1);
         PeerWire.Ensure();
         _self = selfIndex;
         _credentials = credentials;
         _cluster = (long)topology.Genesis;
+        _window = peerWindow;
         _queues = new PeerSendQueue?[topology.Capacity];
         AddHosts(topology);
     }
@@ -49,7 +52,7 @@ public sealed class LslRaftTransport : IRaftTransport, IAsyncDisposable
                 string address = topology.Hosts[i].Address;
                 _ = GrainsAddress.Parse(address);
                 int peer = i;
-                Volatile.Write(ref _queues[i], new PeerSendQueue(() => GrainsPeerLink.Connect(address, _credentials), _cluster, () => PeerLost?.Invoke(peer)));
+                Volatile.Write(ref _queues[i], new PeerSendQueue(() => GrainsPeerLink.Connect(address, _credentials), _cluster, () => PeerLost?.Invoke(peer), _window));
             }
         }
     }

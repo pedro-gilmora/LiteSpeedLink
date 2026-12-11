@@ -67,6 +67,12 @@ public sealed class GrainsOptions
     public int ConnectTimeoutMs { get; set; } = DefaultConnectTimeoutMs;
 
     /// <summary>
+    /// Deliver de Raft en vuelo por par: con mas de 1 un lote nuevo sale sin esperar la respuesta del anterior (los lotes pueden llegar
+    /// desordenados; Raft lo tolera). Pensado para hosts entre zonas (RTT alto); en una red local no mejora nada. Por defecto 1. Solo el host.
+    /// </summary>
+    public int PeerWindow { get; set; } = 1;
+
+    /// <summary>
     /// TCP keepalive de los enlaces entre hosts y de los clientes (los dos extremos): tras estos segundos sin trafico el SO sondea al par cada
     /// <see cref="KeepAliveIntervalSeconds"/>, y tras <see cref="KeepAliveRetryCount"/> sondas sin respuesta la conexion cae (el cliente
     /// marca al host sospechoso). Detecta un host apagado o una red cortada (sin RST) aunque el enlace este ocioso. Solo sondea enlaces

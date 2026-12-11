@@ -972,6 +972,34 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         cluster.Units[0]!.LiveReplicas.Should().Be(0);
     }
 
+    // PG-1: con 4 Deliver en vuelo por par los lotes pueden llegar desordenados (Raft lo tolera): 10.000 llamadas durables dejan en los tres
+    // hosts el mismo indice aplicado por particion y el mismo estado en cada clave.
+    [LoopbackAliasFact]
+    public async Task APeerWindowKeepsTheLogIdentical()
+    {
+        const int keys = 50, calls = 200;
+        await using var cluster = new NetworkCluster(peerWindow: 4);
+        for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
+        await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
+        await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, cluster.Partitions, 3, new GrainRouterOptions());
+
+        await Task.WhenAll(Enumerable.Range(1, keys).Select(async key =>
+        {
+            for (int i = 1; i <= calls; i++) BinaryPrimitives.ReadInt64LittleEndian((await router.CallAsync(key, true, Args(1, 1), default)).Span).Should().Be(i);
+        }));
+
+        Eventually(() => Enumerable.Range(0, cluster.Partitions).All(p => cluster.Units.Select(u => u!.Replica(p)?.AppliedIndex ?? -1).Distinct().Count() == 1), 30_000);
+        for (long key = 1; key <= keys; key++)
+        {
+            int partition = cluster.Units[0]!.PartitionOf(key);
+            foreach (var unit in cluster.Units)
+            {
+                long value = await unit!.Replica(partition)!.ReadStateAsync(s => s.TryGetState(key, out ReadOnlyMemory<byte> state) ? BinaryPrimitives.ReadInt64LittleEndian(state.Span) : -1);
+                value.Should().Be(calls);
+            }
+        }
+    }
+
     [LoopbackAliasFact]
     public async Task LargeBacklogCatchesUpAcrossPartitions()
     {
@@ -1724,7 +1752,8 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
     /// <summary>Tres hosts (127.0.0.1-3, puertos libres) con su archivo de estado; arranca los pedidos y libera todo al final.</summary>
     sealed class NetworkCluster(int? port1 = null, int partitions = Partitions, PartitionOptions? partitionOptions = null,
         int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs, bool handoff = true,
-        GrainOperation<long, CounterState>[]? operations = null, bool publishesEvents = false, int maxSubscriptions = 10_000, int? maxHosts = null, GrainDurability durability = GrainDurability.LocalLog) : IAsyncDisposable
+        GrainOperation<long, CounterState>[]? operations = null, bool publishesEvents = false, int maxSubscriptions = 10_000, int? maxHosts = null, GrainDurability durability = GrainDurability.LocalLog,
+        int peerWindow = 1) : IAsyncDisposable
     {
         readonly int[] _ports = [FreePort(Ip(0)), port1 ?? FreePort(Ip(1)), FreePort(Ip(2)), FreePort(Ip(3))];
         readonly TestDirectory[] _dirs = [new(), new(), new(), new()];
@@ -1747,6 +1776,7 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
             Self = self,
             StatePath = self is int i ? _dirs[i].File : null,
             ConnectTimeoutMs = connectTimeoutMs,
+            PeerWindow = peerWindow,
             MaxSubscriptions = maxSubscriptions,
             ExistingCluster = Existing,
             // Sin handoff, parar un host es una caida para el cluster.
