@@ -59,8 +59,9 @@ public class GrainClientSessionTest
     public void AnEvictedKeyResumesAboveTheFloor()
     {
         var session = new GrainClientSession<long>(Client, maxIdleKeys: 2);
-        long[] lasts = [3, 1, 5, 1, 2];
-        for (int k = 0; k < lasts.Length; k++) Compact(session, k + 1, (int)lasts[k]);
+        int[] calls = [3, 1, 5, 1, 2];
+        // Ultimo seq real de cada clave: las que entran tras un olvido ya empiezan en el suelo.
+        long[] lasts = calls.Select((n, k) => Compact(session, k + 1, n)).ToArray();
 
         CallRequest<long>[] resumed = Enumerable.Range(0, lasts.Length).Select(k => session.Next(k + 1, false, Payload(9))).ToArray();
 
@@ -72,16 +73,19 @@ public class GrainClientSessionTest
         resumed.Where((request, k) => request.Seq > lasts[k] + 1).Should().NotBeEmpty("an evicted key resumes at the floor, above its own last seq");
     }
 
-    // Llamadas respondidas y cubiertas, y la clave compactada con last = calls.
-    static void Compact(GrainClientSession<long> session, long key, int calls)
+    // Llamadas respondidas y cubiertas, y la clave compactada; devuelve su ultimo seq.
+    static long Compact(GrainClientSession<long> session, long key, int calls)
     {
+        long last = 0;
         for (int i = 0; i < calls; i++)
         {
             CallRequest<long> request = session.Next(key, false, Payload(1));
             session.OnReply(key, request.Seq, CallStatus.Ok, request.Seq);
+            last = request.Seq;
         }
 
         session.TryCompact(key).Should().BeTrue();
+        return last;
     }
 
     [Fact]
