@@ -34,7 +34,8 @@ internal sealed class RaftLogFiles : IDisposable
     // Tope por snapshot para ir en el frame; y, por copy-forward, un cuarto del segmento para todos: el frame no llena el segmento que libera.
     // Fuera de el, cada snapshot paga fichero, fsync y renombrado con el commit parado (PG-3, 32 particiones activas con snapshots de 50 KB:
     // p99 del commit 2,2 -> 0,27 ms). Hasta AlwaysInlineMax va siempre en el frame; uno mayor solo si cambio desde su ultima copia en linea:
-    // si sigue igual va una vez a su fichero y desde ahi solo se referencia (no se reescribe en cada vuelta de segmentos).
+    // si sigue igual va una vez a su fichero y desde ahi solo se referencia (no se reescribe en cada vuelta de segmentos). Uno que ya tiene su
+    // fichero (reabierto, instalado o sin hueco en el frame) tampoco vuelve al frame mientras no cambie.
     const int InlineSnapshotMax = 1024 * 1024;
     const int AlwaysInlineMax = 16 * 1024;
     const byte ResetFlag = 1;
@@ -471,7 +472,8 @@ internal sealed class RaftLogFiles : IDisposable
             if (log.Snapshot is { } snapshot)
             {
                 int size = snapshot.Data.Length;
-                if (size <= InlineSnapshotMax && size <= inlineBudget && (size <= AlwaysInlineMax || part.InlineIndex != snapshot.LastIndex))
+                if (size <= InlineSnapshotMax && size <= inlineBudget
+                    && (size <= AlwaysInlineMax || (part.InlineIndex != snapshot.LastIndex && part.FileIndex != snapshot.LastIndex)))
                 {
                     inlineBudget -= size;
                     AppendInlineSnapshot(part, key, snapshot);

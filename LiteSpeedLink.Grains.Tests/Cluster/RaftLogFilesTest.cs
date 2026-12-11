@@ -428,8 +428,27 @@ public class RaftLogFilesTest
         }
 
         Directory.GetFiles(LogDir(dir), "snap-1-1-*").Select(Path.GetFileName).Should().Equal("snap-1-1-2.bin");
-        await using var reopened = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20);
-        var quiet = reopened.LoadLog(1, 1)!;
+        string file = Path.Combine(LogDir(dir), "snap-1-1-2.bin");
+        DateTime written = File.GetLastWriteTimeUtc(file);
+
+        // Reabierto, el snapshot ya tiene su fichero: los copy-forwards siguientes lo referencian, sin volver al frame ni reescribirlo.
+        await using (var reopened = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20))
+        {
+            long copies = reopened.LogCopyForwards;
+            for (int c = 0; c < 1200; c++)
+            {
+                reopened.StageEntries(1, 0, ++index, [E(1, (int)(index % 200), 10_000)], sync: false);
+                if (index % 10 == 0) reopened.StageSnapshot(1, 0, new RaftSnapshot(index - 2, 1, new byte[] { (byte)c }), sync: false);
+                await CommitAsync(reopened);
+            }
+
+            reopened.LogCopyForwards.Should().BeGreaterThan(copies + 2);
+        }
+
+        Directory.GetFiles(LogDir(dir), "snap-1-1-*").Select(Path.GetFileName).Should().Equal("snap-1-1-2.bin");
+        File.GetLastWriteTimeUtc(file).Should().Be(written, "an unchanged snapshot that has its file is only referenced");
+        await using var again = new FileRaftStateStore(dir.File, logFlushMs: 0, logSegmentBytes: 1 << 20);
+        var quiet = again.LoadLog(1, 1)!;
         quiet.Snapshot!.Data.ToArray().Should().Equal(medium);
         Entries(quiet).Should().Equal((3, 1, 3));
     }
