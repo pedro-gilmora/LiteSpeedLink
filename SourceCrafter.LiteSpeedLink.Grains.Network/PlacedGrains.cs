@@ -307,16 +307,24 @@ static class CallDeadline
 internal readonly record struct PlacedRequest(long Epoch, int Unit, byte[] Body, int Length)
 {
     public static readonly Action<IBufferWriter<byte>, PlacedRequest> Write = static (writer, request) =>
+        WriteBody(writer, request.Epoch, request.Unit, default, request.Body.AsSpan(0, request.Length));
+
+    /// <summary>
+    /// Argumentos <c>(long epoch, int unit, byte[] body)</c> de <see cref="IGrainsPeer"/> (Invoke y Read) en el formato de MemoryPack, con el
+    /// cuerpo <c>[head][rest]</c> escrito directamente en la trama.
+    /// </summary>
+    public static void WriteBody(IBufferWriter<byte> writer, long epoch, int unit, ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest)
     {
         const int Head = sizeof(long) + sizeof(int) + sizeof(int);
-        Span<byte> head = writer.GetSpan(Head);
-        BinaryPrimitives.WriteInt64LittleEndian(head, request.Epoch);
-        BinaryPrimitives.WriteInt32LittleEndian(head[sizeof(long)..], request.Unit);
+        Span<byte> span = writer.GetSpan(Head);
+        BinaryPrimitives.WriteInt64LittleEndian(span, epoch);
+        BinaryPrimitives.WriteInt32LittleEndian(span[sizeof(long)..], unit);
         // Cabecera de coleccion de MemoryPack: la longitud del byte[].
-        BinaryPrimitives.WriteInt32LittleEndian(head[(sizeof(long) + sizeof(int))..], request.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(span[(sizeof(long) + sizeof(int))..], head.Length + rest.Length);
         writer.Advance(Head);
-        writer.Write(request.Body.AsSpan(0, request.Length));
-    };
+        if (!head.IsEmpty) writer.Write(head);
+        writer.Write(rest);
+    }
 }
 
 // Respuesta copiada del buffer del transporte a uno del pool (el lector de LSL no lleva estado para decodificar alli el resultado).

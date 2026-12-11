@@ -66,6 +66,12 @@ public sealed partial class GrainsPeerLink
     /// </summary>
     internal const long InvokeOpId = -652525487;
 
+    /// <summary>
+    /// Id de LSL de <see cref="IGrainsPeer.Read"/>, copiado a mano como <see cref="InvokeOpId"/> (las llamadas y lecturas replicadas
+    /// escriben tambien el cuerpo en la trama). <c>PlacedRouterTest.ReplicatedCallsMatchTheGeneratedInvokeAndRead</c> lo fija.
+    /// </summary>
+    internal const long ReadOpId = -188125015;
+
     /// <summary>La conexion del cliente generado (su campo <c>__connection</c>).</summary>
     internal Client.TcpConnection Connection => __connection;
 

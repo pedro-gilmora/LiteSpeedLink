@@ -511,8 +511,9 @@ public sealed class GrainsClient : IAsyncDisposable
 }
 
 /// <summary>
-/// <see cref="IGrainConnector{TKey}"/> sobre <see cref="IGrainsPeer.Invoke"/>: cuerpo <c>[prefijo GrainWire][clave][args]</c> en un
-/// array propio (MemoryPack lo copia a la trama). Una conexion rota o un host que rechaza lanza (perdida del host para el router).
+/// <see cref="IGrainConnector{TKey}"/> sobre <see cref="IGrainsPeer.Invoke"/> y <see cref="IGrainsPeer.Read"/>: cuerpo
+/// <c>[prefijo GrainWire][clave][args]</c> (lectura: <c>[clave][args]</c>) escrito directamente en la trama, sin array del cuerpo (como
+/// <see cref="PlacedRequest"/>). Una conexion rota o un host que rechaza lanza (perdida del host para el router).
 /// </summary>
 internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int unit) : IGrainConnector<TKey>
     where TCodec : struct, IKeyCodec<TKey>
@@ -524,30 +525,57 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
     {
         GrainsPeerLink link = client.Link(hostIndex);
         client.Sent(hostIndex);
-        return PooledMap<byte[], GrainReply>.Run(link.GrainsPeer.InvokeAsync(client.ClusterId, unit, Body(request, args.Span), token), Reply, client.Mark(hostIndex));
+        return PooledMap<GrainReply, GrainReply>.Run(link.Connection.GetRawAsync(GrainsPeerLink.InvokeOpId, new Body(client.ClusterId, unit, request, args), WriteCall, ReadReply, token),
+            Heard, client.Mark(hostIndex));
     }
 
     // La respuesta cuenta como senal de vida del host (vigilancia de silencio de GrainsClient).
-    static readonly Func<byte[], object?, GrainReply> Reply = static (response, mark) =>
+    static readonly Func<GrainReply, object?, GrainReply> Heard = static (reply, mark) =>
     {
         ((GrainsClient.HostMark)mark!).Heard();
-        return GrainWire.ReadResponse(response);
+        return reply;
     };
 
-    static byte[] Body(in CallRequest<TKey> request, ReadOnlySpan<byte> args)
+    // Lo que escribe la llamada (los args los guarda el router hasta confirmarla: siguen validos si LSL la escribe tras conectar).
+    readonly record struct Body(long Epoch, int Unit, CallRequest<TKey> Request, ReadOnlyMemory<byte> Args);
+
+    static readonly Action<IBufferWriter<byte>, Body> WriteCall = static (writer, body) =>
+    {
+        ArrayBufferWriter<byte> head = Head();
+        GrainWire.WriteRequestPrefix(head, body.Request.ClientId, body.Request.Seq, body.Request.ClientAck);
+        TCodec.Write(head, body.Request.Key);
+        PlacedRequest.WriteBody(writer, body.Epoch, body.Unit, head.WrittenSpan, body.Args.Span);
+    };
+
+    // [clave][id de op][argumentos]: sin prefijo de sesion.
+    static readonly Action<IBufferWriter<byte>, Body> WriteRead = static (writer, body) =>
+    {
+        ArrayBufferWriter<byte> head = Head();
+        TCodec.Write(head, body.Request.Key);
+        PlacedRequest.WriteBody(writer, body.Epoch, body.Unit, head.WrittenSpan, body.Args.Span);
+    };
+
+    static ArrayBufferWriter<byte> Head()
     {
         ArrayBufferWriter<byte> head = t_head ??= new ArrayBufferWriter<byte>(64);
         head.ResetWrittenCount();
-        GrainWire.WriteRequestPrefix(head, request.ClientId, request.Seq, request.ClientAck);
-        TCodec.Write(head, request.Key);
-        return Concat(head, args);
+        return head;
     }
+
+    // byte[] de MemoryPack: [longitud, 4 bytes LE][respuesta de GrainWire], copiada a su array (el resultado de la respuesta lo referencia).
+    static readonly RawReader<GrainReply> ReadReply = static body =>
+    {
+        int length = body.Length >= sizeof(int) ? BinaryPrimitives.ReadInt32LittleEndian(body) : -1;
+        if (length < 0 || length > body.Length - sizeof(int)) throw new InvalidDataException("Malformed grain reply.");
+        return GrainWire.ReadResponse(body.Slice(sizeof(int), length).ToArray());
+    };
 
     public ValueTask<GrainReply> ReadAsync(int hostIndex, TKey key, ReadOnlyMemory<byte> args, CancellationToken token)
     {
         GrainsPeerLink link = client.Link(hostIndex);
         client.Sent(hostIndex);
-        return PooledMap<byte[], GrainReply>.Run(link.GrainsPeer.ReadAsync(client.ClusterId, unit, ReadBody(key, args.Span), token), Reply, client.Mark(hostIndex));
+        return PooledMap<GrainReply, GrainReply>.Run(link.Connection.GetRawAsync(GrainsPeerLink.ReadOpId, new Body(client.ClusterId, unit, new CallRequest<TKey>(0, key, 0, 0, false), args),
+            WriteRead, ReadReply, token), Heard, client.Mark(hostIndex));
     }
 
     // Una suscripcion abierta mantiene vigilado a su host aunque no lleguen eventos; cada elemento cuenta como senal de vida.
@@ -584,23 +612,6 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         {
             client.Subscribed(hostIndex, -1);
         }
-    }
-
-    // [clave][id de op][argumentos]: sin prefijo de sesion.
-    static byte[] ReadBody(TKey key, ReadOnlySpan<byte> args)
-    {
-        ArrayBufferWriter<byte> head = t_head ??= new ArrayBufferWriter<byte>(64);
-        head.ResetWrittenCount();
-        TCodec.Write(head, key);
-        return Concat(head, args);
-    }
-
-    static byte[] Concat(ArrayBufferWriter<byte> head, ReadOnlySpan<byte> args)
-    {
-        var body = new byte[head.WrittenCount + args.Length];
-        head.WrittenSpan.CopyTo(body);
-        args.CopyTo(body.AsSpan(head.WrittenCount));
-        return body;
     }
 }
 

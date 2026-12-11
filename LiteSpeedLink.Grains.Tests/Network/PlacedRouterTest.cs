@@ -284,6 +284,60 @@ public sealed class PlacedRouterTest
         requests[0].Should().Equal(requests[1], "the hand-written placed request is the generated Invoke request");
     }
 
+    /// <summary>
+    /// PG-7: las llamadas y lecturas replicadas tambien escriben el cuerpo en la trama (<c>GrainsPeerLink.InvokeOpId</c> y <c>ReadOpId</c>,
+    /// copiados a mano): llegan byte a byte igual que <c>GrainsPeer.InvokeAsync</c> y <c>ReadAsync</c> generados con el mismo cuerpo.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task ReplicatedCallsMatchTheGeneratedInvokeAndRead()
+    {
+        await using var peers = new FakePeers(1, Ca);
+        peers[0].Reply = static _ =>
+        {
+            var reply = new ArrayBufferWriter<byte>();
+            GrainWire.WriteResponse(reply, new GrainReply(SourceCrafter.LiteSpeedLink.Replication.CallStatus.Ok, 1, 0, 0, default));
+            return reply.WrittenSpan.ToArray();
+        };
+        GrainsOptions options = peers.Options();
+        byte[] args = [0x39, 0x30, 0, 0, 7];
+        await using (GrainsClient grains = GrainsClient.Create(options, ClientCert, Ca))
+        {
+            GrainRouter<long, LongCodec> router = grains.Router<long, LongCodec>(Unit, Partitions, 1, new GrainRouterOptions());
+            await router.CallAsync(5, false, args, default).AsTask().WaitAsync(Timeout);
+            await Unanswered(token => router.ReadAsync(5, 0, args, token).AsTask(), peers[0], 1);
+        }
+
+        const int Head = Framing.OpIdSize + sizeof(long) + sizeof(int) + sizeof(int);
+        byte[] call = peers[0].Requests.Single();
+        byte[] read = Reads(peers[0]).Single();
+        call[^args.Length..].Should().Equal(args);
+        read[^args.Length..].Should().Equal(args);
+        long cluster = (long)new GrainTopology(options.Epoch, [.. options.Hosts.Select(h => new GrainHostInfo(h.Address, null))]).Genesis;
+        await using (var link = new GrainsPeerLink("127.0.0.1", peers[0].Port, ClientCert, TestCertificates.TrustOnly(Ca)))
+        {
+            await link.GrainsPeer.InvokeAsync(cluster, Unit, call[Head..]).AsTask().WaitAsync(Timeout);
+            await Unanswered(token => link.GrainsPeer.ReadAsync(cluster, Unit, read[Head..], token).AsTask(), peers[0], 2);
+        }
+
+        peers[0].Requests.ToArray()[1].Should().Equal(call, "the hand-written replicated call is the generated Invoke request");
+        Reads(peers[0])[1].Should().Equal(read, "the hand-written replicated read is the generated Read request");
+    }
+
+    // Id de LSL de IGrainsPeer.Read (GrainsPeerLink.ReadOpId, interno): el fake no responde las lecturas, quedan en Others.
+    const long ReadOpId = -188125015;
+
+    static byte[][] Reads(FakePeer peer) => [.. peer.Others.Where(r => BinaryPrimitives.ReadInt32LittleEndian(r) == (int)ReadOpId)];
+
+    // Lectura sin respuesta: se cancela en cuanto el fake la registra.
+    static async Task Unanswered(Func<CancellationToken, Task> read, FakePeer peer, int reads)
+    {
+        using var cts = new CancellationTokenSource(Timeout);
+        Task pending = read(cts.Token);
+        Eventually(() => Reads(peer).Length == reads);
+        cts.Cancel();
+        await pending.ContinueWith(static _ => { }, TaskScheduler.Default);
+    }
+
     // Transporte de Raft del host 0 hacia el par falso 1 (el 0 solo da la direccion propia).
     static LslRaftTransport Transport(FakePeers peers) => new(
         new GrainTopology(1, [new GrainHostInfo($"{peers[0].Ip}:{peers[0].Port}", null), new GrainHostInfo($"{peers[1].Ip}:{peers[1].Port}", null)]),
