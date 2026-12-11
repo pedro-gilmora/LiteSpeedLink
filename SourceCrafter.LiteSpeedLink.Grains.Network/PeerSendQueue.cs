@@ -42,16 +42,17 @@ internal sealed class PeerSendQueue : IAsyncDisposable
     // Aviso de conexion perdida de LSL en cada conexion abierta hacia el par (una vez por conexion; corre en su lector).
     readonly Action<Exception>? _lost;
     readonly long _epoch;
-    // Cerrojo del estado de la cola (_frames, _queuedBytes, _free, _closed, _paused, _drained, _link, _failures).
+    // Cerrojo del estado de la cola (_frames, _queuedBytes, _free, _closed, _backoff, _drained, _link, _failures).
     readonly Queue<byte[]> _frames = new();
     readonly Sender[] _senders;
     // Envios de la ventana sin trabajo; los demas estan en vuelo, programados o esperando tras un fallo.
     readonly Stack<Sender> _free;
     long _queuedBytes;
     bool _closed;
-    // Tras un fallo el envio que lo vio espera la pausa y ningun otro empieza hasta que vuelve.
-    bool _paused;
+    // Tras un fallo, el envio que lo vio espera la pausa y ningun otro empieza ni conecta hasta que vuelve (solo el la levanta).
+    Sender? _backoff;
     TaskCompletionSource? _drained;
+    // Se escribe bajo el cerrojo; Link la lee sin el.
     GrainsPeerLink? _link;
     // Fallos seguidos (uno por conexion caida, no por envio): fijan la espera antes del siguiente intento.
     int _failures;
@@ -106,7 +107,7 @@ internal sealed class PeerSendQueue : IAsyncDisposable
     // Bajo el cerrojo: un envio libre toma el siguiente lote fuera del hilo del pump (serializar y escribir la trama no lo retrasa).
     void StartSender()
     {
-        if (!_paused && _free.TryPop(out Sender? sender)) ThreadPool.UnsafeQueueUserWorkItem(sender, preferLocal: false);
+        if (_backoff is null && _free.TryPop(out Sender? sender)) ThreadPool.UnsafeQueueUserWorkItem(sender, preferLocal: false);
     }
 
     // Bajo el cerrojo.
@@ -116,18 +117,33 @@ internal sealed class PeerSendQueue : IAsyncDisposable
         if (_free.Count == _senders.Length) _drained?.TrySetResult();
     }
 
-    GrainsPeerLink Link()
+    // La conexion vigente, o null si un envio espera tras un fallo (nadie reconecta antes de que vuelva) o la cola esta cerrada. Se crea fuera
+    // del cerrojo del pump (opciones TLS); si dos envios la crean a la vez, se queda la primera y la otra se libera.
+    GrainsPeerLink? Link()
     {
+        if (Volatile.Read(ref _link) is { } current) return current;
         lock (_frames)
         {
-            if (_link is null)
+            if (_backoff is not null || _closed) return null;
+            if (_link is not null) return _link;
+        }
+
+        GrainsPeerLink created = _connect();
+        GrainsPeerLink? installed;
+        lock (_frames)
+        {
+            if (_link is null && _backoff is null && !_closed)
             {
-                _link = _connect();
-                if (_lost is not null) _link.Connection.ConnectionLost += _lost;
+                if (_lost is not null) created.Connection.ConnectionLost += _lost;
+                Volatile.Write(ref _link, created);
+                return created;
             }
 
-            return _link;
+            installed = _link;
         }
+
+        _ = created.DisposeAsync().AsTask();
+        return installed;
     }
 
     public async ValueTask DisposeAsync()
@@ -187,7 +203,7 @@ internal sealed class PeerSendQueue : IAsyncDisposable
             PeerSendQueue queue = _queue;
             lock (queue._frames)
             {
-                if (queue._closed || queue._paused || queue._frames.Count == 0)
+                if (queue._closed || queue._backoff is not null || queue._frames.Count == 0)
                 {
                     queue.Release(this);
                     return;
@@ -215,7 +231,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable
             _link = null;
             try
             {
-                _link = queue.Link();
+                // Sin conexion durante la espera de otro envio: el lote ya tomado se pierde como en un fallo (Raft reintenta).
+                _link = queue.Link() ?? throw new IOException("The peer link is backing off after a failure.");
                 _awaiter = _link.GrainsPeer.DeliverAsync(queue._epoch, _sendFrames, _timeout.Token).ConfigureAwait(false).GetAwaiter();
             }
             catch (Exception ex)
@@ -270,15 +287,15 @@ internal sealed class PeerSendQueue : IAsyncDisposable
                 {
                     queue._failures = 0;
                 }
-                else if (!closed && (used is null || ReferenceEquals(used, queue._link)))
+                else if (!closed && queue._backoff is null && (used is null ? queue._link is null : ReferenceEquals(used, queue._link)))
                 {
                     // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
                     // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo. Los
-                    // demas envios en vuelo por la misma conexion solo pierden sus tramas: no la sustituyen ni suman otra espera.
+                    // demas envios en vuelo por la misma conexion, o durante la espera, solo pierden sus tramas: no la sustituyen ni suman espera.
                     stale = queue._link;
-                    queue._link = null;
+                    Volatile.Write(ref queue._link, null);
                     backoffMs = Math.Min(BackoffMs << Math.Min(queue._failures++, 4), MaxBackoffMs);
-                    queue._paused = true;
+                    queue._backoff = this;
                 }
             }
 
@@ -317,7 +334,11 @@ internal sealed class PeerSendQueue : IAsyncDisposable
             {
             }
 
-            lock (_queue._frames) _queue._paused = false;
+            lock (_queue._frames)
+            {
+                if (_queue._backoff == this) _queue._backoff = null;
+            }
+
             ((IThreadPoolWorkItem)this).Execute();
         }
     }

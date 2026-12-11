@@ -148,6 +148,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
         GrainTopology topology = options.ToTopology();
         int self = options.Self ?? throw new ArgumentException("Grains.Self is required on a host.", nameof(options));
         if ((uint)self >= (uint)topology.Count) throw new ArgumentOutOfRangeException(nameof(options), $"Grains.Self {self} is not an index of Grains.Hosts.");
+        if (options.PeerWindow is < 1 or > GrainsOptions.MaxPeerWindow)
+            throw new ArgumentException($"Grains.PeerWindow must be 1-{GrainsOptions.MaxPeerWindow} (was {options.PeerWindow}).", nameof(options));
 
         var transport = new LslRaftTransport(topology, self, credentials, options.PeerWindow);
         // Sin StatePath (un host solo con unidades colocadas) no hay estado de Raft que guardar; AddUnit lo exige a una replicada.

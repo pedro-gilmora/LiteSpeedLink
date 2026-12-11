@@ -339,9 +339,9 @@ public sealed class PlacedRouterTest
     }
 
     // Transporte de Raft del host 0 hacia el par falso 1 (el 0 solo da la direccion propia).
-    static LslRaftTransport Transport(FakePeers peers, int window = 1) => new(
+    static LslRaftTransport Transport(FakePeers peers, int window = 1, int connectTimeoutMs = GrainsOptions.DefaultConnectTimeoutMs) => new(
         new GrainTopology(1, [new GrainHostInfo($"{peers[0].Ip}:{peers[0].Port}", null), new GrainHostInfo($"{peers[1].Ip}:{peers[1].Port}", null)]),
-        0, ClientCert, Ca, peerWindow: window);
+        0, ClientCert, Ca, connectTimeoutMs, window);
 
     // Siempre hay algo en cola hacia el par 1, como con los latidos de Raft.
     static async Task SendFor(LslRaftTransport transport, TimeSpan duration, Func<bool>? until = null)
@@ -364,7 +364,8 @@ public sealed class PlacedRouterTest
         foreach (int window in new[] { 1, 4 })
         {
             await using var peers = new FakePeers(2, Ca);
-            await using LslRaftTransport transport = Transport(peers, window);
+            // Plazo de connect holgado: en la suite en paralelo un handshake TLS puede pasar de los 250 ms por defecto.
+            await using LslRaftTransport transport = Transport(peers, window, connectTimeoutMs: 10_000);
 
             await SendFor(transport, TimeSpan.FromMilliseconds(600));
 

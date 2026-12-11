@@ -973,12 +973,19 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     // PG-1: con 4 Deliver en vuelo por par los lotes pueden llegar desordenados (Raft lo tolera): 10.000 llamadas durables dejan en los tres
-    // hosts el mismo indice aplicado por particion y el mismo estado en cada clave.
+    // hosts el mismo indice aplicado por particion, el mismo termino en ese indice (log igual hasta el) y el mismo snapshot y estado de cada clave.
     [LoopbackAliasFact]
     public async Task APeerWindowKeepsTheLogIdentical()
     {
         const int keys = 50, calls = 200;
         await using var cluster = new NetworkCluster(peerWindow: 4);
+        foreach (int bad in new[] { 0, GrainsOptions.MaxPeerWindow + 1 })
+        {
+            GrainsOptions options = cluster.Options(0);
+            options.PeerWindow = bad;
+            FluentActions.Invoking(() => GrainsNode.Create(options, HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*PeerWindow*");
+        }
+
         for (int i = 0; i < 3; i++) await cluster.StartAsync(i);
         await using GrainsClient client = GrainsClient.Create(cluster.Options(null), ClientCert, Ca);
         await using GrainRouter<long, LongCodec> router = client.Router<long, LongCodec>(Unit, cluster.Partitions, 3, new GrainRouterOptions());
@@ -989,6 +996,20 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
         }));
 
         Eventually(() => Enumerable.Range(0, cluster.Partitions).All(p => cluster.Units.Select(u => u!.Replica(p)?.AppliedIndex ?? -1).Distinct().Count() == 1), 30_000);
+        for (int p = 0; p < cluster.Partitions; p++)
+        {
+            var replicas = cluster.Units.Select(u => u!.Replica(p)!).ToArray();
+            long applied = replicas[0].AppliedIndex;
+            foreach (var replica in replicas) replica.RequestSnapshot();
+            Eventually(() => replicas.All(r => r.LatestSnapshot?.LastIndex == applied), 10_000);
+            var first = replicas[0].LatestSnapshot!;
+            foreach (var replica in replicas.Skip(1))
+            {
+                replica.LatestSnapshot!.LastTerm.Should().Be(first.LastTerm);
+                replica.LatestSnapshot.Data.ToArray().Should().Equal(first.Data.ToArray());
+            }
+        }
+
         for (long key = 1; key <= keys; key++)
         {
             int partition = cluster.Units[0]!.PartitionOf(key);
