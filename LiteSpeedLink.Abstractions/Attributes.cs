@@ -106,6 +106,14 @@ public sealed class ServiceHandlerAttribute : Attribute;
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 public sealed class MaxMessageSizeAttribute(int bytes) : Attribute;
 
+/// <summary>
+/// La operacion bloquea su hilo (E/S sincrona, esperas, CPU larga): el host generado la ejecuta en el thread pool en vez de en el lector de la
+/// conexion, asi las demas peticiones de esa conexion no esperan a que acabe. Los argumentos ya estan leidos al saltar. Sin marcar, el
+/// handler corre en linea hasta su primera espera (lo mas barato para operaciones cortas). Decidido en compilacion: solo cambia el host.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+public sealed class BlockingAttribute : Attribute;
+
 //[AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
 //internal sealed class PipelineAttribute<TPipeline>(SourceCrafter.DependencyInjection.Constants.Lifetime lifetime = SourceCrafter.DependencyInjection.Constants.Lifetime.Scoped, string nameOrFormat = "GetPipeline{0}") : Attribute where TPipeline : IPipeline;
 

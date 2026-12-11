@@ -700,6 +700,11 @@ public partial class ServiceHandlersGenerator
                     if (hostCode.Length > beforeCall) hostCode.Blank();
                 }
 
+                // [Blocking]: con los argumentos ya leidos, el resto del handler (middleware, llamada y respuesta) sale del lector de la
+                // conexion al thread pool, asi una operacion que bloquea su hilo no frena las demas peticiones de la conexion.
+                if (method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == BlockingAttr))
+                    hostCode.Line("await global::System.Threading.Tasks.Task.Yield();").Blank();
+
                 var serverRetry = GetRetry(method, true);
                 ReportRetryDiagnostics(method, contribution);
                 ReportCacheKeyIgnored(method, contribution);

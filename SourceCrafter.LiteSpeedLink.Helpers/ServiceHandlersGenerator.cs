@@ -329,6 +329,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         true);
 
     private const string MaxMessageSizeAttr = "SourceCrafter.LiteSpeedLink.MaxMessageSizeAttribute";
+    private const string BlockingAttr = "SourceCrafter.LiteSpeedLink.BlockingAttribute";
 
     private static readonly DiagnosticDescriptor PlaintextTcpHost = new(
         "SCLSL024",
