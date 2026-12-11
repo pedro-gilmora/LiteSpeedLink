@@ -15,6 +15,10 @@ public sealed record GrainSimulationSettings(
     int Voters, int Seed, long DurationMs = 60_000, long FaultsUntilMs = 60_000, long LoadUntilMs = long.MaxValue)
 {
     public bool ShortRetention => Seed % 3 == 2;
+
+    // Una de cada cuatro semillas: sesiones con 2 claves inactivas como mucho (GrainClientSession maxIdleKeys) que compactan cada clave
+    // vacia, para olvidar claves y reanudarlas por encima del suelo de seq.
+    public bool CappedIdleKeys => Seed % 4 == 0;
 }
 
 // StatedLimit: repeticiones mas viejas que DedupRetentionMs (limite declarado en la spec §8), con la primera como evidencia;
@@ -23,7 +27,7 @@ public sealed record GrainSimulationResult(
     string? Failure, string? LivenessFailure, ulong TraceHash, long Events, long Calls, long Entries, long Replays, long Confirms,
     long Timeouts, long Rebaselines, long GapRetries, long Pendings, long FailedCalls, long DurableReplies, int Restarts,
     int SnapshotsInstalled, long StatedLimit, string? StatedLimitEvidence, long ExpiredResults, int DurableRestarts = 0, int AsyncSnapshots = 0, int AsyncSnapshotsDropped = 0,
-    long SubEvents = 0, long SubRewinds = 0, long SubLosts = 0, long SubOverflows = 0, long SubResumes = 0, long LogReplays = 0);
+    long SubEvents = 0, long SubRewinds = 0, long SubLosts = 0, long SubOverflows = 0, long SubResumes = 0, long LogReplays = 0, long FloorResumes = 0);
 
 /// <summary>
 /// Simulacion de una particion replicada (P2b) sobre <see cref="RaftSimulation"/>: una <see cref="PartitionMachine{TKey, TCodec}"/>
@@ -99,6 +103,8 @@ public sealed class GrainSimulation : IRaftSimulationApp
     // materializa reaplicando el pliegue; una reaplicacion que no reproduce el fallo grabado es una divergencia.
     readonly bool _log;
     long _logReplays;
+    // Llamadas nuevas de una clave reanudada por encima del suelo de la sesion (CappedIdleKeys).
+    long _floorResumes;
 
     // Suscripciones (spec 6.9) sobre PartitionSubscriptions, el mismo codigo que la replica: una por nodo y suscriptores simulados que siguen
     // pistas, aplican Rewind y reanudan. _canon: eventos comprometidos por clave, en orden del flujo canonico.
@@ -142,7 +148,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
         for (int c = 0; c < Clients; c++)
         {
-            _clients[c] = new SimClient(c, ClientBase + (ulong)c + 1);
+            _clients[c] = new SimClient(c, ClientBase + (ulong)c + 1, settings.CappedIdleKeys ? 2 : 65_536);
         }
 
         // Origenes de reloj hasta 1e9 ms aparte: un error de base de tiempo de los sellos al cambiar de lider saltaria la expiracion.
@@ -161,7 +167,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
         return new GrainSimulationResult(
             r.Failure, r.LivenessFailure, r.TraceHash, r.Events, _calls, _observed, _replays, _confirms, _timeouts, _rebaselines,
             _gapRetries, _pendings, _failedCalls, _durableReplies, r.Restarts, _installs, _statedLimit, _statedLimitEvidence, _expiredResults,
-            r.DurableRestarts, _asyncSnapshots_completed, _asyncSnapshots_dropped, _subEvents, _subRewinds, _subLosts, _subOverflows, _subResumes, _logReplays);
+            r.DurableRestarts, _asyncSnapshots_completed, _asyncSnapshots_dropped, _subEvents, _subRewinds, _subLosts, _subOverflows, _subResumes, _logReplays, _floorResumes);
     }
 
     public long Identity(RaftEntry entry)
@@ -337,7 +343,8 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
                 for (long seq = 1; seq <= client.Issued[key]; seq++)
                 {
-                    if (!_records.ContainsKey((client.Index, key, seq)))
+                    // Con el suelo de la sesion (claves olvidadas) los seqs saltan: solo cuentan los emitidos.
+                    if (!_records.ContainsKey((client.Index, key, seq)) && client.FirstSent.ContainsKey((key, seq)))
                     {
                         return LivenessFailure($"client {client.Index} key {key} seq {seq} was never applied");
                     }
@@ -357,6 +364,21 @@ public sealed class GrainSimulation : IRaftSimulationApp
     }
 
     string LivenessFailure(string message) => $"voters={_n} seed={_s.Seed}: {message}";
+
+    // Algun seq de [from, to] emitido por el cliente: con el suelo de la sesion (claves olvidadas) los seqs saltan, y un hueco que nunca
+    // se emitio no es un aplicado por encima de la frontera.
+    static bool IssuedIn(SimClient client, long key, long from, long to)
+    {
+        for (long seq = from; seq <= to; seq++)
+        {
+            if (client.FirstSent.ContainsKey((key, seq)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     void OnRequest(Request request)
     {
@@ -568,7 +590,7 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
                 AcceptStatedLimit($"re-execution: {evidence}" + Expiry(c, entry.Key));
             }
-            else if (call.Seq > _frontier[c, entry.Key] + 1)
+            else if (call.Seq > _frontier[c, entry.Key] + 1 && IssuedIn(_clients[c], entry.Key, _frontier[c, entry.Key] + 1, call.Seq - 1))
             {
                 _sim.Fail($"client {c} key {entry.Key} seq {call.Seq} applied at {raft.Index} above frontier {_frontier[c, entry.Key]}");
                 return;
@@ -804,6 +826,9 @@ public sealed class GrainSimulation : IRaftSimulationApp
 
             if (!replay)
             {
+                // Semillas con tope de claves inactivas: compactar cada clave sin nada bufferado (mas a menudo que el router, que espera
+                // ConfirmIntervalMs) para olvidar claves y reanudarlas por encima del suelo.
+                if (_s.CappedIdleKeys) client.Session.TryCompact(key);
                 continue;
             }
 
@@ -831,6 +856,11 @@ public sealed class GrainSimulation : IRaftSimulationApp
             if (durable)
             {
                 client.Durable.Add((key, request.Seq));
+            }
+
+            if (request.Seq > client.Issued[key] + 1)
+            {
+                _floorResumes++;
             }
 
             client.Issued[key] = request.Seq;
@@ -1242,11 +1272,11 @@ public sealed class GrainSimulation : IRaftSimulationApp
         int Client, int From, long Key, long Seq, CallStatus Status, ReadOnlyMemory<byte> Result, long Watermark, int LeaderHint,
         int RetryAfterMs);
 
-    sealed class SimClient(int index, ulong id)
+    sealed class SimClient(int index, ulong id, int maxIdleKeys)
     {
         public readonly int Index = index;
         public readonly ulong Id = id;
-        public readonly GrainClientSession<long> Session = new(id);
+        public readonly GrainClientSession<long> Session = new(id, maxIdleKeys);
         public int Target;
         public long BlockedUntil, IdleUntil;
         public readonly long[] LastActivity = new long[Keys];

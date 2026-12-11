@@ -42,6 +42,48 @@ public class GrainClientSessionTest
         session.Channels.Should().Be(1);
     }
 
+    // MEM-3: las claves compactadas tienen tope; una que no cabe se olvida y sube el suelo de seq de la sesion.
+    [Fact]
+    public void TheIdleSetNeverExceedsItsCap()
+    {
+        var session = new GrainClientSession<long>(Client, maxIdleKeys: 2);
+        for (long key = 1; key <= 5; key++) Compact(session, key, calls: 1);
+
+        session.IdleKeys.Should().BeLessThanOrEqualTo(2);
+        session.Channels.Should().Be(0);
+    }
+
+    // Una clave olvidada vuelve por encima del suelo (el mayor ultimo seq olvidado), con el ack justo debajo: el mismo mecanismo que la
+    // compactacion, y el ack cubre los seqs que nunca emitio.
+    [Fact]
+    public void AnEvictedKeyResumesAboveTheFloor()
+    {
+        var session = new GrainClientSession<long>(Client, maxIdleKeys: 2);
+        long[] lasts = [3, 1, 5, 1, 2];
+        for (int k = 0; k < lasts.Length; k++) Compact(session, k + 1, (int)lasts[k]);
+
+        CallRequest<long>[] resumed = Enumerable.Range(0, lasts.Length).Select(k => session.Next(k + 1, false, Payload(9))).ToArray();
+
+        for (int k = 0; k < lasts.Length; k++)
+        {
+            resumed[k].Seq.Should().BeGreaterThan(lasts[k]);
+            resumed[k].ClientAck.Should().Be(resumed[k].Seq - 1);
+        }
+        resumed.Where((request, k) => request.Seq > lasts[k] + 1).Should().NotBeEmpty("an evicted key resumes at the floor, above its own last seq");
+    }
+
+    // Llamadas respondidas y cubiertas, y la clave compactada con last = calls.
+    static void Compact(GrainClientSession<long> session, long key, int calls)
+    {
+        for (int i = 0; i < calls; i++)
+        {
+            CallRequest<long> request = session.Next(key, false, Payload(1));
+            session.OnReply(key, request.Seq, CallStatus.Ok, request.Seq);
+        }
+
+        session.TryCompact(key).Should().BeTrue();
+    }
+
     [Fact]
     public void AckIsContiguousReceivedPrefix()
     {

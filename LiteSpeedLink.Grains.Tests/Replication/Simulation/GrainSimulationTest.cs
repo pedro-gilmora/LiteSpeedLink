@@ -42,6 +42,7 @@ public class GrainSimulationTest(ITestOutputHelper output)
         results.Sum(r => r.SubOverflows).Should().BePositive("small subscriber buffers overflow and resume");
         results.Sum(r => r.SubLosts).Should().BePositive("a resume beyond a small event window is Lost, never a silent gap");
         results.Sum(r => r.LogReplays).Should().BePositive("Log units materialize their state by replaying the logged calls");
+        results.Sum(r => r.FloorResumes).Should().BePositive("capped sessions forget idle keys and resume them above the seq floor");
     }
 
     [Theory]
@@ -84,7 +85,8 @@ public class GrainSimulationTest(ITestOutputHelper output)
             + $"{results.Sum(r => r.ExpiredResults)}), first: "
             + $"{results.FirstOrDefault(r => r.StatedLimitEvidence is not null)?.StatedLimitEvidence ?? "none"}; subscriptions: events "
             + $"{results.Sum(r => r.SubEvents)}, rewinds {results.Sum(r => r.SubRewinds)}, lost {results.Sum(r => r.SubLosts)}, overflows "
-            + $"{results.Sum(r => r.SubOverflows)}, (re)subscriptions {results.Sum(r => r.SubResumes)}; log replays {results.Sum(r => r.LogReplays)}");
+            + $"{results.Sum(r => r.SubOverflows)}, (re)subscriptions {results.Sum(r => r.SubResumes)}; log replays {results.Sum(r => r.LogReplays)}; "
+            + $"floor resumes {results.Sum(r => r.FloorResumes)}");
         return results;
     }
 }

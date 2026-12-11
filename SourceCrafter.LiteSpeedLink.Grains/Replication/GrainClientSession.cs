@@ -36,12 +36,20 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
     private readonly Dictionary<TKey, KeyChannel> _channels = new();
 
     // Canales compactados (TryCompact): solo el ultimo seq, que tambien es su ack y su watermark. La continuidad de seq lo exige:
-    // volver a empezar en 1 podria dar con un resultado guardado del par. ponytail: un long por clave usada alguna vez.
+    // volver a empezar en 1 podria dar con un resultado guardado del par. Con el conjunto lleno, la clave que se compacta no se guarda
+    // y su ultimo seq sube _floor: una clave que no esta en ningun mapa (nueva u olvidada) empieza en _floor, con ack = _floor (el
+    // servidor admite seq = max(aplicado, ack) + 1: el ack cubre los seqs que nunca emitio). Las claves activas no pagan nada; solo
+    // las olvidadas (y las nuevas tras un olvido) llevan un seq mayor.
     private readonly Dictionary<TKey, long> _idle = new();
+    private readonly int _maxIdleKeys;
+    // Mayor ultimo seq de las claves olvidadas.
+    private long _floor;
 
-    public GrainClientSession(ulong clientId)
+    public GrainClientSession(ulong clientId, int maxIdleKeys = 65_536)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxIdleKeys);
         _clientId = clientId;
+        _maxIdleKeys = maxIdleKeys;
     }
 
     public CallRequest<TKey> Next(TKey key, bool durable, ReadOnlyMemory<byte> payload)
@@ -49,11 +57,8 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
         if (!_channels.TryGetValue(key, out KeyChannel? channel))
         {
             channel = new KeyChannel();
-            if (_idle.Remove(key, out long last))
-            {
-                channel.Last = channel.Dropped = channel.Received = channel.Watermark = last;
-            }
-
+            long last = _idle.Remove(key, out long idle) ? idle : _floor;
+            channel.Last = channel.Dropped = channel.Received = channel.Watermark = last;
             _channels.Add(key, channel);
         }
 
@@ -155,7 +160,8 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
 
     /// <summary>
     /// Compacta el canal de una clave sin nada bufferado (todo recibido y cubierto por el watermark) en un registro magro con su
-    /// ultimo seq; el siguiente <see cref="Next"/> lo recrea y sigue la secuencia. Con entries en el buffer no hace nada.
+    /// ultimo seq; el siguiente <see cref="Next"/> lo recrea y sigue la secuencia (con maxIdleKeys claves ya compactadas, la olvida: el
+    /// siguiente Next sigue por encima del suelo de la sesion). Con entries en el buffer no hace nada.
     /// </summary>
     public bool TryCompact(TKey key)
     {
@@ -163,12 +169,19 @@ public sealed class GrainClientSession<TKey> where TKey : notnull, IEquatable<TK
 
         // Buffer vacio: Dropped == Last y Dropped = min(Received, Watermark), asi que los tres valen Last.
         _channels.Remove(key);
-        _idle[key] = channel.Last;
+        // ponytail: con el conjunto lleno se olvida la clave que se compacta (O(1); un Dictionary no da otra victima barata: quitar la
+        // primera y anadir reusa su hueco, y la siguiente victima seria la recien anadida). Techo: las primeras maxIdleKeys claves
+        // inactivas se quedan hasta que vuelven; mejora, si las olvidadas recientes pesan: orden de llegada (LRU) aparte.
+        if (_idle.Count < _maxIdleKeys) _idle[key] = channel.Last;
+        else _floor = Math.Max(_floor, channel.Last);
         return true;
     }
 
     /// <summary>Diagnostico: canales completos (los compactados no cuentan).</summary>
     public int Channels => _channels.Count;
+
+    /// <summary>Diagnostico: claves compactadas que recuerdan su ultimo seq (como mucho maxIdleKeys).</summary>
+    public int IdleKeys => _idle.Count;
 
     // Ack nunca supera el prefijo recibido ni el watermark: todo request enviado o repetido cumple ack < seq.
     private static long AckOf(KeyChannel channel) => Math.Min(channel.Received, channel.Watermark);
