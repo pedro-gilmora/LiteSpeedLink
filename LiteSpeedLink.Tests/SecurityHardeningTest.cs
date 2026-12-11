@@ -608,8 +608,8 @@ public class SecurityHardeningTest
 
     /// <summary>
     /// S2 (revision): las peticiones en curso de una conexion QUIC estan acotadas entre todos sus streams multiplexados, cada uno con huecos
-    /// propios (compartir un semaforo costaba ~5 % por llamada): cada peticion reserva su parte del presupuesto de la conexion. 600 llamadas
-    /// vacias por 4 streams que esperan: como mucho 256 empiezan; al abrir, todas terminan.
+    /// propios (compartir un semaforo costaba ~5 % por llamada): cada peticion reserva su parte del presupuesto de la conexion (16 KB mas su
+    /// cuerpo). 600 llamadas de un int por 4 streams que esperan: empiezan entre 4 MB / (16 KB + 64) = 255 y 256; al abrir, todas terminan.
     /// </summary>
     [Fact]
     [System.Runtime.Versioning.RequiresPreviewFeatures]
@@ -632,11 +632,12 @@ public class SecurityHardeningTest
         var deadline = Within(30_000);
         var calls = Enumerable.Range(0, 600).Select(i => client.GetAsync<int, int>(0, i, deadline).AsTask()).ToArray();
 
-        for (var waited = System.Diagnostics.Stopwatch.StartNew(); Volatile.Read(ref started) < Server.MaxInFlightPerConnection && waited.Elapsed < TimeSpan.FromSeconds(10);)
+        const int floor = Server.MaxBufferedBytesPerConnection / (Server.MaxBufferedBytesPerConnection / Server.MaxInFlightPerConnection + 64);
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); Volatile.Read(ref started) < floor && waited.Elapsed < TimeSpan.FromSeconds(10);)
             await Task.Delay(20);
 
         await Task.Delay(500);
-        Volatile.Read(ref started).Should().BeLessThanOrEqualTo(Server.MaxInFlightPerConnection, "the connection's in-flight cap holds across its mux streams");
+        Volatile.Read(ref started).Should().BeInRange(floor, Server.MaxInFlightPerConnection, "the connection's in-flight cap holds across its mux streams");
 
         gate.SetResult();
         (await Task.WhenAll(calls)).Should().Equal(Enumerable.Range(0, 600));
