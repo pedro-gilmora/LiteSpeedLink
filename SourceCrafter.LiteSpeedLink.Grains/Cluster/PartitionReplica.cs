@@ -364,11 +364,13 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
     /// llamador cancela antes de la admision, la copia se hace antes de que la tarea devuelta complete.
     /// </remarks>
     /// <param name="op">Id de la operacion de <paramref name="handler"/>: una unidad Log lo graba para reaplicarla.</param>
-    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token, int op = 0)
+    /// <param name="argsOwned">Los args son del llamador para siempre (un array recibido de la red, solo de esta llamada): sin copia.</param>
+    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token, int op = 0,
+        bool argsOwned = false)
     {
         ArgumentNullException.ThrowIfNull(handler);
         ThrowIfNullKey(request.Key);
-        var pending = new Pending(this, request, handler, args) { Op = op };
+        var pending = new Pending(this, request, handler, args, argsOwned) { Op = op };
         _executor.Post(pending);
         return token.CanBeCanceled ? WaitAsync(pending, token) : new ValueTask<GrainReply>(pending.Task);
     }
@@ -1318,7 +1320,8 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
 
     // Una llamada: su finalizacion (hereda de TaskCompletionSource, sin objeto aparte), trabajo de executor (admision y fin) y work
     // item del thread pool (handler).
-    sealed class Pending(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args)
+    sealed class Pending(PartitionReplica<TKey, TCodec, TState, TStateCodec> owner, CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args,
+        bool argsOwned)
         : TaskCompletionSource<GrainReply>(TaskCreationOptions.RunContinuationsAsynchronously), IExecutorWork, IThreadPoolWorkItem
     {
         public readonly CallRequest<TKey> Request = request;
@@ -1332,17 +1335,18 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
         bool _ran;
 
         // Copia propia de los args; el handler solo ve esta. La hace la admision (executor) o la cancelacion del llamador, lo
-        // primero que llegue: ambas copian mientras el buffer prestado aun es valido.
+        // primero que llegue: ambas copian mientras el buffer prestado aun es valido. Con argsOwned (el cuerpo de red, propio de la
+        // llamada) no hay copia: el handler y el log usan los args recibidos.
         byte[]? _args;
 
         public void Complete(in GrainReply reply) => TrySetResult(reply);
 
         // La copia hecha en la admision (Execute): lo que una unidad Log graba como args de la llamada.
-        public ReadOnlyMemory<byte> OwnedArgs => Volatile.Read(ref _args);
+        public ReadOnlyMemory<byte> OwnedArgs => argsOwned ? args : Volatile.Read(ref _args);
 
         public void OwnArgs()
         {
-            if (Volatile.Read(ref _args) is null)
+            if (!argsOwned && Volatile.Read(ref _args) is null)
             {
                 Interlocked.CompareExchange(ref _args, args.ToArray(), null);
             }
@@ -1367,7 +1371,7 @@ public sealed class PartitionReplica<TKey, TCodec, TState, TStateCodec> : IStage
             ValueTask<ReadOnlyMemory<byte>> task;
             try
             {
-                task = handler(Call!, Volatile.Read(ref _args), owner._lifetime.Token);
+                task = handler(Call!, OwnedArgs, owner._lifetime.Token);
             }
             catch (Exception ex)
             {

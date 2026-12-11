@@ -776,9 +776,10 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
                 : new(id, known.ReadOnly || known.Stream
                     ? static (_, _, _) => throw new InvalidOperationException("A read-only or stream grain operation is not called as a write.")
                     : (_, _, _) => throw new InvalidOperationException($"Unknown grain operation {id}."), true);
-            // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo).
+            // Los args son el resto del cuerpo, propio de esta llamada (el host generado lo deserializo en un array nuevo): sin copia en la replica.
             ReadOnlyMemory<byte> args = body.AsMemory(body.Length - source.Length);
-            ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, default, id);
+            ValueTask<GrainReply> pending = unit.InvokeAsync(new CallRequest<TKey>(clientId, key, seq, clientAck, operation.Durable), operation.Handler, args, default, id,
+                argsOwned: true);
             return PooledMap<GrainReply, byte[]>.Run(pending, static (reply, _) => Encode(reply));
         }
 

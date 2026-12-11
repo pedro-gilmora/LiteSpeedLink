@@ -655,6 +655,30 @@ public class PartitionReplicaTest
         (await seen[1].Task.WaitAsync(Wait)).Should().Equal(5, 6, 7);
     }
 
+    // PG-7: args propios del llamador (el cuerpo recibido de la red) llegan al handler sin copia; prestados (por defecto), copiados.
+    [Fact]
+    public async Task OwnedArgsReachTheHandlerWithoutACopy()
+    {
+        await using var cluster = new ReplicaTestCluster();
+        var (leader, _) = await cluster.InvokeOnLeaderAsync(99, 0, 1, durable: false, Increment);
+
+        byte[]? seen = null;
+        GrainHandler<long, CounterState> capture = (call, args, token) =>
+        {
+            seen = System.Runtime.InteropServices.MemoryMarshal.TryGetArray(args, out ArraySegment<byte> segment) ? segment.Array : null;
+            return default;
+        };
+
+        byte[] body = [9, 1, 2, 3];
+        (await cluster[leader].InvokeAsync(new CallRequest<long>(1, 7, 1, 0, false), capture, body.AsMemory(1), default, argsOwned: true).AsTask().WaitAsync(Wait))
+            .Status.Should().Be(CallStatus.Ok);
+        seen.Should().BeSameAs(body);
+
+        (await cluster[leader].InvokeAsync(new CallRequest<long>(2, 7, 1, 0, false), capture, body.AsMemory(1), default).AsTask().WaitAsync(Wait))
+            .Status.Should().Be(CallStatus.Ok);
+        seen.Should().NotBeSameAs(body).And.Equal(1, 2, 3);
+    }
+
     [Fact]
     public async Task AdmissionFaultCompletesTheCaller()
     {

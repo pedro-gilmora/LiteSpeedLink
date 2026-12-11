@@ -231,7 +231,8 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
     /// sobrevivir a esa tarea (cancelacion, fence, fallo o cierre). Ver
     /// <see cref="PartitionReplica{TKey, TCodec, TState, TStateCodec}.InvokeAsync"/>.
     /// </remarks>
-    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token, int op = 0)
+    public ValueTask<GrainReply> InvokeAsync(CallRequest<TKey> request, GrainHandler<TKey, TState> handler, ReadOnlyMemory<byte> args, CancellationToken token, int op = 0,
+        bool argsOwned = false)
     {
         int partition = PartitionOf(request.Key);
         if (Volatile.Read(ref _dead[partition]))
@@ -244,7 +245,7 @@ public sealed class GrainUnit<TKey, TCodec, TState, TStateCodec> : IGrainUnitRun
             return new ValueTask<GrainReply>(new GrainReply(CallStatus.NotLeader, 0, 0, 0, default));
         }
 
-        return replica.InvokeAsync(request, handler, args, token, op);
+        return replica.InvokeAsync(request, handler, args, token, op, argsOwned);
     }
 
     /// <summary>Subscribes on the local replica of the key's partition, or returns its refusal.</summary>
