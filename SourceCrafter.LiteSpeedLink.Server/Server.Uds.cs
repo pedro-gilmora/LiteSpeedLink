@@ -74,7 +74,7 @@ public static partial class Server
             try
             {
                 await using var stream = new NetworkStream(socket, ownsSocket: true);
-                await ServePipeAsync(PipeReader.Create(stream), PipeWriter.Create(stream), handlers, token, limit, idleTimeoutMs: idle).ConfigureAwait(false);
+                await ServePipeAsync(PipeReader.Create(stream), Framing.CreateWriter(stream), handlers, token, limit, idleTimeoutMs: idle).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or IOException)
             {

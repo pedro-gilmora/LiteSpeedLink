@@ -9,6 +9,17 @@ namespace SourceCrafter.LiteSpeedLink;
 /// </summary>
 public static class Framing
 {
+    /// <summary>
+    /// Segmento del escritor de un transporte de stream (TCP, UDS, TLS): al vaciar, una escritura al stream por segmento (en TLS, un registro
+    /// de 16 KB, su tamano maximo; con 4 KB eran cuatro registros y cuatro escrituras). Los segmentos solo existen mientras hay algo por enviar:
+    /// vaciados vuelven al pool. El lector sigue en 4 KB: tiene buffer en cada conexion, ociosa incluida.
+    /// </summary>
+    public const int WriteSegmentBytes = 16 * 1024;
+
+    /// <summary>Escritor de <paramref name="stream"/> con segmentos de <see cref="WriteSegmentBytes"/> (cierra el stream al completarse).</summary>
+    public static System.IO.Pipelines.PipeWriter CreateWriter(Stream stream)
+        => System.IO.Pipelines.PipeWriter.Create(stream, new System.IO.Pipelines.StreamPipeWriterOptions(minimumBufferSize: WriteSegmentBytes));
+
     /// <summary>opId en el cable: 4 bytes (FNV-1a de 32 bits, colisiones rechazadas en compilacion); la API lo sigue tratando como long.</summary>
     public const int OpIdSize = sizeof(int);
 

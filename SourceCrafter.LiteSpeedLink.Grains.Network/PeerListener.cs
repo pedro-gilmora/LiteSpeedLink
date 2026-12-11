@@ -184,7 +184,7 @@ internal sealed class PeerListener : IAsyncDisposable
                 IPAddress? remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 var plain = new GrainsPeerHost { Session = new PeerSession(_sink, () => IdentityOf(remote)) };
                 NetworkStream stream = client.GetStream();
-                await plain.ServeAsync(PipeReader.Create(stream), PipeWriter.Create(stream), token).ConfigureAwait(false);
+                await plain.ServeAsync(PipeReader.Create(stream), Framing.CreateWriter(stream), token).ConfigureAwait(false);
                 return;
             }
 
@@ -207,7 +207,7 @@ internal sealed class PeerListener : IAsyncDisposable
                 // Leerlo hace al llamante su dueno (SslStream ya no lo libera): se libera al terminar la sesion, que ya no lo consulta.
                 using X509Certificate? certificate = ssl.RemoteCertificate;
                 var host = new GrainsPeerHost { Session = new PeerSession(_sink, () => ClusterTrust.IdentityOf(certificate, Volatile.Read(ref _hosts))) };
-                await host.ServeAsync(PipeReader.Create(ssl), PipeWriter.Create(ssl), token).ConfigureAwait(false);
+                await host.ServeAsync(PipeReader.Create(ssl), Framing.CreateWriter(ssl), token).ConfigureAwait(false);
             }
         }
         catch (Exception)

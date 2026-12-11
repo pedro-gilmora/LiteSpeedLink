@@ -125,7 +125,7 @@ public abstract class StreamConnection : IAsyncConnection, IAsyncDisposable
             throw new ObjectDisposedException(GetType().Name);
         }
 
-        var channel = new MultiplexedChannel(PipeReader.Create(stream), PipeWriter.Create(stream), name, _coalesce, _maxMessageSize,
+        var channel = new MultiplexedChannel(PipeReader.Create(stream), Framing.CreateWriter(stream), name, _coalesce, _maxMessageSize,
             _reconnect ??= GetChannelAsync, _continuations, _lost ??= OnLost, _maxStreamBufferBytes);
         Volatile.Write(ref _channel, channel);
 
