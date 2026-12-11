@@ -68,10 +68,11 @@ public sealed class GrainsOptions
 
     /// <summary>
     /// Deliver de Raft en vuelo por par: con mas de 1 un lote nuevo sale sin esperar la respuesta del anterior (los lotes pueden llegar
-    /// desordenados; Raft lo tolera). Entre zonas (RTT alto) recorta la espera de cada trama detras del Deliver anterior: con 20 ms por salto y
-    /// 2000 pagos/s, 4 dan p50 -27 % y p99 -20 % frente a 1 (PLAN, fase D). Cada Deliver en vuelo lleva hasta 4 MB de tramas. Solo el host.
+    /// desordenados; Raft lo tolera). Para hosts entre zonas (RTT alto): con 20 ms por salto y 2000 pagos/s, 4 dan p50 -27 % y p99 -20 % frente
+    /// a 1. En una red local cuesta: 4 da +2-5 % de tiempo y +3 % de bytes en rafagas de 100 llamadas (PLAN, fase D). Cada Deliver en vuelo
+    /// lleva hasta 4 MB de tramas. Por defecto 1. Solo el host.
     /// </summary>
-    public int PeerWindow { get; set; } = 4;
+    public int PeerWindow { get; set; } = 1;
 
     /// <summary>
     /// TCP keepalive de los enlaces entre hosts y de los clientes (los dos extremos): tras estos segundos sin trafico el SO sondea al par cada
