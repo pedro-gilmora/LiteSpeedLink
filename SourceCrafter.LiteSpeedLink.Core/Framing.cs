@@ -12,7 +12,7 @@ public static class Framing
     /// <summary>
     /// Segmento del escritor de un transporte de stream (TCP, UDS, TLS): al vaciar, una escritura al stream por segmento (en TLS, un registro
     /// de 16 KB, su tamano maximo; con 4 KB eran cuatro registros y cuatro escrituras). Los segmentos solo existen mientras hay algo por enviar:
-    /// vaciados vuelven al pool. El lector sigue en 4 KB: tiene buffer en cada conexion, ociosa incluida.
+    /// vaciados vuelven al pool. El lector sigue en 4 KB: tiene buffer en cada conexion, ociosa incluida. Kestrel usa su propio pipe (no pasa por aqui).
     /// </summary>
     public const int WriteSegmentBytes = 16 * 1024;
 

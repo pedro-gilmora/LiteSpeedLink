@@ -60,7 +60,7 @@ public partial class ServersTest
 
     /// <summary>
     /// PL-3: una respuesta de ~1 MB que el serializador escribe a trozos sale en escrituras de ~16 KB (en TLS, un registro cada una), no de
-    /// 4 KB. Un segmento puede perder su cola si el siguiente elemento no cabe (como mucho uno: ~108 bytes), de ahi el minimo de 15 KB.
+    /// 4 KB. Un segmento puede perder su cola si el siguiente elemento no cabe (como mucho lo que MemoryPack reserva para uno: (100 + 1) x 3 + 8 = 311 bytes), de ahi el minimo de 15 KB.
     /// </summary>
     [Fact]
     public async Task ALargeResponseLeavesIn16KbWrites()
