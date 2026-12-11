@@ -283,6 +283,59 @@ public sealed class PlacedRouterTest
         requests.Should().HaveCount(2);
         requests[0].Should().Equal(requests[1], "the hand-written placed request is the generated Invoke request");
     }
+
+    // Transporte de Raft del host 0 hacia el par falso 1 (el 0 solo da la direccion propia).
+    static LslRaftTransport Transport(FakePeers peers) => new(
+        new GrainTopology(1, [new GrainHostInfo($"{peers[0].Ip}:{peers[0].Port}", null), new GrainHostInfo($"{peers[1].Ip}:{peers[1].Port}", null)]),
+        0, ClientCert, Ca);
+
+    // Siempre hay algo en cola hacia el par 1, como con los latidos de Raft.
+    static async Task SendFor(LslRaftTransport transport, TimeSpan duration, Func<bool>? until = null)
+    {
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < duration && until?.Invoke() != true)
+        {
+            await transport.SendAsync(1, new byte[] { 1 }, default);
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>
+    /// MEM-7: un par que corta cada conexion no se reintenta en caliente: tras cada fallo el siguiente intento espera 100 ms x 2^(fallos-1),
+    /// hasta 1 s. En 2 s con tramas siempre en cola, como mucho 6 conexiones (0, 100, 300, 700, 1500 ms); sin la espera, cientos.
+    /// </summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task ADeadPeerIsRetriedWithBackoff()
+    {
+        await using var peers = new FakePeers(2, Ca);
+        peers[1].Behavior = FakePeer.Mode.Reject;
+        await using LslRaftTransport transport = Transport(peers);
+
+        await SendFor(transport, TimeSpan.FromSeconds(2));
+
+        peers[1].Accepted.Should().BeInRange(1, 6);
+    }
+
+    /// <summary>Tras un envio entregado la espera vuelve a 100 ms: un par que vuelve y cae otra vez se reintenta enseguida, no tras 1 s.</summary>
+    [NetworkTest.LoopbackAliasFact]
+    public async Task ASuccessResetsTheBackoff()
+    {
+        await using var peers = new FakePeers(2, Ca);
+        peers[1].Behavior = FakePeer.Mode.Reject;
+        await using LslRaftTransport transport = Transport(peers);
+        await SendFor(transport, TimeSpan.FromSeconds(2)); // la espera ya llego a 1 s
+
+        peers[1].Behavior = FakePeer.Mode.Ack;
+        await SendFor(transport, TimeSpan.FromSeconds(10), () => transport.Stats(1).Sent > 0);
+        transport.Stats(1).Sent.Should().BePositive("the peer came back and a Deliver went through");
+
+        peers[1].Behavior = FakePeer.Mode.Reject;
+        peers[1].DropAll();
+        int before = peers[1].Accepted;
+        await SendFor(transport, TimeSpan.FromMilliseconds(600));
+
+        (peers[1].Accepted - before).Should().BeGreaterThanOrEqualTo(2, "after a success the first retries wait 100 and 200 ms, not 1 s");
+    }
 }
 
 /// <summary>
@@ -335,6 +388,8 @@ internal sealed class FakePeer : IAsyncDisposable
         Silent,
         /// <summary>No responde a nada, ni a la sonda (proceso congelado; el kernel sigue aceptando y confirmando).</summary>
         Hung,
+        /// <summary>Responde Success a lo que no es Invoke (los Deliver de Raft con tramas, de <see cref="LslRaftTransport"/>).</summary>
+        Ack,
     }
 
     // Id de LSL de IGrainsPeer.Invoke (GrainsPeerLink.InvokeOpId, interno; PlacedCallsMatchTheGeneratedInvokeAndConnection lo fija): solo esas
@@ -452,7 +507,8 @@ internal sealed class FakePeer : IAsyncDisposable
 
                     if (BinaryPrimitives.ReadInt32LittleEndian(request) != (int)InvokeOpId)
                     {
-                        Others.Enqueue(request);
+                        if (Behavior == Mode.Ack) await stream.WriteAsync(Frame(id, [(byte)ResponseStatus.Success]));
+                        else Others.Enqueue(request);
                         continue;
                     }
 

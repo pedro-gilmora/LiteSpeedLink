@@ -27,6 +27,12 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     public const int SendTimeoutMs = 2000;
     public const int MaxBatchBytes = 4 * 1024 * 1024;
 
+    // Tras un connect o Deliver fallido el siguiente intento espera BackoffMs x 2^(fallos-1), hasta MaxBackoffMs; el primer exito la
+    // reinicia. Sin ella, con tramas siempre en cola (latidos de Raft), un par caido se reconectaba en cada lote. Un par que vuelve se
+    // alcanza como mucho MaxBackoffMs despues: dentro del timeout de eleccion de Raft (1-2 s), y su latido (100 ms) lo repite.
+    public const int BackoffMs = 100;
+    public const int MaxBackoffMs = 1000;
+
     // Una trama mayor nunca cabe en el Deliver (tope del mensaje LSL menos la cabecera de MemoryPack: epoch, contador y longitud).
     public const int MaxFrameBytes = Framing.MaxMessageSize - 64;
 
@@ -48,6 +54,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
     CancellationTokenSource _timeout = new();
     byte[][] _sendFrames = [];
     ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _awaiter;
+    // Fallos seguidos (solo desde el envio en curso): fijan la espera antes del siguiente intento.
+    int _failures;
     long _sent;
     long _dropped;
     long _failed;
@@ -176,7 +184,12 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
 
         bool closed;
         lock (_frames) closed = _closed;
-        if (error is null) Interlocked.Add(ref _sent, count);
+        int backoffMs = 0;
+        if (error is null)
+        {
+            Interlocked.Add(ref _sent, count);
+            _failures = 0;
+        }
         else if (!closed)
         {
             // Par caido, lento o conexion rota: las tramas se pierden (Raft reintenta en el siguiente latido).
@@ -188,12 +201,33 @@ internal sealed class PeerSendQueue : IAsyncDisposable, IThreadPoolWorkItem
             GrainsPeerLink? stale = _link;
             _link = null;
             if (stale is not null) _ = stale.DisposeAsync().AsTask();
+            backoffMs = Math.Min(BackoffMs << Math.Min(_failures++, 4), MaxBackoffMs);
+        }
+
+        if (backoffMs > 0)
+        {
+            _ = BackoffAsync(backoffMs);
+            return;
         }
 
         // Siguiente lote: en este hilo si el Deliver completo en una continuacion (pila nueva); si completo en linea, vuelve al pool
         // para no anidar envios que fallan sincronamente.
         if (synchronous) ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
         else ((IThreadPoolWorkItem)this).Execute();
+    }
+
+    // El drenaje sigue en curso durante la espera (un solo envio a la vez); DisposeAsync cancela _timeout y la corta.
+    async Task BackoffAsync(int ms)
+    {
+        try
+        {
+            await Task.Delay(ms, _timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        ((IThreadPoolWorkItem)this).Execute();
     }
 
     public async ValueTask DisposeAsync()
