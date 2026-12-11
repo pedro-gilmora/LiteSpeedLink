@@ -536,8 +536,10 @@ internal sealed class LslGrainConnector<TKey, TCodec>(GrainsClient client, int u
         return GrainWire.ReadResponse(response);
     };
 
-    // Lo que escribe la llamada (los args los guarda el router hasta confirmarla: siguen validos si LSL la escribe tras conectar). Va dos
-    // veces en las cajas async de LSL (GetRawAsync y su UnaryAsync), que en rafaga no salen del pool: lo minimo, sin epoch ni unidad.
+    // Lo que escribe la llamada o la lectura (args: el array propio del sitio de llamada generado, valido si LSL lo escribe tras conectar o
+    // lo reescribe en otra conexion). Va dos veces en las cajas async de LSL (GetRawAsync y su UnaryAsync), que en rafaga no salen del pool:
+    // lo minimo, sin epoch ni unidad. El codec de la clave corre dentro de la escritura de la trama (un fallo romperia la conexion), pero no
+    // puede fallar aqui: el router ya codifico la misma clave al calcular su particion.
     readonly record struct Body(LslGrainConnector<TKey, TCodec> Connector, ulong ClientId, long Seq, long ClientAck, TKey Key, ReadOnlyMemory<byte> Args);
 
     static readonly Action<IBufferWriter<byte>, Body> WriteCall = static (writer, body) =>

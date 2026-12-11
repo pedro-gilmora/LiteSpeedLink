@@ -6,7 +6,7 @@ namespace SourceCrafter.LiteSpeedLink.Grains.Cluster;
 /// Entrega una llamada con clave al host <c>hostIndex</c> (indice en la topologia). Lanza si la conexion falla; el token es la vida
 /// del router (se cancela al liberarlo), no el plazo del intento: el router barre sus plazos y abandona el intento vencido sin
 /// cancelarlo, y descarta su respuesta si llega despues. La memoria de <see cref="GrainReply.Result"/> pasa al llamador del router
-/// tal cual.
+/// tal cual. Los args pueden leerse hasta que la tarea del conector termina (un transporte puede escribirlos al conectar).
 /// </summary>
 public interface IGrainConnector<TKey>
 {

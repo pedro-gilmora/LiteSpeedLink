@@ -379,7 +379,9 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     /// entre las replicas para repartir la carga. NotLeader y Electing pasan a la pista o a la siguiente; una excepcion del conector es
     /// perdida del host (<see cref="HostLost"/>); tras dos vueltas sin respuesta espera <see cref="GrainRouterOptions.RedirectBackoffMs"/>.
     /// Reintenta hasta una respuesta o hasta que se cancele <paramref name="token"/>. Ok devuelve el resultado; Failed lanza
-    /// <see cref="GrainCallException"/>. <paramref name="args"/> se presta hasta que la tarea completa.
+    /// <see cref="GrainCallException"/>. <paramref name="args"/> tiene que seguir valido hasta que terminen tambien los intentos del conector
+    /// que la tarea deja atras (una lectura que no respondio a tiempo puede escribirse despues): el sitio de llamada generado pasa un array
+    /// propio.
     /// </summary>
     public async ValueTask<ReadOnlyMemory<byte>> ReadAsync(TKey key, int maxStalenessMs, ReadOnlyMemory<byte> args, CancellationToken token)
     {
