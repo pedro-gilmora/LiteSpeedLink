@@ -38,11 +38,17 @@ public static class TlsPolicy
 
         return new()
         {
-            ServerCertificate = certificate,
+            // Una vez por listener (ForServer corre al arrancar el servidor): con solo ServerCertificate, SslStream arma este contexto, cadena
+            // incluida y quizas descargando intermedios, en cada handshake. Offline: la cadena propia con lo que hay en la maquina.
+            ServerCertificateContext = SslStreamCertificateContext.Create(certificate, additionalCertificates: null, offline: true),
             EnabledSslProtocols = protocols,
             ApplicationProtocols = [Constants.protocol, Constants.protocolStream],
             ClientCertificateRequired = mutual,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            // Con pin los errores de cadena del cliente no cuentan: se calcula sin red (un certificado ajeno no hace que el host descargue nada).
+            CertificateChainPolicy = mutual && check is CertificateCheck.Pinned
+                ? new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true }
+                : null,
             RemoteCertificateValidationCallback = mutual ? Validator(certificate, check) : null
         };
     }

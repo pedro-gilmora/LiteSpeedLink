@@ -65,6 +65,24 @@ public class SecurityHardeningTest
     }
 
     /// <summary>
+    /// PL-4: el listener arma una vez el contexto de su certificado (con la cadena, sin descargas) y todas sus conexiones lo comparten; con solo
+    /// ServerCertificate, SslStream lo armaba en cada handshake. Con pin, la cadena del cliente se calcula sin red (sus errores no cuentan).
+    /// </summary>
+    [Fact]
+    public void TheServerCertificateContextIsBuiltOnce()
+    {
+        using var cert = Constants.GetDevCert();
+        var pinned = TlsPolicy.ForServer(cert, TlsMode.Mutual, CertificateCheck.Pinned, TlsPolicy.DefaultProtocols)!;
+        var chain = TlsPolicy.ForServer(cert, TlsMode.Mutual, CertificateCheck.Chain, TlsPolicy.DefaultProtocols)!;
+
+        pinned.ServerCertificateContext.Should().NotBeNull("one context per listener, reused by every handshake");
+        pinned.ServerCertificateContext!.TargetCertificate.Thumbprint.Should().Be(cert.Thumbprint);
+        pinned.CertificateChainPolicy!.DisableCertificateDownloads.Should().BeTrue();
+        pinned.CertificateChainPolicy.RevocationMode.Should().Be(X509RevocationMode.NoCheck);
+        chain.CertificateChainPolicy.Should().BeNull("chain validation keeps the machine's policy");
+    }
+
+    /// <summary>
     /// Check = Chain con una politica de cadena propia: el cliente TCP acepta un host firmado por la CA indicada (con el nombre del SAN), y
     /// sin la politica (almacen de la maquina) o con otra CA lo rechaza. El generador solo ofrece el parametro con validacion por cadena.
     /// </summary>
