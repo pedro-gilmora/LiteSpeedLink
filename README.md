@@ -168,6 +168,11 @@ Message size and memory per connection:
   int Upload(byte[] data);
   ```
   The generated client rejects an oversized request before sending it (only that call fails). The host checks the limit as soon as it has read the operation id, before holding the body, and closes the connection. On Kestrel, `Limits.MaxRequestBodySize` also caps it.
+- **Blocking operations:** a handler runs on the connection's reader until its first `await`, which is the cheapest path for short operations. One that blocks its thread (synchronous I/O, waits, long CPU work) would hold every other request on that connection. Mark it so the generated host runs it on the thread pool once its arguments are read:
+  ```csharp
+  [Blocking]
+  Report Build(int id);
+  ```
 - **Bytes in flight per connection:** at most 4 MB of request bodies (`maxBufferedBytes`), like HTTP/2's connection window. Beyond that the host stops reading the connection until earlier requests finish; the client just waits. A connection with nothing in flight always accepts its next request, so a single message larger than the budget still goes through.
 - Bodies are copied into their final buffer as they arrive, so the transport never holds a whole message.
 
