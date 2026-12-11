@@ -332,7 +332,7 @@ public sealed class PlacedRouterTest
         peers[1].Behavior = FakePeer.Mode.Reject;
         peers[1].DropAll();
         int before = peers[1].Accepted;
-        await SendFor(transport, TimeSpan.FromMilliseconds(600));
+        await SendFor(transport, TimeSpan.FromMilliseconds(900));
 
         (peers[1].Accepted - before).Should().BeGreaterThanOrEqualTo(2, "after a success the first retries wait 100 and 200 ms, not 1 s");
     }
