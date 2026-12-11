@@ -37,6 +37,8 @@ param(
     [ValidateSet('Log', 'Sync')][string]$Durability = 'Log',
     # Tiempos de Raft "min,max,heartbeat" en ms (vacio = los de por defecto, 1000,2000,200).
     [string]$Election = '',
+    # Retardo base de salida de cada host (tc netem; la linea base entre zonas de las tareas 19-20): vuelve tras curar cada fallo. 0 = sin retardo.
+    [int]$LatencyMs = 0,
     [string]$Name = "seed$Seed",
     [string]$Out = "$PSScriptRoot\bin\chaos",
     [string]$Image = 'lsl-chaos',
@@ -57,6 +59,10 @@ function Note([string]$text) { $line = "{0:HH:mm:ss.fff} {1}" -f [DateTime]::Utc
 function Dk { $out = & docker.exe @args 2>&1; if ($LASTEXITCODE -ne 0) { throw "docker.exe $($args -join ' '): $out" }; $out }
 function Quiet { & docker.exe @args 2>&1 | Out-Null }
 function InHost([int]$i, [string]$cmd) { Dk exec $hosts[$i] sh -c $cmd | Out-Null }
+# El retardo base (-LatencyMs) de un host; un host arrancado de nuevo vuelve sin qdisc.
+function Baseline([int]$i) { if ($LatencyMs -gt 0) { InHost $i "tc qdisc replace dev eth0 root netem delay ${LatencyMs}ms" } }
+# Quita el netem de un fallo y deja el retardo base.
+function ClearNetem([int]$i) { InHost $i 'tc qdisc del dev eth0 root 2>/dev/null; true'; Baseline $i }
 
 function Cleanup {
     foreach ($c in $hosts + 'lsl-chaos-driver') { Quiet rm -f $c }
@@ -71,6 +77,7 @@ function HealAll {
         Quiet unpause $hosts[$i]
         if ((& docker inspect -f '{{.State.Running}}' $hosts[$i]) -ne 'true') { Quiet start $hosts[$i] }
         Quiet exec $hosts[$i] sh -c 'iptables -F INPUT; iptables -F OUTPUT; tc qdisc del dev eth0 root 2>/dev/null; true'
+        Baseline $i
     }
 }
 
@@ -92,12 +99,13 @@ try {
     foreach ($i in 0..2) {
         Dk run -d --name $hosts[$i] --network $net --ip $ips[$i] --cap-add NET_ADMIN -e "LEDGER_PAD_BYTES=$PadBytes" -e "CHAOS_ELECTION=$Election" -v lsl-chaos-certs:/certs -v "lsl-chaos-data${i}:/data" `
             $Image host $i /certs /data | Out-Null
+        Baseline $i
     }
 
     $mode = if ($Rate -gt 0) { @('load', '/certs', $Seconds, $Rate, $Accounts, $Hot, $Seed, "/report/report-$Name.json") }
             else { @('driver', '/certs', $Seconds, $Workers, $Accounts, $Seed, "/report/report-$Name.json") }
     Dk run -d --name lsl-chaos-driver --network $net --ip $driverIp -v lsl-chaos-certs:/certs -v "${Out}:/report" $Image @mode | Out-Null
-    Note "cluster up; $($mode[0]) $Seconds s, rate $Rate, $Workers workers, $Accounts accounts, seed $Seed, faults $($Faults -join ',')"
+    Note "cluster up; $($mode[0]) $Seconds s, rate $Rate, $Workers workers, $Accounts accounts, seed $Seed, latency $LatencyMs ms, faults $($Faults -join ',')"
 
     $rng = [Random]::new($Seed)
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -112,7 +120,7 @@ try {
         $a = $rng.Next(3); $b = ($a + 1 + $rng.Next(2)) % 3
         $hold = 2 + $rng.Next(7)
         switch ($fault) {
-            'kill' { Quiet kill -s KILL $hosts[$a]; Note "kill h$a ($hold s)"; Start-Sleep $hold; Quiet start $hosts[$a] }
+            'kill' { Quiet kill -s KILL $hosts[$a]; Note "kill h$a ($hold s)"; Start-Sleep $hold; Quiet start $hosts[$a]; Baseline $a }
             'pause' { Quiet pause $hosts[$a]; Note "pause h$a ($hold s)"; Start-Sleep $hold; Quiet unpause $hosts[$a] }
             'partition' {
                 InHost $a "iptables -A INPUT -s $($ips[$b]) -j DROP; iptables -A OUTPUT -d $($ips[$b]) -j DROP"
@@ -133,17 +141,17 @@ try {
             'netem' {
                 InHost $a 'tc qdisc replace dev eth0 root netem delay 40ms 20ms loss 3%'
                 Note "netem h$a 40+-20 ms 3% loss ($hold s)"; Start-Sleep $hold
-                InHost $a 'tc qdisc del dev eth0 root'
+                ClearNetem $a
             }
             'netem-all' {
                 foreach ($i in 0..2) { InHost $i 'tc qdisc replace dev eth0 root netem delay 20ms loss 1%' }
                 Note "netem all 20 ms 1% loss ($hold s)"; Start-Sleep $hold
-                foreach ($i in 0..2) { InHost $i 'tc qdisc del dev eth0 root' }
+                foreach ($i in 0..2) { ClearNetem $i }
             }
             'restart-all' {
                 foreach ($h in $hosts) { Quiet kill -s KILL $h }
                 Note "restart-all (kill -9 of every host)"; Start-Sleep 2
-                foreach ($h in $hosts) { Quiet start $h }
+                foreach ($i in 0..2) { Quiet start $hosts[$i]; Baseline $i }
             }
         }
         Note "healed $fault"
