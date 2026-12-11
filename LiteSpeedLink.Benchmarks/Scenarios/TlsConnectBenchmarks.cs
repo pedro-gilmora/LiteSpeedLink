@@ -10,7 +10,12 @@ using SourceCrafter.LiteSpeedLink.Client;
 namespace LiteSpeedLink.Benchmarks.Scenarios;
 
 /// <summary>PL-4: una conexion TCP con TLS mutuo y pin por operacion (connect, handshake, una llamada y cierre) contra un host de LSL.</summary>
+/// <remarks>
+/// 32 invocaciones por iteracion: cada una deja un puerto efimero en TIME_WAIT, y con el piloto automatico (~170 por iteracion) varias corridas
+/// seguidas agotaban los puertos (SocketException 10048).
+/// </remarks>
 [MemoryDiagnoser]
+[InvocationCount(32)]
 public class TlsConnectBenchmarks
 {
     private X509Certificate2 _cert = null!;
