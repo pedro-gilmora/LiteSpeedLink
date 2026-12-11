@@ -17,6 +17,12 @@ public sealed class PostgresGrainStorageOptions
     /// SQL: distingue mayusculas (<c>Grains</c> no es <c>grains</c>) y admite palabras reservadas.
     /// </summary>
     public string Table { get; set; } = "lsl_grain_state";
+
+    /// <summary>
+    /// Tandas de escritura en vuelo a la vez, cada una con su conexion del pool. 1 (por defecto): una tanda; las escrituras que llegan mientras
+    /// va en vuelo salen juntas en la siguiente. Mas: con mucha carga las tandas no esperan a la anterior, a costa de una conexion por tanda.
+    /// </summary>
+    public int MaxBatchesInFlight { get; set; } = 1;
 }
 
 /// <summary>
@@ -40,12 +46,21 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
     readonly string _create, _read, _insert, _update, _clear, _version;
     readonly SemaphoreSlim _schemaGate = new(1, 1);
     readonly System.Collections.Concurrent.ConcurrentQueue<PendingWrite> _writes = new();
+    readonly int _maxInFlight;
     volatile bool _schemaReady;
+    // Tandas en vuelo (vaciados en curso), como mucho _maxInFlight; y el maximo visto (diagnostico).
     int _flushing;
+    int _peakFlushing;
+
+    /// <summary>Diagnostico: el mayor numero de tandas que estuvieron en vuelo a la vez.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Advanced)]
+    public int PeakBatchesInFlight => Volatile.Read(ref _peakFlushing);
 
     public PostgresGrainStorage(PostgresGrainStorageOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxBatchesInFlight, 1);
+        _maxInFlight = options.MaxBatchesInFlight;
 
         // La tabla va en el texto SQL: solo identificadores simples, y ademas entre comillas.
         if (!IsIdentifier(options.Table)) throw new ArgumentException($"Invalid table name '{options.Table}'.", nameof(options));
@@ -92,7 +107,7 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
         var write = new PendingWrite(unit, key, state, expected);
         _writes.Enqueue(write);
-        if (Interlocked.CompareExchange(ref _flushing, 1, 0) == 0) _ = FlushAsync();
+        if (TryStartBatch()) _ = FlushAsync();
 
         if (await write.Task.ConfigureAwait(false) is { } version) return Etag(version);
 
@@ -102,9 +117,10 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
         throw new GrainStateConflictException(unit, stored is { } v ? Etag(v) : null, etag);
     }
 
-    // Un solo vaciado a la vez por almacen: las escrituras que llegan mientras una tanda esta en vuelo van juntas en la siguiente, un
-    // NpgsqlBatch (una ida y vuelta y una transaccion implicita: un commit por tanda). Cada sentencia compara su propio etag; un conflicto
-    // no cambia su fila ni aborta las demas. Una tanda que falla (conexion, commit) falla todas sus escrituras.
+    // Hasta MaxBatchesInFlight vaciados a la vez (1 por defecto): las escrituras que llegan mientras las tandas estan en vuelo van juntas en
+    // la siguiente, un NpgsqlBatch (una ida y vuelta y una transaccion implicita: un commit por tanda). Cada sentencia compara su propio etag; un
+    // conflicto no cambia su fila ni aborta las demas. Una tanda que falla (conexion, commit) falla todas sus escrituras. Varias tandas no
+    // desordenan una clave: su siguiente escritura lleva el etag de la anterior, asi que solo sale cuando esa ya se confirmo.
     async Task FlushAsync()
     {
         var batch = new List<PendingWrite>();
@@ -116,10 +132,10 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
 
             if (batch.Count == 0)
             {
-                Volatile.Write(ref _flushing, 0);
+                Interlocked.Decrement(ref _flushing);
 
-                // Una escritura encolada justo antes de bajar la marca no tendria quien la vacie: se sigue si nadie la tomo.
-                if (_writes.IsEmpty || Interlocked.CompareExchange(ref _flushing, 1, 0) != 0) return;
+                // Una escritura encolada justo antes de bajar la cuenta no tendria quien la vacie: se sigue si hay hueco.
+                if (_writes.IsEmpty || !TryStartBatch()) return;
 
                 continue;
             }
@@ -159,6 +175,25 @@ public sealed class PostgresGrainStorage : IGrainStorage, IAsyncDisposable, IDis
             batch.Clear();
             versions.Clear();
         }
+    }
+
+    // Un vaciado mas si hay hueco (por debajo de MaxBatchesInFlight); con 1, lo mismo que la marca de un solo vaciado.
+    bool TryStartBatch()
+    {
+        int running;
+        while ((running = Volatile.Read(ref _flushing)) < _maxInFlight)
+        {
+            if (Interlocked.CompareExchange(ref _flushing, running + 1, running) != running) continue;
+
+            int peak;
+            while ((peak = Volatile.Read(ref _peakFlushing)) <= running && Interlocked.CompareExchange(ref _peakFlushing, running + 1, peak) != peak)
+            {
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     // La espera de cada escritura: la version nueva, o null si su etag no coincidio.

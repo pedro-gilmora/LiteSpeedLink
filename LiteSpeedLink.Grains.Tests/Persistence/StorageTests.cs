@@ -177,6 +177,31 @@ public sealed class PostgresGrainStorageTest : IAsyncLifetime
         new PostgresGrainStorage(new() { ConnectionString = "Host=localhost", Table = "grains.lsl_state_1" }).Dispose();
     }
 
+    /// <summary>
+    /// PG-6: con 4 tandas en vuelo (una conexion cada una), 10 claves con 100 escrituras seguidas cada una (cada escritura espera la anterior y
+    /// usa su etag) dejan el ultimo valor de cada clave; y de verdad hubo mas de una tanda a la vez.
+    /// </summary>
+    [PostgresFact]
+    public async Task BatchesInFlightKeepPerKeyOrder()
+    {
+        var unit = "Test.IUnit." + Guid.NewGuid().ToString("N");
+        await using var storage = new PostgresGrainStorage(new() { ConnectionString = TestStores.Postgres, Table = "lsl_grain_state_test", MaxBatchesInFlight = 4 });
+
+        await Task.WhenAll(Enumerable.Range(0, 10).Select(async k =>
+        {
+            string? etag = null;
+            for (int i = 1; i <= 100; i++) etag = await storage.WriteAsync(unit, new byte[] { (byte)k }, BitConverter.GetBytes(i), etag);
+        }));
+
+        for (int k = 0; k < 10; k++)
+        {
+            var read = await storage.ReadAsync(unit, new byte[] { (byte)k });
+            BitConverter.ToInt32(read.State!).Should().Be(100, $"key {k} keeps its last write");
+        }
+
+        storage.PeakBatchesInFlight.Should().BeGreaterThan(1, "batches overlap with MaxBatchesInFlight = 4");
+    }
+
     /// <summary>El nombre va entre comillas: una palabra reservada vale y las mayusculas cuentan.</summary>
     [PostgresFact]
     public async Task ReservedWordTableIsQuoted()
