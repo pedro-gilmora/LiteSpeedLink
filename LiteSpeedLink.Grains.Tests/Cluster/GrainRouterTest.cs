@@ -916,6 +916,44 @@ public class GrainRouterTest
         connector.Snapshot().Select(s => s.Host).Should().Equal(Ranks[0], Ranks[0], Ranks[2]);
     }
 
+    // MEM-2: sin hosts, cada llamada queda pendiente (cola, waiter y buffer de su clave); pasado MaxPendingCalls la siguiente falla ya,
+    // antes de tomar seq, en vez de crecer sin limite durante la caida.
+    [Fact]
+    public async Task CallsOverTheLimitFailFastDuringAnOutage()
+    {
+        var connector = new ScriptedConnector((_, _, _, _) => throw new IOException("host down"));
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { MaxPendingCalls = 10 });
+
+        Task<ReadOnlyMemory<byte>>[] calls = Enumerable.Range(0, 10).Select(i => router.CallAsync(i, false, Encode(i), default).AsTask()).ToArray();
+        Action eleventh = () => _ = router.CallAsync(10, false, Encode(10), default);
+
+        eleventh.Should().Throw<GrainRouterFullException>();
+        router.Buffered(10).Should().Be(0, "a refused call takes no seq");
+        calls.Should().OnlyContain(call => !call.IsCompleted);
+    }
+
+    [Fact]
+    public async Task ThePendingCountReturnsToZeroAfterRecovery()
+    {
+        int down = 1;
+        var connector = new ScriptedConnector((host, request, _, _) =>
+        {
+            if (Volatile.Read(ref down) == 1) throw new IOException("host down");
+            return host == Ranks[0] ? Ok(request.Seq, request.Seq) : Reply(CallStatus.NotLeader, hint: Ranks[0] + 1);
+        });
+        await using GrainRouter<long, LongCodec> router = Router(connector, new GrainRouterOptions { MaxPendingCalls = 10 });
+
+        Task<ReadOnlyMemory<byte>>[] calls = Enumerable.Range(0, 10).Select(i => router.CallAsync(i, false, Encode(i), default).AsTask()).ToArray();
+        Eventually(() => connector.Snapshot().Length >= 10, 5000);
+        router.PendingCalls.Should().Be(10);
+
+        Volatile.Write(ref down, 0);
+        await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(15));
+
+        router.PendingCalls.Should().Be(0);
+        Decode(await router.CallAsync(10, false, Encode(10), default)).Should().Be(1);
+    }
+
     // Conector con respuestas guionizadas por host; registra cada envio con su instante y el mayor watermark ya respondido. Las lecturas
     // van a su propio guion (opcional) y se registran como Sent con Seq 0.
     sealed class ScriptedConnector(Func<int, CallRequest<long>, ReadOnlyMemory<byte>, CancellationToken, ValueTask<GrainReply>> script,

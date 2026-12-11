@@ -125,6 +125,8 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
     readonly Stack<Attempt> _attemptPool = new();
     Attempt? _oldest, _newest;
     long _nextConfirm;
+    // Llamadas con waiter sin respuesta final, en todas las claves (bajo _gate): acotadas por MaxPendingCalls.
+    int _pending;
     readonly CancellationTokenSource _lifetime = new();
     // Copiado en el constructor: sigue usable tras Dispose de _lifetime (cancelado antes de liberarlo).
     readonly CancellationToken _stopping;
@@ -145,6 +147,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThan(replicas, topology.Count);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.AttemptTimeoutMs, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxInFlightPerKey, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxPendingCalls, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.DedupRetentionMs, 8);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ConfirmIntervalMs, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ConfirmIntervalMs, options.DedupRetentionMs / 8);
@@ -185,11 +188,13 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_pending >= _options.MaxPendingCalls) throw new GrainRouterFullException(_options.MaxPendingCalls);
             state = KeyOf(key);
             // Una repeticion pendiente (espera de Electing/Pending) se toma mas tarde, ya ordenada por seq por delante de esta.
             CallRequest<TKey> request = _session.Next(key, durable, args);
             state.Queue.Add(new Outgoing(request, args));
             state.Waiters.Add(request.Seq, completion);
+            _pending++;
             if (!state.Tracked)
             {
                 state.Partition.Buffered.Add(state);
@@ -559,6 +564,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 waiters.AddRange(state.Waiters.Values);
                 state.Waiters.Clear();
             }
+            _pending = 0;
         }
 
         _lifetime.Cancel();
@@ -783,7 +789,7 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
                 case CallStatus.Failed:
                 case CallStatus.Expired:
                     _session.OnReply(state.Key, seq, reply.Status, reply.Watermark);
-                    state.Waiters.Remove(seq, out waiter);
+                    if (state.Waiters.Remove(seq, out waiter)) _pending--;
                     // Solo un lider responde un estado final: aprenderlo si no se conocia, o si la clave evitaba el cacheado tras un plazo
                     // vencido (lo encontro en otra replica). Un intento de una epoca anterior puede venir del lider ya descartado.
                     if (current)
@@ -1313,6 +1319,16 @@ public sealed class GrainRouter<TKey, TCodec> : IAsyncDisposable
         get
         {
             lock (_gate) return _keys.Count;
+        }
+    }
+
+    /// <summary>Diagnostico: llamadas sin respuesta final (acotadas por <see cref="GrainRouterOptions.MaxPendingCalls"/>).</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public int PendingCalls
+    {
+        get
+        {
+            lock (_gate) return _pending;
         }
     }
 }
