@@ -17,7 +17,8 @@ public sealed class GrainRouterOptions
     public int MaxInFlightPerKey { get; init; } = 16;
 
     // Llamadas pendientes (sin respuesta final) en todo el router. Durante una caida cada una retiene su cola, waiter y buffer; pasado el
-    // tope, CallAsync lanza GrainRouterFullException antes de tomar seq en vez de crecer sin limite.
+    // tope, CallAsync lanza GrainRouterFullException antes de tomar seq en vez de crecer sin limite. Una llamada cuyo token se cancela
+    // sigue contando: el token solo suelta la espera del llamador; la llamada se repite hasta su respuesta final.
     public int MaxPendingCalls { get; init; } = 100_000;
 
     // PartitionOptions.DedupRetentionMs de los hosts: el router confirma por debajo de ella (spec §6.6).
