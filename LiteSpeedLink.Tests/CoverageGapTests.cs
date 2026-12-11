@@ -677,6 +677,56 @@ public partial class ServersTest
     }
 
     /// <summary>
+    /// PL-5: con un envio en curso (candado tomado, socket lleno), el lector no espera el candado al acabar cada lectura: deja el flush
+    /// programado (sale cuando el envio suelte el candado) y sigue leyendo y despachando. Antes se quedaba en el primer lote hasta el envio.
+    /// </summary>
+    [Fact]
+    public async Task TheReaderKeepsReadingWhileAWriterHoldsTheGate()
+    {
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new SyncSendStream();
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int handled = 0;
+        var serving = Server.ServePipeAsync(input.Reader, System.IO.Pipelines.PipeWriter.Create(wire), new DelegateRequestHandler(async (op, ctx, _) =>
+        {
+            if (op == 1)
+            {
+                parked.SetResult();
+                await slow.Task;
+                return await ctx.ReturnAsync(-1);
+            }
+
+            Interlocked.Increment(ref handled);
+            return await ctx.ReturnAsync(ctx.Get<int>());
+        }), default);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1000, 1, []));
+        // Ya despachado y esperando: su respuesta la envia un hilo del pool, no el lector (que si no seria el envio bloqueado).
+        await parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        wire.Block();
+        slow.SetResult();
+        // La respuesta del handler lento hace su flush y queda en el envio bloqueado, con el candado tomado.
+        await wire.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        for (int id = 1; id <= 100; id++)
+        {
+            await input.Writer.WriteAsync(TestFrames.Request(id, 0, MemoryPack.MemoryPackSerializer.Serialize(id)));
+            if (id % 10 == 0) await Task.Delay(5);
+        }
+
+        await Until(() => Volatile.Read(ref handled) == 100);
+
+        wire.Unblock();
+        await Until(() => ParseResponses(wire.Sent(), partial: true).Count == 101);
+        var frames = ParseResponses(wire.Sent());
+        foreach (int id in Enumerable.Range(1, 100)) Body<int>(frames[id]).Should().Be(id);
+
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
     /// Serializador que falla siempre en la cola: la trama a medias se retira (lo que sale son tramas integras) y el reintento directo cierra
     /// la conexion como sin cola (writer completado con el error): la respuesta nunca sale y el servicio termina.
     /// </summary>

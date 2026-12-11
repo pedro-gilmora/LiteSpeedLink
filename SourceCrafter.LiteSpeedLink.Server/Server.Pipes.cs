@@ -218,7 +218,8 @@ public static partial class Server
                     buffer = buffer.Slice(buffer.End);
                 }
 
-                await responses.FlushHeldAsync().ConfigureAwait(false);
+                // Sin esperar el candado: con otro envio en curso el flush queda programado y la siguiente lectura no espera (PL-5).
+                await responses.FlushHeldAsync(handOff: true).ConfigureAwait(false);
 
                 long partialFrame = filling ? fill.Length - fill.Filled : buffer.Length;
                 // El ritmo minimo se mide sobre lo recibido de la trama, no sobre su longitud anunciada.
@@ -305,7 +306,7 @@ public static partial class Server
 
         if (!slots.Wait(0))
         {
-            await responses.FlushHeldAsync().ConfigureAwait(false);
+            await responses.FlushHeldAsync(handOff: true).ConfigureAwait(false);
             await slots.WaitAsync(token).ConfigureAwait(false);
             responses.Hold();
             waited = true;
@@ -315,7 +316,7 @@ public static partial class Server
 
         if (!enter.IsCompleted)
         {
-            await responses.FlushHeldAsync().ConfigureAwait(false);
+            await responses.FlushHeldAsync(handOff: true).ConfigureAwait(false);
             await enter.ConfigureAwait(false);
             responses.Hold();
             return true;
@@ -423,14 +424,26 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
 
     /// <summary>
     /// Solo el lector (y el cierre, tras vaciar los handlers): fin del lote, un unico flush para lo retenido y lo encolado. Un fallo ya lo
-    /// ve el bucle de lectura (conexion caida).
+    /// ve el bucle de lectura (conexion caida). <paramref name="handOff"/> (el lector, al acabar cada lectura; PL-5): con el candado ocupado
+    /// (otro envio en curso, p. ej. con el socket lleno) no lo espera: deja programado el flush diferido, que corre cuando quien lo tiene lo
+    /// suelta (<see cref="Release"/>), y el lector sigue leyendo. La contrapresion queda en la cola (32 KB), los huecos y el presupuesto.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask FlushHeldAsync()
+    internal async ValueTask FlushHeldAsync(bool handOff = false)
     {
         // Antes del candado: quien escriba despues ya no retiene; lo escrito antes lo envia este flush.
         _held = false;
-        await _gate.WaitAsync().ConfigureAwait(false);
+        if (!_gate.Wait(0))
+        {
+            if (handOff)
+            {
+                ScheduleFlush();
+                return;
+            }
+
+            await _gate.WaitAsync().ConfigureAwait(false);
+        }
+
         try
         {
             DrainQueued();
