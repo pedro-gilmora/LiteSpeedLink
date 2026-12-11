@@ -31,7 +31,11 @@ public class TlsConnectBenchmarks
     }
 
     [GlobalCleanup]
-    public void Cleanup() => _server.Stop();
+    public void Cleanup()
+    {
+        _server.Stop();
+        _cert.Dispose();
+    }
 
     [Benchmark]
     public async Task<int> ConnectTls()

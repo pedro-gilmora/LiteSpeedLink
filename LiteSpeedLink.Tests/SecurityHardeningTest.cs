@@ -65,11 +65,11 @@ public class SecurityHardeningTest
     }
 
     /// <summary>
-    /// PL-4: el listener arma una vez el contexto de su certificado (con la cadena, sin descargas) y todas sus conexiones lo comparten; con solo
-    /// ServerCertificate, SslStream lo armaba en cada handshake. Con pin, la cadena del cliente se calcula sin red (sus errores no cuentan).
+    /// PL-4: las opciones del servidor (que el listener arma una vez y reutiliza en cada conexion) llevan el contexto del certificado ya armado,
+    /// con su cadena; con solo ServerCertificate, SslStream lo armaba en cada handshake. Con pin, la cadena del cliente se calcula sin red.
     /// </summary>
     [Fact]
-    public void TheServerCertificateContextIsBuiltOnce()
+    public void ServerOptionsCarryAPrebuiltCertificateContext()
     {
         using var cert = Constants.GetDevCert();
         var pinned = TlsPolicy.ForServer(cert, TlsMode.Mutual, CertificateCheck.Pinned, TlsPolicy.DefaultProtocols)!;

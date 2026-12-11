@@ -24,7 +24,10 @@ public static class TlsPolicy
     /// <summary>Versiones que admite un extremo con <paramref name="minTls"/>.</summary>
     public static SslProtocols Protocols(TlsVersion minTls) => minTls is TlsVersion.Tls13 ? SslProtocols.Tls13 : DefaultProtocols;
 
-    /// <summary><c>null</c> = sin TLS (<see cref="TlsMode.None"/>, o <see cref="TlsMode.Default"/> sin certificado).</summary>
+    /// <summary>
+    /// <c>null</c> = sin TLS (<see cref="TlsMode.None"/>, o <see cref="TlsMode.Default"/> sin certificado). Llamar una vez por listener: las opciones
+    /// llevan el contexto del certificado ya armado sin red (los intermedios del certificado del host tienen que estar en la maquina).
+    /// </summary>
     public static SslServerAuthenticationOptions? ForServer(X509Certificate2? certificate, TlsMode tls, CertificateCheck check, SslProtocols protocols)
     {
         if (tls is TlsMode.None || (tls is TlsMode.Default && certificate is null)) return null;
@@ -39,13 +42,15 @@ public static class TlsPolicy
         return new()
         {
             // Una vez por listener (ForServer corre al arrancar el servidor): con solo ServerCertificate, SslStream arma este contexto, cadena
-            // incluida y quizas descargando intermedios, en cada handshake. Offline: la cadena propia con lo que hay en la maquina.
+            // incluida, en cada handshake. Offline: la cadena propia se arma con lo que hay en la maquina (los intermedios del certificado del
+            // host tienen que estar instalados; no se descargan); QUIC ahora envia los que encuentra.
             ServerCertificateContext = SslStreamCertificateContext.Create(certificate, additionalCertificates: null, offline: true),
             EnabledSslProtocols = protocols,
             ApplicationProtocols = [Constants.protocol, Constants.protocolStream],
             ClientCertificateRequired = mutual,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            // Con pin los errores de cadena del cliente no cuentan: se calcula sin red (un certificado ajeno no hace que el host descargue nada).
+            // Con pin los errores de cadena del cliente no cuentan: se calcula sin red. SslStream (TCP) ya no descarga en el servidor; QUIC si
+            // lo haria sin esta politica (un certificado ajeno podria hacer que el host descargue).
             CertificateChainPolicy = mutual && check is CertificateCheck.Pinned
                 ? new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true }
                 : null,
