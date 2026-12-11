@@ -16,6 +16,9 @@ public class BlockingEndToEndTest
     [Fact]
     public async Task ABlockingHandlerDoesNotStallTheConnection()
     {
+        // Con un solo hilo minimo en el pool (CI de un nucleo) el Sleep lo ocuparia y Echo esperaria a que el pool cree otro (~500 ms).
+        ThreadPool.GetMinThreads(out int workers, out int io);
+        ThreadPool.SetMinThreads(Math.Max(workers, 4), io);
         var host = BlockingOpsHost.Start(0);
         try
         {

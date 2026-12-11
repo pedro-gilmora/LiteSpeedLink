@@ -168,7 +168,7 @@ Message size and memory per connection:
   int Upload(byte[] data);
   ```
   The generated client rejects an oversized request before sending it (only that call fails). The host checks the limit as soon as it has read the operation id, before holding the body, and closes the connection. On Kestrel, `Limits.MaxRequestBodySize` also caps it.
-- **Blocking operations:** a handler runs on the connection's reader until its first `await`, which is the cheapest path for short operations. One that blocks its thread (synchronous I/O, waits, long CPU work) would hold every other request on that connection. Mark it so the generated host runs it on the thread pool once its arguments are read:
+- **Blocking operations:** on Tcp, Uds, Quic and Udp a handler runs on the connection's reader until its first `await`, which is the cheapest path for short operations. One that blocks its thread (synchronous I/O, waits, long CPU work) would hold every other request on that connection. Mark it so the generated host runs it on the thread pool once its arguments are read (each call in progress takes a pool thread; Memory hosts already run every request on the thread pool, so the mark changes nothing there):
   ```csharp
   [Blocking]
   Report Build(int id);

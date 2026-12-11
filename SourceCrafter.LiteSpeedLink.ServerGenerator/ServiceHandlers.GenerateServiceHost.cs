@@ -701,8 +701,11 @@ public partial class ServiceHandlersGenerator
                 }
 
                 // [Blocking]: con los argumentos ya leidos, el resto del handler (middleware, llamada y respuesta) sale del lector de la
-                // conexion al thread pool, asi una operacion que bloquea su hilo no frena las demas peticiones de la conexion.
-                if (method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == BlockingAttr))
+                // conexion al thread pool, asi una operacion que bloquea su hilo no frena las demas peticiones de la conexion. Memory ya
+                // encola cada peticion en el thread pool: alli no hace falta (y el await volveria async todo el despacho del host).
+                // ponytail: cada llamada [Blocking] en curso ocupa un hilo del pool (como mucho las admitidas por conexion); el pool crece
+                // despacio por encima de su minimo.
+                if (connectionType != 0 && method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == BlockingAttr))
                     hostCode.Line("await global::System.Threading.Tasks.Task.Yield();").Blank();
 
                 var serverRetry = GetRetry(method, true);

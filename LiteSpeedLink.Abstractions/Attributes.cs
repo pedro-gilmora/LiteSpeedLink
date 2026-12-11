@@ -107,9 +107,11 @@ public sealed class ServiceHandlerAttribute : Attribute;
 public sealed class MaxMessageSizeAttribute(int bytes) : Attribute;
 
 /// <summary>
-/// La operacion bloquea su hilo (E/S sincrona, esperas, CPU larga): el host generado la ejecuta en el thread pool en vez de en el lector de la
-/// conexion, asi las demas peticiones de esa conexion no esperan a que acabe. Los argumentos ya estan leidos al saltar. Sin marcar, el
-/// handler corre en linea hasta su primera espera (lo mas barato para operaciones cortas). Decidido en compilacion: solo cambia el host.
+/// La operacion bloquea su hilo (E/S sincrona, esperas, CPU larga): el host generado de red (Tcp, Uds, Quic, Udp) la ejecuta en el thread pool
+/// en vez de en el lector de la conexion, asi las demas peticiones de esa conexion no esperan a que acabe. Los argumentos ya estan leidos al
+/// saltar. Sin marcar, el handler corre en linea hasta su primera espera (lo mas barato para operaciones cortas). Un host Memory ya ejecuta
+/// cada peticion en el thread pool: alli no cambia nada. Vale tambien para un metodo async que bloquea antes de su primera espera. Cada
+/// llamada en curso ocupa un hilo del pool. Decidido en compilacion: solo cambia el host.
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 public sealed class BlockingAttribute : Attribute;
