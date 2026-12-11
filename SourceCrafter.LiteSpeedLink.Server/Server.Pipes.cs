@@ -296,8 +296,8 @@ public static partial class Server
     }
 
     /// <summary>
-    /// Hueco y presupuesto de una peticion. Si hay que esperar (limite lleno), lo retenido de esta lectura sale antes: sus respuestas no
-    /// esperan a que termine otra peticion. Devuelve si espero.
+    /// Hueco y presupuesto de una peticion. Si hay que esperar (limite lleno), lo retenido de esta lectura sale antes (o, con otro envio en curso,
+    /// queda programado para cuando lo suelte): sus respuestas no esperan a que termine otra peticion. Devuelve si espero.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> AdmitAsync(SemaphoreSlim slots, ByteBudget budget, int length, ResponseChannel responses, CancellationToken token)
@@ -435,7 +435,9 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
         _held = false;
         if (!_gate.Wait(0))
         {
-            if (handOff)
+            // Solo si el writer dice lo pendiente: el flush diferido decide por UnflushedBytes y, sin el, no veria lo retenido (KeepHeld lo
+            // deja todo en el writer) y lo dejaria sin enviar hasta otra escritura.
+            if (handOff && writer.CanGetUnflushedBytes)
             {
                 ScheduleFlush();
                 return;
@@ -883,7 +885,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true,
             // escritura simple el par escritura/lectura puede reordenarse: quien encola ve aun 1, no programa nada, y este flush ya leyo la
             // cola vacia; la respuesta esperaria al cierre por ociosidad. Mas barato que mirar la cola con _send tomado en cada flush.
             Interlocked.Exchange(ref _flushScheduled, 0);
-            // Un writer sin UnflushedBytes solo programa este flush desde la cola: sin nada encolado no hay que enviar.
+            // Un writer sin UnflushedBytes solo programa este flush desde la cola (el lector no le cede su lote: ver FlushHeldAsync).
             if (DrainQueued() || (writer.CanGetUnflushedBytes && writer.UnflushedBytes > 0))
             {
                 var flush = writer.FlushAsync(CancellationToken.None);

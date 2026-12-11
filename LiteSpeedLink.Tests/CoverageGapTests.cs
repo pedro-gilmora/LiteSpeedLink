@@ -702,28 +702,78 @@ public partial class ServersTest
         }), default);
 
         await input.Writer.WriteAsync(TestFrames.Request(1000, 1, []));
-        // Ya despachado y esperando: su respuesta la envia un hilo del pool, no el lector (que si no seria el envio bloqueado).
+        // Ya despachado y esperando; un ping con respuesta asegura que el lector acabo ese lote (nada retenido): la respuesta del lento la
+        // envia un hilo del pool, no el lector (que si no seria el envio bloqueado).
         await parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await input.Writer.WriteAsync(TestFrames.Request(999, 0, MemoryPack.MemoryPackSerializer.Serialize(999)));
+        await Until(() => ParseResponses(wire.Sent(), partial: true).ContainsKey(999));
         wire.Block();
         slow.SetResult();
         // La respuesta del handler lento hace su flush y queda en el envio bloqueado, con el candado tomado.
         await wire.Entered.WaitAsync(TimeSpan.FromSeconds(5));
 
-        for (int id = 1; id <= 100; id++)
+        // Una lectura sola primero: con el codigo anterior el lector se queda en ella (espera el candado) y no lee las demas.
+        await input.Writer.WriteAsync(TestFrames.Request(1, 0, MemoryPack.MemoryPackSerializer.Serialize(1)));
+        await Until(() => Volatile.Read(ref handled) == 2);
+        for (int id = 2; id <= 100; id++)
         {
             await input.Writer.WriteAsync(TestFrames.Request(id, 0, MemoryPack.MemoryPackSerializer.Serialize(id)));
             if (id % 10 == 0) await Task.Delay(5);
         }
 
-        await Until(() => Volatile.Read(ref handled) == 100);
+        await Until(() => Volatile.Read(ref handled) == 101);
 
         wire.Unblock();
-        await Until(() => ParseResponses(wire.Sent(), partial: true).Count == 101);
+        await Until(() => ParseResponses(wire.Sent(), partial: true).Count == 102);
         var frames = ParseResponses(wire.Sent());
         foreach (int id in Enumerable.Range(1, 100)) Body<int>(frames[id]).Should().Be(id);
+        Body<int>(frames[1000]).Should().Be(-1);
 
         await input.Writer.CompleteAsync();
         await serving.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
+    /// Revision PL-5: con un writer que no dice lo pendiente (CanGetUnflushedBytes = false) el lector no cede el flush de su lote (el flush
+    /// diferido no veria lo retenido, que KeepHeld deja todo en el writer): con el candado ocupado lo espera y lo retenido sale.
+    /// </summary>
+    [Fact]
+    public async Task AnOpaqueWriterStillFlushesWhatTheReaderHeld()
+    {
+        const System.Reflection.BindingFlags Hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var wire = new SyncSendStream();
+        var type = typeof(Server).Assembly.GetType("SourceCrafter.LiteSpeedLink.ResponseChannel", throwOnError: true)!;
+        object channel = Activator.CreateInstance(type, new OpaqueWriter(System.IO.Pipelines.PipeWriter.Create(wire)), true, null)!;
+        var gate = (SemaphoreSlim)type.GetField("_gate", Hidden)!.GetValue(channel)!;
+
+        // Respuesta del lote del lector (candado libre): escrita y retenida, sin flush.
+        type.GetMethod("Hold", Hidden)!.Invoke(channel, null);
+        var write = (ValueTask<ResponseStatus>)type.GetMethod("WriteAsync")!.MakeGenericMethod(typeof(int))
+            .Invoke(channel, [7, ResponseStatus.Success, 42, CancellationToken.None, false])!;
+        (await write).Should().Be(ResponseStatus.Success);
+        wire.Sent().Should().BeEmpty();
+
+        // Al acabar la lectura otro tiene el candado; lo suelta despues.
+        gate.Wait();
+        var flush = ((ValueTask)type.GetMethod("FlushHeldAsync", Hidden)!.Invoke(channel, [true])!).AsTask();
+        gate.Release();
+        await flush.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Until(() => ParseResponses(wire.Sent(), partial: true).ContainsKey(7));
+        Body<int>(ParseResponses(wire.Sent())[7]).Should().Be(42);
+    }
+
+    /// <summary>PipeWriter que no informa de los bytes sin enviar (como uno de terceros), delegando todo lo demas.</summary>
+    private sealed class OpaqueWriter(System.IO.Pipelines.PipeWriter inner) : System.IO.Pipelines.PipeWriter
+    {
+        public override bool CanGetUnflushedBytes => false;
+        public override void Advance(int bytes) => inner.Advance(bytes);
+        public override Memory<byte> GetMemory(int sizeHint = 0) => inner.GetMemory(sizeHint);
+        public override Span<byte> GetSpan(int sizeHint = 0) => inner.GetSpan(sizeHint);
+        public override void CancelPendingFlush() => inner.CancelPendingFlush();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
+        public override ValueTask<System.IO.Pipelines.FlushResult> FlushAsync(CancellationToken cancellationToken = default) => inner.FlushAsync(cancellationToken);
     }
 
     /// <summary>
