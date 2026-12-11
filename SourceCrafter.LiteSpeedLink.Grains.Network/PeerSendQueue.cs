@@ -278,24 +278,32 @@ internal sealed class PeerSendQueue : IAsyncDisposable
 
             GrainsPeerLink? used = _link, stale = null;
             _link = null;
-            bool closed;
+            bool closed = false;
             int backoffMs = 0;
-            lock (queue._frames)
+            if (error is null)
             {
-                closed = queue._closed;
-                if (error is null)
+                // Sin el cerrojo del pump en el camino normal (lo toma en cada trama): solo tras un fallo hay contador que reiniciar.
+                if (Volatile.Read(ref queue._failures) != 0)
                 {
-                    queue._failures = 0;
+                    lock (queue._frames) queue._failures = 0;
                 }
-                else if (!closed && queue._backoff is null && (used is null ? queue._link is null : ReferenceEquals(used, queue._link)))
+            }
+            else
+            {
+                lock (queue._frames)
                 {
-                    // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
-                    // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo. Los
-                    // demas envios en vuelo por la misma conexion, o durante la espera, solo pierden sus tramas: no la sustituyen ni suman espera.
-                    stale = queue._link;
-                    Volatile.Write(ref queue._link, null);
-                    backoffMs = Math.Min(BackoffMs << Math.Min(queue._failures++, 4), MaxBackoffMs);
-                    queue._backoff = this;
+                    closed = queue._closed;
+                    if (!closed && queue._backoff is null && (used is null ? queue._link is null : ReferenceEquals(used, queue._link)))
+                    {
+                        // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
+                        // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo.
+                        // Los demas envios en vuelo por la misma conexion, o durante la espera, solo pierden sus tramas: no la sustituyen ni
+                        // suman espera.
+                        stale = queue._link;
+                        Volatile.Write(ref queue._link, null);
+                        backoffMs = Math.Min(BackoffMs << Math.Min(queue._failures++, 4), MaxBackoffMs);
+                        queue._backoff = this;
+                    }
                 }
             }
 
