@@ -170,6 +170,9 @@ internal sealed class PeerSendQueue : IAsyncDisposable
     // Un Deliver de la ventana: toma el lote (en orden) e inicia su Deliver; el siguiente lo inicia su continuacion.
     sealed class Sender : IThreadPoolWorkItem
     {
+        // Lote sin conexion (otro envio espera tras un fallo): cuenta como perdido pero no es un fallo de conexion propio.
+        static readonly Exception Refused = new IOException("The peer link is backing off after a failure.");
+
         readonly PeerSendQueue _queue;
         readonly List<byte[]> _batch = new();
         readonly Action _continuation;
@@ -231,8 +234,15 @@ internal sealed class PeerSendQueue : IAsyncDisposable
             _link = null;
             try
             {
-                // Sin conexion durante la espera de otro envio: el lote ya tomado se pierde como en un fallo (Raft reintenta).
-                _link = queue.Link() ?? throw new IOException("The peer link is backing off after a failure.");
+                // Sin conexion durante la espera de otro envio (o con la cola cerrada): el lote ya tomado se pierde como en un fallo (Raft
+                // reintenta), sin sustituir conexion ni sumar otra espera.
+                if (queue.Link() is not { } link)
+                {
+                    Finish(Refused, synchronous: true);
+                    return;
+                }
+
+                _link = link;
                 _awaiter = _link.GrainsPeer.DeliverAsync(queue._epoch, _sendFrames, _timeout.Token).ConfigureAwait(false).GetAwaiter();
             }
             catch (Exception ex)
@@ -293,7 +303,8 @@ internal sealed class PeerSendQueue : IAsyncDisposable
                 lock (queue._frames)
                 {
                     closed = queue._closed;
-                    if (!closed && queue._backoff is null && (used is null ? queue._link is null : ReferenceEquals(used, queue._link)))
+                    if (!closed && !ReferenceEquals(error, Refused) && queue._backoff is null
+                        && (used is null ? queue._link is null : ReferenceEquals(used, queue._link)))
                     {
                         // ponytail: conexion nueva tras cualquier fallo o plazo vencido (una conexion atascada, p. ej. en el handshake, no se
                         // recupera sola; liberarla cierra tambien el socket a medio abrir). Techo: un par solo lento paga un handshake por plazo.
