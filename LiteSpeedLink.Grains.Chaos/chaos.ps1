@@ -42,8 +42,8 @@ param(
     [string]$Election = '',
     # Retardo base de salida de cada host (tc netem; la linea base entre zonas de las tareas 19-20): vuelve tras curar cada fallo. 0 = sin retardo.
     [int]$LatencyMs = 0,
-    # Deliver de Raft en vuelo por par en los hosts (GrainsOptions.PeerWindow).
-    [int]$PeerWindow = 1,
+    # Deliver de Raft en vuelo por par en los hosts (GrainsOptions.PeerWindow); 0 = el valor por defecto de la libreria.
+    [int]$PeerWindow = 0,
     [string]$Name = "seed$Seed",
     [string]$Out = "$PSScriptRoot\bin\chaos",
     [string]$Image = 'lsl-chaos',
