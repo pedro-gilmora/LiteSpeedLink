@@ -367,7 +367,9 @@ public sealed class PlacedRouterTest
             // Plazo de connect holgado: en la suite en paralelo un handshake TLS puede pasar de los 250 ms por defecto.
             await using LslRaftTransport transport = Transport(peers, window, connectTimeoutMs: 10_000);
 
-            await SendFor(transport, TimeSpan.FromMilliseconds(600));
+            // Hasta que la ventana se llene (el connect TLS puede tardar en un runner lento) y 300 ms mas con tramas en cola: no se pasa.
+            await SendFor(transport, TimeSpan.FromSeconds(10), () => peers[1].Others.Count >= window);
+            await SendFor(transport, TimeSpan.FromMilliseconds(300));
 
             peers[1].Others.Count.Should().Be(window);
             transport.Stats(1).Failed.Should().Be(0);
