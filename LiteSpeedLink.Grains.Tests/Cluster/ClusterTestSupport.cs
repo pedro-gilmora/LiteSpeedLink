@@ -46,7 +46,21 @@ public sealed class TestDirectory : IDisposable
     {
         lock (Gate)
         {
-            if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+            // Windows: un antivirus o el indexador abren unos ms un archivo recien escrito (como RetryShared del almacen); se reintenta
+            // hasta ~1,4 s. Un handle que el codigo filtra de verdad sigue abierto y el borrado falla igual.
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+                    break;
+                }
+                catch (Exception e) when (attempt < 20 && OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(Math.Min(10 * attempt, 100));
+                }
+            }
+
             if (Directory.Exists(Parent) && !Directory.EnumerateFileSystemEntries(Parent).Any()) Directory.Delete(Parent);
         }
     }
