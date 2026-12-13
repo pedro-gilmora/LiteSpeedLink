@@ -5,6 +5,10 @@ on:
   # directo: el push es el unico hito comun a ambos casos.
   push:
     branches: [ dev ]
+  # Una PR hacia dev se prueba antes del merge (sin publicar ni avisar): la regla de la rama dev
+  # exige que estos dos trabajos pasen, asi que a dev solo llega codigo probado.
+  pull_request:
+    branches: [ dev ]
   # Permite relanzar el mismo trabajo a mano indicando el numero de la PR.
   workflow_dispatch:
     inputs:
@@ -46,8 +50,25 @@ jobs:
         PR_NUMBER: ${{ inputs.pr_number }}
         APPROVER: ${{ github.event_name == 'workflow_dispatch' && github.triggering_actor || github.event.pusher.name }}
         HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        # Datos de la PR del evento pull_request: por env, nunca interpolados en el script (titulo y rama los escribe cualquiera).
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        EVENT_PR_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_PR_REF: ${{ github.event.pull_request.head.ref }}
+        EVENT_PR_BASE: ${{ github.event.pull_request.base.ref }}
+        EVENT_PR_TITLE: ${{ github.event.pull_request.title }}
+        EVENT_PR_URL: ${{ github.event.pull_request.html_url }}
       run: |
-        if [ -n "${PR_NUMBER}" ]; then
+        if [ -n "${EVENT_PR_NUMBER}" ]; then
+          # PR abierta hacia dev: se prueba su cabeza, borrador o no (un trabajo saltado cuenta como
+          # verde para la regla de la rama). Publicar y avisar quedan para el push del merge.
+          number=${EVENT_PR_NUMBER}
+          head_sha=${EVENT_PR_SHA}
+          head_ref=${EVENT_PR_REF}
+          base_ref=${EVENT_PR_BASE}
+          title=${EVENT_PR_TITLE}
+          url=${EVENT_PR_URL}
+          proceed=true
+        elif [ -n "${PR_NUMBER}" ]; then
           pr=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}")
 
           # Un borrador no se despliega, y en el lanzamiento manual sobre una PR
@@ -251,7 +272,8 @@ jobs:
         done
 
     - name: NuGet login (trusted publishing)
-      if: needs.resolve.outputs.base_ref == 'dev' && startsWith(needs.resolve.outputs.title, '[Release]')
+      # Una PR (aunque apunte a dev con [Release]) nunca publica: solo el push del merge.
+      if: github.event_name != 'pull_request' && needs.resolve.outputs.base_ref == 'dev' && startsWith(needs.resolve.outputs.title, '[Release]')
       uses: NuGet/login@v1
       id: login
       with:
@@ -259,7 +281,7 @@ jobs:
 
     - name: Publish packages to Nuget
       # Se publica solo si el commit (o la PR) empieza por [Release]; la rama que decide es la destino del merge.
-      if: needs.resolve.outputs.base_ref == 'dev' && startsWith(needs.resolve.outputs.title, '[Release]')
+      if: github.event_name != 'pull_request' && needs.resolve.outputs.base_ref == 'dev' && startsWith(needs.resolve.outputs.title, '[Release]')
       id: publish
       run: |
         declare -A packages
@@ -290,7 +312,8 @@ jobs:
         if [ -f errors.log ]; then exit 1; fi
 
     - name: Notify Telegram & GitHub Release
-      if: always()
+      # En una PR el resultado ya se ve en sus checks; el aviso y el release son del push a dev.
+      if: always() && github.event_name != 'pull_request'
       shell: pwsh
       env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
