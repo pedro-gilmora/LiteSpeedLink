@@ -458,12 +458,13 @@ jobs:
         "@
           } else { "$githubPackages" }
 
-          # El cuerpo va entre comillas: sin ellas PowerShell parte el argumento por cada
-          # espacio y salto de linea, y gh recibe la tabla despedazada.
+          # Las notas van en un archivo: en linea de ordenes, una fusion grande pasa del limite de 32K de Windows
+          # (243 commits: 64K, "The filename or extension is too long").
           # El tag debe colgar del commit integrado: en un evento de PR el
           # repositorio local esta en esa cabeza, pero gh apuntaria por defecto a
           # la rama por defecto del repositorio.
-          gh release create v${{ env.VERSION }} --target ${{ needs.resolve.outputs.head_sha }} -t "$(subject $githubEvent.head_commit.message)" -n "$releaseNotes"
+          Set-Content -Path release_notes.md -Value $releaseNotes -Encoding utf8NoBOM
+          gh release create v${{ env.VERSION }} --target ${{ needs.resolve.outputs.head_sha }} -t "$(subject $githubEvent.head_commit.message)" -F release_notes.md
         }
 
         Write-Host $message
