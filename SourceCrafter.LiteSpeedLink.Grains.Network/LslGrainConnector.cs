@@ -239,11 +239,11 @@ public sealed class GrainsClient : IAsyncDisposable
         return Create(options, ClusterCredentials.Of(options, certificate, clusterCa, host: false, otherClusterCas), logger);
     }
 
-    /// <summary>Cliente de un cluster sin TLS (<see cref="GrainsSetup.Plaintext"/>: solo redes de confianza).</summary>
-    public static GrainsClient CreatePlaintext(GrainsOptions options, ILogger? logger = null)
+    /// <summary>Cliente de un cluster sin TLS (<see cref="GrainsSetup.Raw"/>: solo redes de confianza).</summary>
+    public static GrainsClient CreateRaw(GrainsOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        options = options.AsPlaintext();
+        options = options.AsRaw();
         return Create(options, ClusterCredentials.Of(options, null, null, host: false), logger);
     }
 

@@ -30,8 +30,8 @@ Everything below is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`: 
 |---|---|
 | `Mutual` | Both ends present and validate a certificate. The only mode a network host accepts without `AllowUntrustedPeers`. |
 | `Server` | Only the host presents one; clients aren't authenticated (anyone can connect). Host needs `AllowUntrustedPeers = true`. |
-| `None` | Plaintext, no certificate parameter. Only for trusted internal networks; host needs `AllowUntrustedPeers = true`. |
-| `Default` | Tcp: mutual TLS if `Start` gets a certificate, **plaintext if it gets `null`**: host needs `AllowUntrustedPeers = true`, then still gets **SCLSL024**. Don't ship it: state `Mutual`, `Server` or `None`. |
+| `None` | Raw (no TLS), no certificate parameter. Only for trusted internal networks; host needs `AllowUntrustedPeers = true`. |
+| `Default` | Tcp: mutual TLS if `Start` gets a certificate, **raw (no TLS) if it gets `null`**: host needs `AllowUntrustedPeers = true`, then still gets **SCLSL024**. Don't ship it: state `Mutual`, `Server` or `None`. |
 
 | `Check` | Remote certificate accepted when |
 |---|---|

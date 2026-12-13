@@ -75,9 +75,9 @@ public sealed class PlacedEndToEndTest
     [NetworkTest.LoopbackAliasFact]
     public Task MemoryStore() => RunAsync(new MemoryGrainStorage());
 
-    /// <summary>La misma prueba con la red de grains sin TLS (<see cref="GrainsSetup.Plaintext"/>, <see cref="GrainsClient.CreatePlaintext"/>).</summary>
+    /// <summary>La misma prueba con la red de grains sin TLS (<see cref="GrainsSetup.Raw"/>, <see cref="GrainsClient.CreateRaw"/>).</summary>
     [NetworkTest.LoopbackAliasFact]
-    public Task PlaintextMemoryStore() => RunAsync(new MemoryGrainStorage(), plaintext: true);
+    public Task RawMemoryStore() => RunAsync(new MemoryGrainStorage(), raw: true);
 
     /// <summary>
     /// Un dueno vivo para TCP pero atascado (acepta y nunca hace el handshake), como un host recien caido cuyo connect Windows reintenta:
@@ -135,14 +135,14 @@ public sealed class PlacedEndToEndTest
         await RunAsync(redis);
     }
 
-    static async Task RunAsync(IGrainStorage storage, bool plaintext = false)
+    static async Task RunAsync(IGrainStorage storage, bool raw = false)
     {
         SharedPlacedStorage.Inner = storage;
         int[] ports = [.. Enumerable.Range(0, 3).Select(i => FreePort(Ip(i)))];
         var hosts = new (TcpListener Listener, PlacedHost Host)?[3];
         GrainsOptions Options(int? self) => PlacedEndToEndTest.Options(ports, self);
-        GrainsSetup Setup(int i) => plaintext ? GrainsSetup.Plaintext(Options(i)) : new GrainsSetup(Options(i), HostCerts[i], Ca);
-        GrainsClient Client() => plaintext ? GrainsClient.CreatePlaintext(Options(null)) : GrainsClient.Create(Options(null), ClientCert, Ca);
+        GrainsSetup Setup(int i) => raw ? GrainsSetup.Raw(Options(i)) : new GrainsSetup(Options(i), HostCerts[i], Ca);
+        GrainsClient Client() => raw ? GrainsClient.CreateRaw(Options(null)) : GrainsClient.Create(Options(null), ClientCert, Ca);
         Func<long, int, int> Rank = Ranks(ports);
 
         try

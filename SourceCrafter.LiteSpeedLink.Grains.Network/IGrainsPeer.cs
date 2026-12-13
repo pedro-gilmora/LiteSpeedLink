@@ -76,23 +76,23 @@ public sealed partial class GrainsPeerLink
     internal Client.TcpConnection Connection => __connection;
 
     // La misma conexion que el constructor generado (TLS mutuo, cadena, limites por operacion) con el plazo de connect + handshake del
-    // cluster (un host recien caido no retiene la llamada los ~2 s que Windows reintenta el SYN rechazado), o en texto plano
-    // (GrainsOptions.Plaintext): el TLS es del transporte, no del contrato, y el host lo sirve PeerListener.
+    // cluster (un host recien caido no retiene la llamada los ~2 s que Windows reintenta el SYN rechazado), o sin TLS
+    // (GrainsOptions.Raw): el TLS es del transporte, no del contrato, y el host lo sirve PeerListener.
     GrainsPeerLink(Client.TcpConnection connection) => __connection = connection;
 
     internal static GrainsPeerLink Connect(string address, ClusterCredentials credentials)
     {
         (string host, int port) = GrainsAddress.Parse(address);
-        return new(new Client.TcpConnection(new DnsEndPoint(host, port), credentials.Certificate, coalesceStreams: false, tls: credentials.Plaintext ? TlsMode.None : TlsMode.Mutual, check: CertificateCheck.Chain,
-            maxMessageSize: static id => __MaxMessageSize(id), chainPolicy: credentials.Plaintext ? null : ClusterTrust.Policy(credentials.TrustedCas),
+        return new(new Client.TcpConnection(new DnsEndPoint(host, port), credentials.Certificate, coalesceStreams: false, tls: credentials.Raw ? TlsMode.None : TlsMode.Mutual, check: CertificateCheck.Chain,
+            maxMessageSize: static id => __MaxMessageSize(id), chainPolicy: credentials.Raw ? null : ClusterTrust.Policy(credentials.TrustedCas),
             connectTimeoutMs: credentials.ConnectTimeoutMs) { KeepAlive = credentials.KeepAlive, MaxStreamBufferBytes = Framing.MaxFrameSize + 32, FailFastOnRefused = true });
     }
 }
 
 /// <summary>
-/// Credenciales del cluster de un extremo: TLS mutuo (certificado propio y CA del cluster) o texto plano, solo si las opciones lo
-/// declaran (<see cref="GrainsOptions.Plaintext"/>, puesto en codigo por <see cref="GrainsSetup.Plaintext"/> o
-/// <see cref="GrainsClient.CreatePlaintext"/>): un certificado que falta nunca degrada a texto plano.
+/// Credenciales del cluster de un extremo: TLS mutuo (certificado propio y CA del cluster) o sin TLS, solo si las opciones lo
+/// declaran (<see cref="GrainsOptions.Raw"/>, puesto en codigo por <see cref="GrainsSetup.Raw"/> o
+/// <see cref="GrainsClient.CreateRaw"/>): un certificado que falta nunca quita el TLS.
 /// </summary>
 internal sealed class ClusterCredentials
 {
@@ -104,7 +104,7 @@ internal sealed class ClusterCredentials
 
     public X509Certificate2? ClusterCa { get; }
 
-    /// <summary>Raices de confianza: la CA del cluster y las demas que se acepten mientras se rota (vacio en texto plano).</summary>
+    /// <summary>Raices de confianza: la CA del cluster y las demas que se acepten mientras se rota (vacio sin TLS).</summary>
     public X509Certificate2[] TrustedCas { get; }
 
     public int ConnectTimeoutMs { get; }
@@ -112,7 +112,7 @@ internal sealed class ClusterCredentials
     /// <summary>De <see cref="GrainsOptions.KeepAliveTimeSeconds"/> y siguientes; null si esta desactivado (0).</summary>
     public TcpKeepAlive? KeepAlive { get; }
 
-    public bool Plaintext => ClusterCa is null;
+    public bool Raw => ClusterCa is null;
 
     static TcpKeepAlive? KeepAliveOf(GrainsOptions options)
     {
@@ -127,10 +127,10 @@ internal sealed class ClusterCredentials
     {
         if (options.ConnectTimeoutMs <= 0) throw new ArgumentException($"Grains.ConnectTimeoutMs must be positive (was {options.ConnectTimeoutMs}).");
         X509Certificate2[] others = otherCas is null ? [] : [.. otherCas];
-        if (options.Plaintext)
+        if (options.Raw)
         {
             if (certificate is not null || clusterCa is not null || others.Length > 0)
-                throw new ArgumentException("Plaintext grains options (GrainsSetup.Plaintext, GrainsClient.CreatePlaintext) take no certificates.");
+                throw new ArgumentException("Raw grains options (GrainsSetup.Raw, GrainsClient.CreateRaw) take no certificates.");
             return new(null, null, [], options);
         }
 

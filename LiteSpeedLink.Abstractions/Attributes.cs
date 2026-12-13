@@ -7,7 +7,7 @@ namespace SourceCrafter.LiteSpeedLink;
 /// <summary>TLS del transporte, fijado en compilacion: el generador emite la firma y la validacion exactas.</summary>
 public enum TlsMode
 {
-    /// <summary>Tcp: TLS mutuo si se pasa certificado, texto plano si no. Quic: <see cref="Mutual"/>.</summary>
+    /// <summary>Tcp: TLS mutuo si se pasa certificado, sin TLS (raw) si no. Quic: <see cref="Mutual"/>.</summary>
     Default,
     /// <summary>Sin TLS, sin parametro de certificado (no valido en Quic).</summary>
     None,

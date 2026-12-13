@@ -135,8 +135,8 @@ public sealed class GrainsNode : IAsyncDisposable, IPeerSink
     /// <summary>
     /// <paramref name="certificate"/>: el de este host (con clave privada; su SAN es el nombre o IP de su direccion en
     /// <see cref="GrainsOptions.Hosts"/>; EKU de servidor y de cliente, porque se presenta en los dos papeles). <paramref name="clusterCa"/>:
-    /// la CA que firma los certificados del cluster; es la unica raiz de confianza. Con <see cref="GrainsOptions.Plaintext"/> (solo desde
-    /// <see cref="GrainsSetup.Plaintext"/>) los dos son null: red sin TLS.
+    /// la CA que firma los certificados del cluster; es la unica raiz de confianza. Con <see cref="GrainsOptions.Raw"/> (solo desde
+    /// <see cref="GrainsSetup.Raw"/>) los dos son null: red sin TLS.
     /// </summary>
     public static GrainsNode Create(GrainsOptions options, X509Certificate2? certificate, X509Certificate2? clusterCa, RaftOptions? raft = null, GrainsHostOptions? hostOptions = null,
         ILogger? logger = null, IEnumerable<X509Certificate2>? otherClusterCas = null)

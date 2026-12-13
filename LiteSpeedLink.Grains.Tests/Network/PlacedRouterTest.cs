@@ -21,7 +21,7 @@ using static LiteSpeedLink.Grains.Tests.ClusterTestKit;
 namespace LiteSpeedLink.Grains.Tests;
 
 /// <summary>
-/// <see cref="PlacedRouter{TKey, TCodec}"/> contra hosts falsos en 127.0.0.1-3 (texto plano salvo donde se dice): que hosts se prueban y
+/// <see cref="PlacedRouter{TKey, TCodec}"/> contra hosts falsos en 127.0.0.1-3 (sin TLS salvo donde se dice): que hosts se prueban y
 /// que llamadas se repiten en otro host ante cada fallo.
 /// </summary>
 public sealed class PlacedRouterTest
@@ -59,7 +59,7 @@ public sealed class PlacedRouterTest
     {
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
         var lost = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         grains.HostLost += host => lost.TrySetResult(host);
@@ -113,7 +113,7 @@ public sealed class PlacedRouterTest
     {
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
 
         const long key = 1;
@@ -135,7 +135,7 @@ public sealed class PlacedRouterTest
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
         options.PlacedCallTimeoutMs = 300;
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
 
         const long key = 1;
@@ -161,7 +161,7 @@ public sealed class PlacedRouterTest
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
         options.HostSilenceMs = 200;
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         var lost = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         grains.HostLost += host => lost.TrySetResult(host);
         PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
@@ -195,7 +195,7 @@ public sealed class PlacedRouterTest
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
         options.HostSilenceMs = 200;
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         var lost = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         grains.HostLost += host => lost.TrySetResult(host);
         await using GrainRouter<long, LongCodec> router = grains.Router<long, LongCodec>(Unit, Partitions, 3, new GrainRouterOptions { AttemptTimeoutMs = 60_000 });
@@ -231,7 +231,7 @@ public sealed class PlacedRouterTest
     {
         await using var peers = new FakePeers(3);
         GrainsOptions options = peers.Options();
-        await using GrainsClient grains = GrainsClient.CreatePlaintext(options);
+        await using GrainsClient grains = GrainsClient.CreateRaw(options);
         PlacedRouter<long, LongCodec> router = grains.Placed<long, LongCodec>(Unit, Partitions);
 
         const long key = 1;

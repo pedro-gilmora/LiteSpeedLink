@@ -22,13 +22,13 @@ internal sealed class PeerListener : IAsyncDisposable
     const int AcceptRetryDelayMs = 100;
 
     readonly TcpListener _listener;
-    // Null en texto plano (GrainsOptions.Plaintext).
+    // Null sin TLS (GrainsOptions.Raw).
     readonly SslServerAuthenticationOptions? _tls;
     // Nombres e IPs de los hosts de la topologia vigente (P4: SetHosts los sustituye al crecer la lista).
     (string? Name, IPAddress? Ip)[] _hosts = [];
     // Texto plano: IPs de cada host segun la configuracion (literal o resuelta al crear el nodo); la identidad de un par sale solo de aqui.
     IPAddress[][]? _hostAddresses;
-    readonly bool _plaintext;
+    readonly bool _raw;
     readonly IPeerSink _sink;
     readonly TcpKeepAlive? _keepAlive;
     readonly CancellationTokenSource _stop = new();
@@ -47,9 +47,9 @@ internal sealed class PeerListener : IAsyncDisposable
         _listener.Server.NoDelay = true;
         _sink = sink;
         _keepAlive = credentials.KeepAlive;
-        _plaintext = credentials.Plaintext;
+        _raw = credentials.Raw;
         SetHosts(topology);
-        if (credentials.Plaintext)
+        if (credentials.Raw)
         {
             return;
         }
@@ -69,7 +69,7 @@ internal sealed class PeerListener : IAsyncDisposable
     internal void SetHosts(GrainTopology topology)
     {
         var hosts = topology.Hosts.Select(h => ClusterTrust.NameOf(h.Address)).ToArray();
-        if (_plaintext) Volatile.Write(ref _hostAddresses, Array.ConvertAll(hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!)));
+        if (_raw) Volatile.Write(ref _hostAddresses, Array.ConvertAll(hosts, static h => h.Ip is { } literal ? [literal] : Resolve(h.Name!)));
         Volatile.Write(ref _hosts, hosts);
     }
 

@@ -192,7 +192,7 @@ public class ParityB_OneHostMtls : ParityBenchmarks
 }
 
 /// <summary>
-/// C. Tres hosts, sin TLS: grains colocados de LSL con la red de grains en texto plano (<see cref="GrainsSetup.Plaintext"/>) frente a 3
+/// C. Tres hosts, sin TLS: grains colocados de LSL con la red de grains sin TLS (<see cref="GrainsSetup.Raw"/>) frente a 3
 /// silos sin <c>UseTls</c>.
 /// </summary>
 public class ParityC_ThreeHosts : ParityBenchmarks
@@ -465,7 +465,7 @@ public sealed class ParityCerts
 }
 
 /// <summary>
-/// Cluster LSL de grains colocados: 3 hosts generados en 127.0.0.1-3 (red de grains con TLS mutuo, o en texto plano con <c>tls: false</c>;
+/// Cluster LSL de grains colocados: 3 hosts generados en 127.0.0.1-3 (red de grains con TLS mutuo, o sin TLS con <c>tls: false</c>;
 /// opciones por defecto, sin <c>StatePath</c>) y un cliente generado con su <see cref="GrainsClient"/>. Con <c>childIndex</c>, ese host
 /// corre en un proceso hijo (failover, siempre con TLS: muerte abrupta con <see cref="Process.Kill()"/>).
 /// </summary>
@@ -510,12 +510,12 @@ public sealed class LslParityCluster : IAsyncDisposable
                     continue;
                 }
 
-                ParityClusterHost.Next = tls ? new GrainsSetup(cluster.Options(i), certs.Hosts[i], certs.Ca) : GrainsSetup.Plaintext(cluster.Options(i));
+                ParityClusterHost.Next = tls ? new GrainsSetup(cluster.Options(i), certs.Hosts[i], certs.Ca) : GrainsSetup.Raw(cluster.Options(i));
                 cluster._listeners.Add(ParityClusterHost.Start(0));
                 cluster._hosts[i] = ParityClusterHost.Last ?? throw new InvalidOperationException("The host did not start.");
             }
 
-            cluster._grains = tls ? GrainsClient.Create(cluster.Options(null), certs.Client, certs.Ca) : GrainsClient.CreatePlaintext(cluster.Options(null));
+            cluster._grains = tls ? GrainsClient.Create(cluster.Options(null), certs.Client, certs.Ca) : GrainsClient.CreateRaw(cluster.Options(null));
             // El listener LSL de un host del proceso no se usa: las llamadas con clave van por el cluster.
             cluster.Link = new ParityClusterLink { Grains = cluster._grains };
             return cluster;

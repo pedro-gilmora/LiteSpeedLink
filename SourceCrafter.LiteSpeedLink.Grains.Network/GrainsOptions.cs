@@ -127,18 +127,18 @@ public sealed class GrainsOptions
     public int MaxSubscriptions { get; set; } = 10_000;
 
     /// <summary>
-    /// Red de grains en texto plano (sin TLS): solo con <see cref="GrainsSetup.Plaintext"/> o <see cref="GrainsClient.CreatePlaintext"/>,
-    /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Plaintext"/>.
+    /// Red de grains sin TLS (Raw): solo con <see cref="GrainsSetup.Raw"/> o <see cref="GrainsClient.CreateRaw"/>,
+    /// nunca desde la configuracion (como <c>AllowUntrustedPeers</c> de LSL, SCLSL027). Ver <see cref="GrainsSetup.Raw"/>.
     /// </summary>
-    public bool Plaintext => _plaintext;
+    public bool Raw => _raw;
 
-    bool _plaintext;
+    bool _raw;
 
-    // Copia en texto plano: quien lo pide en codigo no cambia las opciones que le pasaron (pueden ser el setting compartido del contenedor).
-    internal GrainsOptions AsPlaintext()
+    // Copia sin TLS: quien lo pide en codigo no cambia las opciones que le pasaron (pueden ser el setting compartido del contenedor).
+    internal GrainsOptions AsRaw()
     {
         var copy = (GrainsOptions)MemberwiseClone();
-        copy._plaintext = true;
+        copy._raw = true;
         return copy;
     }
 
@@ -172,8 +172,8 @@ public sealed class GrainsOptions
 /// que el contenedor implementa (desde un <c>[JsonSetting&lt;GrainsOptions&gt;("Grains")]</c> y certificados cargados en codigo).
 /// </summary>
 /// <param name="Certificate">El de este host, con clave privada y SAN con el nombre o IP de su direccion en <see cref="GrainsOptions.Hosts"/>.
-/// Null solo en <see cref="Plaintext"/>.</param>
-/// <param name="ClusterCa">La CA del cluster: unica raiz de confianza. Null solo en <see cref="Plaintext"/>.</param>
+/// Null solo en <see cref="Raw"/>.</param>
+/// <param name="ClusterCa">La CA del cluster: unica raiz de confianza. Null solo en <see cref="Raw"/>.</param>
 public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certificate, X509Certificate2? ClusterCa)
 {
     public RaftOptions? Raft { get; init; }
@@ -211,7 +211,7 @@ public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certif
     /// <summary>
     /// Red de grains sin TLS, solo para redes de confianza (red privada, pruebas locales), como <c>AllowUntrustedPeers</c> de LSL
     /// (SCLSL027): cualquiera que alcance el puerto de un host puede llamar a sus grains, y los cuerpos se deserializan con MemoryPack,
-    /// seguro solo con datos de confianza. Todos los hosts y clientes del cluster deben usarlo (<see cref="GrainsClient.CreatePlaintext"/>):
+    /// seguro solo con datos de confianza. Todos los hosts y clientes del cluster deben usarlo (<see cref="GrainsClient.CreateRaw"/>):
     /// no hay negociacion, un extremo con TLS y otro sin el no se conectan.
     /// <para>
     /// Identidad de un par (tramas Raft de las unidades replicadas): solo de la configuracion, el host de <see cref="GrainsOptions.Hosts"/>
@@ -221,10 +221,10 @@ public sealed record GrainsSetup(GrainsOptions Options, X509Certificate2? Certif
     /// las unidades colocadas, que no usan la identidad.
     /// </para>
     /// </summary>
-    public static GrainsSetup Plaintext(GrainsOptions options)
+    public static GrainsSetup Raw(GrainsOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return new(options.AsPlaintext(), null, null);
+        return new(options.AsRaw(), null, null);
     }
 }
 

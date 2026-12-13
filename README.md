@@ -44,7 +44,7 @@ public interface IAuth : IServiceUnit
 ### 2. Host
 
 ```csharp
-[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // plaintext on localhost; see Security
+[ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]   // raw (no TLS) on localhost; see Security
 [ServiceProvider]
 [Singleton<TrimName>]
 [Scoped<IAuth, AuthService>]
@@ -116,7 +116,7 @@ TLS is fixed at compile time on `[ServiceHost]`/`[ServiceClient]`. The generator
 
 | `Tls` | Effect |
 |---|---|
-| `Default` | Tcp: mutual TLS when a certificate is passed, plaintext otherwise (so a host needs `AllowUntrustedPeers`, SCLSL027). Quic: `Mutual` |
+| `Default` | Tcp: mutual TLS when a certificate is passed, raw (no TLS) otherwise (so a host needs `AllowUntrustedPeers`, SCLSL027). Quic: `Mutual` |
 | `None` | No TLS and no certificate parameter. Not allowed on Quic (SCLSL022). Needs `AllowUntrustedPeers` (SCLSL027) |
 | `Server` | Only the host presents a certificate; the client validates it. Needs `AllowUntrustedPeers` (SCLSL027) |
 | `Mutual` | Both ends present and validate a certificate |
@@ -184,7 +184,7 @@ These limits bound what one peer holds, but a peer that keeps sending valid requ
 ```csharp
 [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
 ```
-With the opt-out, a Tcp host left on `Tls = TlsMode.Default` still gets warning SCLSL024, because it runs in plaintext when started without a certificate: set `Server` to require TLS, or `None` to state that plaintext is intended.
+With the opt-out, a Tcp host left on `Tls = TlsMode.Default` still gets warning SCLSL024, because it runs raw (no TLS) when started without a certificate: set `Server` to require TLS, or `None` to state that raw is intended.
 
 `Local` outside Windows puts its socket in a directory only its user can use: `$XDG_RUNTIME_DIR`; otherwise `/var/run/lsl` for root, or `~/.lsl` with mode 0700 for anyone else (never the shared `/tmp`, where another user could create or swap the path). Startup fails if that directory is a link or belongs to another user.
 
@@ -368,7 +368,7 @@ Only what the transport needs, decided at compile time:
 | SCLSL021 | Warning | Middleware ignored on streams |
 | SCLSL022 | Error | QUIC with `Tls = TlsMode.None` (QUIC always encrypts) |
 | SCLSL023 | Error | `[MaxMessageSize]` outside 1 byte – 16 MB (the protocol limit) |
-| SCLSL024 | Warning | Tcp host with `Tls = TlsMode.Default`: plaintext and unauthenticated when started without a certificate |
+| SCLSL024 | Warning | Tcp host with `Tls = TlsMode.Default`: raw (no TLS) and unauthenticated when started without a certificate |
 | SCLSL025 | Error | Udp host with a negative `MaxAmplification` |
 | SCLSL026 | Error | Two operations of a host hash to the same 32-bit operation id: rename one |
 | SCLSL028 | Error | An LSL partial writer threw while generating: its layer is skipped and the writer is dropped for the rest of that container |
@@ -499,7 +499,7 @@ await using var link = new WalletLink { Grains = grains };
 ```
 
 - `Start` (and `AddLiteSpeedLink`) starts the grains node before listening and stops it before disposing the container. A host served by `ServeAsync` (Kestrel) calls `StartGrainsAsync`/`StopGrainsAsync` from `IHostApplicationLifetime`.
-- Every host has its own certificate (SAN = its name or IP in `Hosts`, server and client EKU) signed by the cluster CA, the only trust root. `GrainsSetup.Plaintext`/`GrainsClient.CreatePlaintext` drop TLS for trusted networks only; all ends must agree (no negotiation).
+- Every host has its own certificate (SAN = its name or IP in `Hosts`, server and client EKU) signed by the cluster CA, the only trust root. `GrainsSetup.Raw`/`GrainsClient.CreateRaw` drop TLS for trusted networks only; all ends must agree (no negotiation).
 - Grains client certificates belong only to your own backend services (for example the gateway's API servers), one per service, loaded from a secret store and never baked into an image or a repository. Never ship one inside an app that runs on a device you don't control, signed or not: its owner can extract the key, call any operation on any key (grains don't authorize per operation; the service in front does) and send arbitrary bytes to the hosts' deserializer.
 - `Hosts` must be in the same order everywhere: a host's Raft id is its index + 1. Replicas of a partition prefer distinct zones.
 

@@ -132,7 +132,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     if (!allowUntrustedPeers && AcceptsUnauthenticatedPeers(hostConnection, tls))
                         contribution.ReportDiagnostic(Diagnostic.Create(UnauthenticatedPeers, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name, ConnectionNames[hostConnection]));
                     else if (hostConnection == 2 && tls == TlsDefault)
-                        contribution.ReportDiagnostic(Diagnostic.Create(PlaintextTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
+                        contribution.ReportDiagnostic(Diagnostic.Create(RawTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
 
                     GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification,
                         AspectChain.Create(container.GlobalOptions,
@@ -307,7 +307,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
             : null;
 
     /// <summary>
-    /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, texto plano);
+    /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, sin TLS);
     /// <c>""</c> = obligatorio. Solo cuenta para Tcp (2) y Quic (3).
     /// </summary>
     private static string? CertificateNullability(int connectionType, int tls, int check, bool client)
@@ -331,10 +331,10 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
     private const string MaxMessageSizeAttr = "SourceCrafter.LiteSpeedLink.MaxMessageSizeAttribute";
     private const string BlockingAttr = "SourceCrafter.LiteSpeedLink.BlockingAttribute";
 
-    private static readonly DiagnosticDescriptor PlaintextTcpHost = new(
+    private static readonly DiagnosticDescriptor RawTcpHost = new(
         "SCLSL024",
         "TCP host may run without TLS",
-        "'{0}' is a TCP host with Tls = TlsMode.Default: started without a certificate it accepts plaintext, unauthenticated connections. Set Tls = TlsMode.Mutual (or Server) to require TLS, or Tls = TlsMode.None to accept plaintext explicitly.",
+        "'{0}' is a TCP host with Tls = TlsMode.Default: started without a certificate it accepts raw (unencrypted), unauthenticated connections. Set Tls = TlsMode.Mutual (or Server) to require TLS, or Tls = TlsMode.None to accept raw connections explicitly.",
         "SourceCrafter.LiteSpeedLink",
         DiagnosticSeverity.Warning,
         true);
@@ -343,7 +343,7 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
     private static readonly string[] ConnectionNames = ["Memory", "Udp", "Tcp", "Quic"];
 
     /// <summary>
-    /// Red sin TLS mutuo garantizado en compilacion: Udp (sin TLS), Tcp salvo <c>Mutual</c> (por defecto es texto plano sin certificado) y Quic con <c>Server</c>
+    /// Red sin TLS mutuo garantizado en compilacion: Udp (sin TLS), Tcp salvo <c>Mutual</c> (por defecto va sin TLS si no hay certificado) y Quic con <c>Server</c>
     /// (su <c>Default</c> es mutuo). Memory/Local no salen de la maquina.
     /// </summary>
     private static bool AcceptsUnauthenticatedPeers(int connectionType, int tls) => connectionType switch

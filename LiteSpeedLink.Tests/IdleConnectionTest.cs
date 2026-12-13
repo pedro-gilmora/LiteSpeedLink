@@ -231,7 +231,7 @@ public class IdleConnectionTest
     [InlineData("", true)]
     [InlineData(", Tls = TlsMode.None", false)]
     [InlineData(", Tls = TlsMode.Mutual", false)]
-    public void APlaintextTcpHostWarns(string tls, bool warns)
+    public void ARawTcpHostWarns(string tls, bool warns)
     {
         var r = GeneratorHarness.Run(Source.Replace("TLS", tls));
 

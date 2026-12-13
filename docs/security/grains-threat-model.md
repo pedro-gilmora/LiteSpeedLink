@@ -26,7 +26,7 @@ Fault model: Raft tolerates crashes, not lies. A process holding a valid **host*
 - **Exception messages of handlers reach the caller** (`GrainCallException`). Handlers must not put secrets or internal data in them.
 - **No certificate revocation** (no CRL/OCSP). A stolen host or client key stays valid until its CA is rotated out (`OtherClusterCas`, three rolling restarts, no downtime).
 - **Snapshots in the external store are not signed.** Someone who can write that store and convinces an operator to restore can roll state back or alter it.
-- **`GrainsSetup.Plaintext`** has no authentication at all; only for isolated networks.
+- **`GrainsSetup.Raw`** has no authentication at all; only for isolated networks.
 
 ## What to test
 

@@ -1699,19 +1699,19 @@ public sealed class NetworkTest(Xunit.Abstractions.ITestOutputHelper output)
 
     /// <summary>Texto plano solo en codigo: ni la configuracion lo activa ni un certificado que falta degrada a el.</summary>
     [Fact]
-    public void PlaintextIsOnlyExplicit()
+    public void RawIsOnlyExplicit()
     {
-        const string json = """{ "Grains": { "Epoch": 1, "Self": 0, "Plaintext": true, "Hosts": [ { "Address": "127.0.0.1:5000" } ] } }""";
+        const string json = """{ "Grains": { "Epoch": 1, "Self": 0, "Raw": true, "Hosts": [ { "Address": "127.0.0.1:5000" } ] } }""";
         IConfiguration configuration = new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json))).Build();
         GrainsOptions options = configuration.GetSection("Grains").Get<GrainsOptions>()!;
-        options.Plaintext.Should().BeFalse();
+        options.Raw.Should().BeFalse();
 
         FluentActions.Invoking(() => GrainsNode.Create(options, null, null)).Should().Throw<ArgumentNullException>();
         FluentActions.Invoking(() => GrainsClient.Create(options, null!, null!)).Should().Throw<ArgumentNullException>();
 
-        GrainsSetup plain = GrainsSetup.Plaintext(options);
-        plain.Options.Plaintext.Should().BeTrue();
-        options.Plaintext.Should().BeFalse("the caller's options are not changed");
+        GrainsSetup plain = GrainsSetup.Raw(options);
+        plain.Options.Raw.Should().BeTrue();
+        options.Raw.Should().BeFalse("the caller's options are not changed");
         FluentActions.Invoking(() => GrainsNode.Create(plain.Options, HostCerts[0], Ca)).Should().Throw<ArgumentException>().WithMessage("*no certificates*");
     }
 

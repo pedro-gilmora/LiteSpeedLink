@@ -892,7 +892,7 @@ public class SecurityHardeningTest
 
     /// <summary>
     /// MemoryPack solo es seguro con datos de confianza: un host de red debe autenticar a sus pares con TLS mutuo antes de deserializar,
-    /// o declarar que todos son de confianza (<c>AllowUntrustedPeers</c>). Tcp por defecto sin certificado es texto plano: no lo garantiza.
+    /// o declarar que todos son de confianza (<c>AllowUntrustedPeers</c>). Tcp por defecto sin certificado va sin TLS: no lo garantiza.
     /// </summary>
     [Theory]
     [InlineData("Tcp", "", true)]
