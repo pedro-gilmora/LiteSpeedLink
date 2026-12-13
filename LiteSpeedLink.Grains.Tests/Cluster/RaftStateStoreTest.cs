@@ -66,6 +66,21 @@ public class RaftStateStoreTest
         reopened.Load(1, 0).Should().Be(new HardState(5, 2));
     }
 
+    // En CI fallo la limpieza, no el almacen: el borrado de la carpeta tambien espera a un lector breve.
+    [Fact]
+    public async Task TestDirectoryCleanupWaitsForABriefLock()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = new TestDirectory();
+        System.IO.File.WriteAllBytes(dir.File, [1]);
+
+        var locked = new FileStream(dir.File, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Task release = Task.Delay(150).ContinueWith(_ => locked.Dispose());
+        dir.Dispose();
+        await release;
+        Directory.Exists(dir.Root).Should().BeFalse();
+    }
+
     [Fact]
     public async Task IncarnationsIncreaseAcrossReopen()
     {
