@@ -35,6 +35,9 @@ public interface IHostedLiteSpeedLink
     /// <summary>Validacion fijada en compilacion por <c>[ServiceHost(Check = ...)]</c>.</summary>
     static abstract CertificateCheck Check { get; }
 
+    /// <summary>Version minima de TLS fijada en compilacion por <c>[ServiceHost(MinTls = ...)]</c>; el host solo la emite con <see cref="TlsVersion.Tls13"/>.</summary>
+    static virtual TlsVersion MinTls => TlsVersion.Tls12;
+
     /// <summary>Servicios del host que acepta las conexiones; <c>null</c> si se arranco con <c>Start</c>.</summary>
     IServiceProvider? HostServices { get; init; }
 
@@ -62,7 +65,7 @@ public static partial class Server
 
     /// <summary>
     /// Ritmo minimo de una trama a medias, como <c>MinRequestBodyDataRate</c> de Kestrel (240 B/s, 5 s de gracia): cada trama tiene un plazo
-    /// total gracia + longitud / ritmo, asi que goteando bytes por debajo de <see cref="PartialFrameTimeoutMs"/> no se retiene para siempre. 0 = sin ritmo.
+    /// total gracia + bytes recibidos / ritmo, asi que goteando bytes por debajo de <see cref="PartialFrameTimeoutMs"/> no se retiene para siempre. 0 = sin ritmo.
     /// </summary>
     public const int MinDataRateBytesPerSecond = 240;
 
@@ -83,25 +86,38 @@ public static partial class Server
     /// </summary>
     public const int IdleTimeoutMs = 130_000;
 
-    public static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, int maxInFlight = MaxInFlightPerConnection,
+    public static Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, int maxInFlight = MaxInFlightPerConnection,
         int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
         int maxBufferedBytes = MaxBufferedBytesPerConnection, int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs)
         where THandler : struct, IRequestHandler
+        // Sin otra maquina de estados por conexion: el bucle libera los huecos que le pertenecen.
+        => ServePipeAsync(reader, writer, handlers, token, new ByteBudget(maxBufferedBytes), new SemaphoreSlim(maxInFlight), partialFrameTimeoutMs, minDataRate,
+            dataRateGraceMs, maxMessageSize, idleTimeoutMs, ownsSlots: true);
+
+    /// <summary>
+    /// Con el presupuesto y los huecos de quien llama (los streams de una conexion QUIC comparten su presupuesto); los huecos solo los libera
+    /// con <paramref name="ownsSlots"/>. <paramref name="requestCost"/>: bytes que cada peticion reserva ademas de su cuerpo; con un presupuesto
+    /// compartido acota tambien las peticiones en curso de la conexion (QUIC), sin compartir un semaforo entre lectores.
+    /// </summary>
+    internal static async Task ServePipeAsync<THandler>(PipeReader reader, PipeWriter writer, THandler handlers, CancellationToken token, ByteBudget budget, SemaphoreSlim slots,
+        int partialFrameTimeoutMs = PartialFrameTimeoutMs, int minDataRate = MinDataRateBytesPerSecond, int dataRateGraceMs = DataRateGraceMs,
+        int maxMessageSize = Framing.MaxMessageSize, int idleTimeoutMs = IdleTimeoutMs, bool ownsSlots = false, int requestCost = 0)
+        where THandler : struct, IRequestHandler
     {
-        var responses = new ResponseChannel(writer);
         var inflight = new Inflight();
-        using var slots = new SemaphoreSlim(maxInFlight);
-        var budget = new ByteBudget(maxBufferedBytes);
+        var responses = new ResponseChannel(writer, inflight: inflight);
         using var idle = idleTimeoutMs > 0 ? new IdleWatch(reader, inflight, idleTimeoutMs) : null;
         // Uno por conexion y solo si llega una trama a medias: rearmar el temporizador no asigna.
         CancellationTokenSource? partial = null;
         bool pending = false;
         // Primer byte (Stopwatch) de la trama a medias en curso; 0 = ninguna empezada.
         long frameStart = 0;
-        // Cuerpo de una trama a medias que se copia a su buffer final segun llega: el transporte no retiene el mensaje (sin doble buffer
-        // ni dependencia de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N).
-        byte[]? filling = null;
-        int fillLength = 0, filled = 0, fillCorrelation = 0;
+        // Cuerpo de una trama a medias que se copia a su buffer segun llega: el transporte no retiene el mensaje (sin doble buffer ni dependencia
+        // de su umbral de pausa: un pipe que deja de escribir con N bytes sin consumir no bloquea mensajes mayores que N). Solo si llega una.
+        // Struct en un local de la maquina de estados (sin objeto por conexion): sus metodos la modifican en sitio.
+        BodyFill fill = default;
+        bool filling = false;
+        int fillCorrelation = 0;
         long fillOp = 0;
 
         try
@@ -130,7 +146,7 @@ public static partial class Server
                 bool idleChecked = false;
                 if (result.IsCanceled && idle is { Expired: true })
                 {
-                    if (buffer.IsEmpty && filling is null && inflight.IsIdle && !result.IsCompleted)
+                    if (buffer.IsEmpty && !filling && inflight.IsIdle && !result.IsCompleted)
                     {
                         reader.AdvanceTo(buffer.Start, buffer.End);
                         await responses.CloseAsync().ConfigureAwait(false);
@@ -143,22 +159,21 @@ public static partial class Server
 
                 bool consumed = false;
 
-                if (filling is not null)
-                {
-                    int take = (int)Math.Min(buffer.Length, fillLength - filled);
-                    buffer.Slice(0, take).CopyTo(filling.AsSpan(filled));
-                    filled += take;
-                    buffer = buffer.Slice(take);
+                // Las respuestas de las tramas de esta lectura (handlers sincronos, en linea) salen con un unico flush al final.
+                responses.Hold();
 
-                    if (filled == fillLength)
+                if (filling)
+                {
+                    if (fill.Append(ref buffer))
                     {
-                        Dispatch(handlers, fillOp, fillCorrelation, filling, fillLength, responses, slots, budget, inflight, token);
-                        filling = null;
+                        // Desde aqui el buffer lo posee Dispatch: filling se baja antes para que el finally no lo devuelva otra vez.
+                        filling = false;
+                        Dispatch(handlers, fillOp, fillCorrelation, fill.Buffer, fill.Length, fill.Length + requestCost, responses, slots, budget, inflight, token);
                         consumed = true;
                     }
                 }
 
-                while (filling is null && Framing.TryReadFrame(ref buffer, out var correlationId, out var content))
+                while (!filling && Framing.TryReadFrame(ref buffer, out var correlationId, out var content))
                 {
                     consumed = true;
 
@@ -176,38 +191,38 @@ public static partial class Server
                     CheckSize(handlers, op, length, maxMessageSize);
 
                     // Hueco y presupuesto antes de alquilar: con el limite lleno no se retiene un cuerpo mas (la trama sigue en el pipe).
-                    await slots.WaitAsync(token).ConfigureAwait(false);
-                    await budget.EnterAsync(length, token).ConfigureAwait(false);
+                    await AdmitAsync(slots, budget, length + requestCost, responses, token).ConfigureAwait(false);
 
                     // El lector avanza antes de que el handler termine: el cuerpo se copia a un
                     // buffer alquilado que vive lo que dura la peticion.
                     var body = ArrayPool<byte>.Shared.Rent(length);
                     content.Slice(Framing.OpIdSize).CopyTo(body);
 
-                    Dispatch(handlers, op, correlationId, body, length, responses, slots, budget, inflight, token);
+                    Dispatch(handlers, op, correlationId, body, length, length + requestCost, responses, slots, budget, inflight, token);
                 }
 
                 // Trama a medias con cabecera y opId: se valida su tamano antes de retener nada y su cuerpo pasa a llenarse segun llega.
-                if (filling is null && Framing.TryReadLength(buffer, out int announced, out int prefix)
+                if (!filling && Framing.TryReadLength(buffer, out int announced, out int prefix)
                     && buffer.Length >= prefix + Framing.CorrelationIdSize + Framing.OpIdSize)
                 {
                     // TryReadFrame ya valido la longitud; a medias con corrId y opId implica longitud > corrId + opId.
-                    fillLength = announced - Framing.CorrelationIdSize - Framing.OpIdSize;
+                    int fillLength = announced - Framing.CorrelationIdSize - Framing.OpIdSize;
                     (fillCorrelation, fillOp) = ReadIds(buffer, prefix);
                     CheckSize(handlers, fillOp, fillLength, maxMessageSize);
 
-                    await slots.WaitAsync(token).ConfigureAwait(false);
-                    await budget.EnterAsync(fillLength, token).ConfigureAwait(false);
+                    // Si tuvo que esperar hueco o presupuesto (handlers de esta conexion o, en QUIC, de otros streams), su plazo cuenta desde ahora.
+                    if (await AdmitAsync(slots, budget, fillLength + requestCost, responses, token).ConfigureAwait(false)) frameStart = 0;
 
-                    filling = ArrayPool<byte>.Shared.Rent(fillLength);
-                    var available = buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize);
-                    available.CopyTo(filling);
-                    filled = (int)available.Length;
+                    fill.Start(fillLength, buffer.Slice(prefix + Framing.CorrelationIdSize + Framing.OpIdSize));
+                    filling = true;
                     buffer = buffer.Slice(buffer.End);
                 }
 
-                long partialFrame = filling is not null ? fillLength - filled : buffer.Length;
-                int rateLength = filling is not null ? fillLength : Framing.TryReadLength(buffer, out int nextLength, out _) ? nextLength : 0;
+                await responses.FlushHeldAsync().ConfigureAwait(false);
+
+                long partialFrame = filling ? fill.Length - fill.Filled : buffer.Length;
+                // El ritmo minimo se mide sobre lo recibido de la trama, no sobre su longitud anunciada.
+                long received = filling ? fill.Filled : buffer.Length;
 
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 idle?.Touch(partialFrame != 0);
@@ -228,8 +243,8 @@ public static partial class Server
 
                 if (minDataRate > 0)
                 {
-                    // Plazo total de la trama: gracia + longitud / ritmo, contado desde su primer byte.
-                    long remainingMs = dataRateGraceMs + rateLength * 1000L / minDataRate - (now - frameStart) * 1000 / Stopwatch.Frequency;
+                    // Plazo total de la trama: gracia + bytes recibidos / ritmo, contado desde su primer byte.
+                    long remainingMs = dataRateGraceMs + received * 1000L / minDataRate - (now - frameStart) * 1000 / Stopwatch.Frequency;
                     if (remainingMs <= 0) throw new TimeoutException("Partial frame below the minimum data rate.");
                     timeoutMs = timeoutMs < 0 ? (int)Math.Min(remainingMs, int.MaxValue) : (int)Math.Min(timeoutMs, remainingMs);
                 }
@@ -245,17 +260,25 @@ public static partial class Server
         {
             partial?.Dispose();
 
+            // Salida a mitad de una lectura (trama invalida, plazo): lo retenido sale y los handlers que terminen despues envian lo suyo.
+            await responses.FlushHeldAsync().ConfigureAwait(false);
+
             // Trama a medias al cerrar: su cuerpo, hueco y presupuesto nunca llegaron a un handler.
-            if (filling is not null)
+            if (filling)
             {
-                ArrayPool<byte>.Shared.Return(filling);
-                budget.Release(fillLength);
+                fill.Return();
+                budget.Release(fill.Length + requestCost);
                 slots.Release();
             }
 
+            // El cliente ya no puede cancelar sus streams: se cancelan antes de esperar a sus handlers (MEM-1).
+            responses.CancelStreams();
             await inflight.DrainAsync().ConfigureAwait(false);
+            // Respuestas en cola o con el flush diferido aun pendiente: salen antes de completar el writer.
+            await responses.FlushHeldAsync().ConfigureAwait(false);
             responses.DisposeStreams();
-            budget.Dispose();
+            // Tras vaciar los handlers (liberan su hueco al terminar): nadie mas los usa.
+            if (ownsSlots) slots.Dispose();
 
             await reader.CompleteAsync().ConfigureAwait(false);
             await writer.CompleteAsync().ConfigureAwait(false);
@@ -271,6 +294,37 @@ public static partial class Server
         if (length > Math.Min(handlers.MaxMessageSize(op), cap)) throw new InvalidDataException($"Request of {length} bytes exceeds the limit of operation {op}.");
     }
 
+    /// <summary>
+    /// Hueco y presupuesto de una peticion. Si hay que esperar (limite lleno), lo retenido de esta lectura sale antes: sus respuestas no
+    /// esperan a que termine otra peticion. Devuelve si espero.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> AdmitAsync(SemaphoreSlim slots, ByteBudget budget, int length, ResponseChannel responses, CancellationToken token)
+    {
+        bool waited = false;
+
+        if (!slots.Wait(0))
+        {
+            await responses.FlushHeldAsync().ConfigureAwait(false);
+            await slots.WaitAsync(token).ConfigureAwait(false);
+            responses.Hold();
+            waited = true;
+        }
+
+        var enter = budget.EnterAsync(length, token);
+
+        if (!enter.IsCompleted)
+        {
+            await responses.FlushHeldAsync().ConfigureAwait(false);
+            await enter.ConfigureAwait(false);
+            responses.Hold();
+            return true;
+        }
+
+        enter.GetAwaiter().GetResult();
+        return waited;
+    }
+
     /// <summary>corrId y opId de una trama a medias (al menos longitud + corrId + opId en <paramref name="buffer"/>).</summary>
     private static (int CorrelationId, long Op) ReadIds(in ReadOnlySequence<byte> buffer, int prefix)
     {
@@ -280,12 +334,12 @@ public static partial class Server
         return (System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(ids), Framing.ReadOpId(ids[Framing.CorrelationIdSize..]));
     }
 
-    private static void Dispatch<THandler>(THandler handlers, long op, int correlationId, byte[] body, int length, ResponseChannel responses,
+    private static void Dispatch<THandler>(THandler handlers, long op, int correlationId, byte[] body, int length, int budgeted, ResponseChannel responses,
         SemaphoreSlim slots, ByteBudget budget, Inflight inflight, CancellationToken token)
         where THandler : struct, IRequestHandler
     {
         var ctx = RequestContext.Rent(correlationId, body.AsMemory(0, length), responses, token);
-        ctx.Track(body, slots, inflight, budget, length);
+        ctx.Track(body, slots, inflight, budget, budgeted);
         ValueTask<ResponseStatus> request;
         try { request = handlers.HandleAsync(op, ctx, token); }
         catch (Exception ex) { request = ValueTask.FromException<ResponseStatus>(ex); }
@@ -293,7 +347,8 @@ public static partial class Server
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim? slots, CancellationToken token)
+    private static async ValueTask DispatchAsync<THandler>(THandler handlers, long op, RequestContext ctx, byte[] body, SemaphoreSlim? slots, ByteBudget budget, int budgeted,
+        CancellationToken token)
         where THandler : struct, IRequestHandler
     {
         try
@@ -314,6 +369,8 @@ public static partial class Server
         {
             ctx.Return();
             ArrayPool<byte>.Shared.Return(body);
+            // Presupuesto antes que el hueco, como RequestContext.Release.
+            budget.Release(budgeted);
             slots?.Release();
         }
     }
@@ -346,17 +403,57 @@ internal readonly struct DefaultBatched : IStreamPolicy
     public static long MaxDelayTicks => long.MaxValue;
 }
 
-internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true) : IThreadPoolWorkItem
+internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true, Inflight? inflight = null) : IThreadPoolWorkItem
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly FrameWriter _frames = new(writer, correlated);
     private int _flushScheduled;
     private int _flushWanted;
+    // El lector despacha las tramas de una lectura: las respuestas finales se quedan en el writer y FlushHeldAsync las envia juntas.
+    // Se mira con el candado tomado: quien la ve a false tras escribir hace su propio flush.
+    private volatile bool _held;
+    // Cola de salida de las respuestas finales que encuentran el candado ocupado (otro flush en curso): no esperan el candado, salen
+    // todas en el siguiente flush. Solo se vacia con el candado tomado (DrainQueued), que es quien intercambia _queued y _spare.
+    private readonly Lock _send = new();
+    private ArrayBufferWriter<byte>? _queued, _spare;
+    private readonly BoundedFrame _bounded = new();
+
+    /// <summary>Solo el lector: retiene las respuestas finales hasta <see cref="FlushHeldAsync"/>.</summary>
+    internal void Hold() => _held = true;
+
+    /// <summary>
+    /// Solo el lector (y el cierre, tras vaciar los handlers): fin del lote, un unico flush para lo retenido y lo encolado. Un fallo ya lo
+    /// ve el bucle de lectura (conexion caida).
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask FlushHeldAsync()
+    {
+        // Antes del candado: quien escriba despues ya no retiene; lo escrito antes lo envia este flush.
+        _held = false;
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            DrainQueued();
+            if (!writer.CanGetUnflushedBytes || writer.UnflushedBytes > 0) await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            Release();
+        }
+    }
+
+    /// <summary>Respuesta final retenida por el lector (con el candado tomado y ya escrita); grande, sale ya.</summary>
+    private bool KeepHeld() => _held && (!writer.CanGetUnflushedBytes || writer.UnflushedBytes < EagerFlushBytes);
 
     // Streams en curso por corrId, para la trama de cancelacion del cliente; sin correlacion (QUIC dedicado) no hay trama.
     // Dictionary + lock: sin nodo por stream. Los CTS enlazados al token del servidor se reutilizan por conexion.
     private readonly Dictionary<int, CancellationTokenSource>? _streams = correlated ? [] : null;
     private Stack<CancellationTokenSource>? _spareStreams;
+    // Bajo el candado de _streams: tras CancelStreams, un stream nuevo nace cancelado.
+    private bool _closed;
 
     /// <summary>Token del stream <paramref name="correlationId"/>: cancelable por el cliente y por el servidor.</summary>
     internal CancellationToken BeginStream(int correlationId, CancellationToken token, out CancellationTokenSource? cts)
@@ -369,22 +466,35 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
 
         lock (streams)
         {
-            cts = _spareStreams is { Count: > 0 } spare ? spare.Pop() : CancellationTokenSource.CreateLinkedTokenSource(token);
-
-            // Id repetido mientras el primero sigue vivo: pisarlo filtraria este CTS y dejaria que uno cancele al otro.
-            if (!streams.TryAdd(correlationId, cts))
+            // Conexion ya cerrada (CancelStreams): el handler llego a su stream despues (esperaba antes de EnumerateAsync). Nace cancelado y
+            // termina sin escribir (Abandon); sin enlazar ni temporizador, no hace falta liberarlo y EndStream no lo encuentra.
+            if (_closed)
             {
-                (_spareStreams ??= new()).Push(cts);
-                cts = null;
-                throw new InvalidDataException($"Stream {correlationId} is already running on this connection.");
+                cts = new CancellationTokenSource();
+                cts.Cancel();
+            }
+            else
+            {
+                cts = _spareStreams is { Count: > 0 } spare ? spare.Pop() : CancellationTokenSource.CreateLinkedTokenSource(token);
+
+                // Id repetido mientras el primero sigue vivo: pisarlo filtraria este CTS y dejaria que uno cancele al otro.
+                if (!streams.TryAdd(correlationId, cts))
+                {
+                    (_spareStreams ??= new()).Push(cts);
+                    cts = null;
+                    throw new InvalidDataException($"Stream {correlationId} is already running on this connection.");
+                }
             }
         }
 
+        inflight?.EnterStream();
         return cts.Token;
     }
 
     internal void EndStream(int correlationId, CancellationTokenSource cts)
     {
+        // Una vez por BeginStream con exito (el handler la llama en su finally con el CTS no nulo).
+        inflight?.ExitStream();
         var streams = _streams!;
 
         lock (streams)
@@ -412,6 +522,32 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
         while (spare.TryPop(out var cts)) cts.Dispose();
     }
 
+    /// <summary>
+    /// Conexion cerrada: el cliente ya no puede cancelar sus streams, asi que se cancelan todos antes de esperar a sus handlers. En linea:
+    /// el lector ya salio, nada que liberar a tiempo.
+    /// </summary>
+    internal void CancelStreams()
+    {
+        if (_streams is not { } streams) return;
+
+        CancellationTokenSource[] open;
+        lock (streams)
+        {
+            _closed = true;
+            if (streams.Count == 0) return;
+            open = [.. streams.Values];
+            streams.Clear();
+        }
+
+        // Fuera del diccionario: EndStream no los encuentra y quien los cancela los libera, como CancelStream.
+        foreach (var cts in open)
+        {
+            try { cts.Cancel(); }
+            catch { }
+            finally { cts.Dispose(); }
+        }
+    }
+
     internal void CancelStream(int correlationId)
     {
         // Tardia (el stream ya acabo) o de un id desconocido: no hay nada que parar.
@@ -434,18 +570,24 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
     // ponytail: umbral fijo; los items de stream se agrupan hasta 32 KB o hasta que corre el flush diferido.
     private const int EagerFlushBytes = 32 * 1024;
 
-    public ValueTask<ResponseStatus> WriteAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public ValueTask<ResponseStatus> WriteAsync<T>(
         int correlationId, ResponseStatus status, T? body, CancellationToken token, bool deferFlush = false)
     {
-        // Camino sincrono: candado libre y flush diferible -> sin maquina de estados ni TaskNode por item.
-        if (deferFlush && _gate.Wait(0))
+        // Respuesta final de un handler asincrono (fuera del lote del lector) con otras peticiones en curso: su flush se difiere y un unico
+        // envio lleva todas las que terminen hasta entonces. Sola, flush en linea como siempre (sin salto al pool).
+        bool batch = !deferFlush && !_held && inflight is { IsBusy: true };
+
+        // Camino sincrono: candado libre y flush diferible (o retenido por el lector) -> sin maquina de estados ni TaskNode por item.
+        if ((deferFlush || batch || _held) && _gate.Wait(0))
         {
             bool release = true;
             try
             {
                 WriteFrame(correlationId, status, body, Unframed(status, deferFlush));
 
-                if (writer.CanGetUnflushedBytes && writer.UnflushedBytes < EagerFlushBytes)
+                if (!deferFlush && KeepHeld()) return new(status);
+
+                if ((deferFlush || batch) && writer.CanGetUnflushedBytes && writer.UnflushedBytes < EagerFlushBytes)
                 {
                     ScheduleFlush();
                     return new(status);
@@ -460,7 +602,150 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
             }
         }
 
-        return WriteSlowAsync(correlationId, status, body, token, deferFlush);
+        // Candado ocupado (otro flush en curso): la respuesta final no lo espera, va a la cola y sale en el siguiente flush. Los items de stream
+        // (deferFlush) nunca: van en orden detras de los anteriores del mismo stream.
+        bool batched = batch || (_held && !deferFlush);
+        if (batched && TryEnqueue(correlationId, status, body)) return new(status);
+
+        // Cola llena (o fallo al serializar): espera el candado, pero sin flush propio mientras el writer no pase de EagerFlushBytes; con el
+        // pipe lleno el flush de quien pase el umbral espera y con el, los demas (contrapresion).
+        return WriteSlowAsync(correlationId, status, body, token, deferFlush, batched);
+    }
+
+    /// <summary>
+    /// Trama completa en la cola de salida (solo conexiones con correlacion: <c>batch</c> y <c>_held</c> lo implican) y un flush diferido.
+    /// <c>false</c> si la cola ya pasa de <see cref="EagerFlushBytes"/> (la respuesta espera el candado, y este al pipe, como antes: la cola
+    /// no crece sin limite con el pipe lleno) o si la trama sola pasa de ese tamano (ver <see cref="BoundedFrame"/>).
+    /// </summary>
+    private bool TryEnqueue<T>(int correlationId, ResponseStatus status, T? body)
+    {
+        Debug.Assert(correlated, "Unframed responses (dedicated QUIC) never batch.");
+
+        lock (_send)
+        {
+            var queued = _queued ??= new(256);
+            if (queued.WrittenCount >= EagerFlushBytes) return false;
+
+            int start = queued.WrittenCount;
+            const int header = Framing.FrameHeaderSize + Framing.StatusSize;
+            var span = queued.GetSpan(header);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(span[Framing.LengthPrefixSize..], correlationId);
+            span[Framing.FrameHeaderSize] = (byte)status;
+            queued.Advance(header);
+
+            try
+            {
+                Serialize(_bounded.Begin(queued, start + EagerFlushBytes), body);
+
+                // Cuerpo grande: se retira y va directo al pipe (WriteSlowAsync lo serializa otra vez; solo pasa con tramas > 32 KB).
+                if (_bounded.Overflowed || queued.WrittenCount - start > EagerFlushBytes)
+                {
+                    Truncate(queued, start);
+                    return false;
+                }
+            }
+            catch
+            {
+                // Se retira la trama a medias; WriteSlowAsync repite la serializacion con el candado y, si vuelve a fallar, cierra la
+                // conexion como siempre (el cliente no queda esperando una respuesta que no llegara).
+                Truncate(queued, start);
+                return false;
+            }
+            finally
+            {
+                _bounded.End();
+            }
+
+            // Por posicion: el buffer pudo realojarse al serializar. La longitud se acorta y el contenido se desplaza hacia ella.
+            int trimmed = Framing.CompleteFrame(System.Runtime.InteropServices.MemoryMarshal.AsMemory(queued.WrittenMemory).Span[start..]);
+            if (trimmed > 0) Truncate(queued, queued.WrittenCount - trimmed);
+        }
+
+        ScheduleFlush();
+        return true;
+
+        static void Truncate(ArrayBufferWriter<byte> w, int count)
+        {
+            w.ResetWrittenCount();
+            w.Advance(count);
+        }
+    }
+
+    /// <summary>Con el candado tomado: pasa la cola de salida al writer (una copia por lote), sin flush. <c>true</c> si habia algo.</summary>
+    private bool DrainQueued()
+    {
+        // Lectura sin candado: una respuesta encolada despues de mirar ya programo su propio flush (Execute pone _flushScheduled a 0 con
+        // barrera completa antes de esta lectura; ver Execute).
+        if (_queued is not { WrittenCount: > 0 }) return false;
+
+        ArrayBufferWriter<byte> batch;
+        lock (_send)
+        {
+            batch = _queued;
+            _queued = _spare ?? new(256);
+            _spare = batch;
+        }
+
+        try
+        {
+            writer.Write(batch.WrittenSpan);
+        }
+        finally
+        {
+            batch.ResetWrittenCount();
+            // Un lote excepcional (respuesta grande) no se retiene toda la vida de la conexion.
+            if (batch.Capacity > 4 * EagerFlushBytes) _spare = null;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Destino de <see cref="TryEnqueue"/> acotado a una trama de <see cref="EagerFlushBytes"/>: lo que pase del limite se serializa sobre un
+    /// buffer alquilado de descarte, asi que la cola no crece con cuerpos grandes (ni LOH ni doble copia) y la trama se retira. Coste: esa
+    /// respuesta se serializa dos veces (la segunda, directa al pipe en WriteSlowAsync). Solo bajo <c>_send</c>.
+    /// </summary>
+    private sealed class BoundedFrame : IBufferWriter<byte>
+    {
+        private ArrayBufferWriter<byte> _inner = null!;
+        private int _limit;
+        private byte[]? _discard;
+
+        public bool Overflowed => _discard is not null;
+
+        public BoundedFrame Begin(ArrayBufferWriter<byte> inner, int limit)
+        {
+            _inner = inner;
+            _limit = limit;
+            return this;
+        }
+
+        public void End()
+        {
+            if (_discard is { } discard) ArrayPool<byte>.Shared.Return(discard);
+            _discard = null;
+            _inner = null!;
+        }
+
+        public void Advance(int count)
+        {
+            if (_discard is null) _inner.Advance(count);
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => Fits(sizeHint) ? _inner.GetMemory(sizeHint) : Discard(sizeHint);
+
+        public Span<byte> GetSpan(int sizeHint = 0) => Fits(sizeHint) ? _inner.GetSpan(sizeHint) : Discard(sizeHint).Span;
+
+        private bool Fits(int sizeHint) => _discard is null && _inner.WrittenCount + Math.Max(sizeHint, 1) <= _limit;
+
+        private Memory<byte> Discard(int sizeHint)
+        {
+            sizeHint = Math.Max(sizeHint, 4096);
+            if (_discard is { } discard && discard.Length >= sizeHint) return discard;
+
+            if (_discard is not null) ArrayPool<byte>.Shared.Return(_discard);
+            return _discard = ArrayPool<byte>.Shared.Rent(sizeHint);
+        }
     }
 
     /// <summary>Flush con el candado tomado: si completa en linea no hay maquina de estados.</summary>
@@ -469,6 +754,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
         ValueTask<FlushResult> flush;
         try
         {
+            // Lo encolado sale en este mismo envio: sin esto el flush diferido haria otro.
+            DrainQueued();
             flush = writer.FlushAsync(CancellationToken.None);
         }
         catch
@@ -501,7 +788,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
     /// </summary>
     private bool Unframed(ResponseStatus status, bool deferFlush) => !correlated && status is ResponseStatus.Success && !deferFlush;
 
-    private void WriteFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(int correlationId, ResponseStatus status, T? body, bool unframed)
+    private void WriteFrame<T>(int correlationId, ResponseStatus status, T? body, bool unframed)
     {
         IBufferWriter<byte> target = writer;
 
@@ -532,15 +819,15 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<ResponseStatus> WriteSlowAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
-        int correlationId, ResponseStatus status, T? body, CancellationToken token, bool deferFlush)
+    private async ValueTask<ResponseStatus> WriteSlowAsync<T>(
+        int correlationId, ResponseStatus status, T? body, CancellationToken token, bool deferFlush, bool batched = false)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             WriteFrame(correlationId, status, body, Unframed(status, deferFlush));
 
-            if (deferFlush && writer.CanGetUnflushedBytes && writer.UnflushedBytes < EagerFlushBytes)
+            if ((deferFlush || batched) && writer.CanGetUnflushedBytes && writer.UnflushedBytes < EagerFlushBytes)
             {
                 // Items seguidos del mismo productor se acumulan; un unico flush en el pool los envia juntos.
                 ScheduleFlush();
@@ -548,6 +835,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
             }
 
             // Sin token: cancelar un flush a medias partiria la trama.
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -578,8 +866,12 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
         bool release = true;
         try
         {
-            Volatile.Write(ref _flushScheduled, 0);
-            if (writer.UnflushedBytes > 0)
+            // Barrera completa (no Volatile.Write): la lectura de la cola en DrainQueued no puede adelantarse a esta escritura. Con una
+            // escritura simple el par escritura/lectura puede reordenarse: quien encola ve aun 1, no programa nada, y este flush ya leyo la
+            // cola vacia; la respuesta esperaria al cierre por ociosidad. Mas barato que mirar la cola con _send tomado en cada flush.
+            Interlocked.Exchange(ref _flushScheduled, 0);
+            // Un writer sin UnflushedBytes solo programa este flush desde la cola: sin nada encolado no hay que enviar.
+            if (DrainQueued() || (writer.CanGetUnflushedBytes && writer.UnflushedBytes > 0))
             {
                 var flush = writer.FlushAsync(CancellationToken.None);
                 if (flush.IsCompleted) flush.GetAwaiter().GetResult();
@@ -612,6 +904,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            // Lo encolado ya se proceso: sale antes de la trama de cierre, o el cliente lo reintentaria.
+            DrainQueued();
             writer.Advance(Framing.WriteFrameHeader(writer.GetSpan(Framing.FrameHeaderSize), 0, 0));
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
@@ -635,6 +929,11 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
     /// <summary>Trama con cuerpo ya codificado (lotes); flush diferido como los items sueltos.</summary>
     public ValueTask<ResponseStatus> WriteRawAsync(int correlationId, ResponseStatus status, ReadOnlyMemory<byte> body, CancellationToken token, bool deferFlush = true)
     {
+        // Falla solo esta llamada, con motivo: el cliente decodifica como texto el cuerpo de todo Failed (uno vacio no se decodifica).
+        // Enviarlo tal cual dejaria una longitud invalida y cortaria la conexion. Sin longitud (QUIC dedicado, Unframed) no hay limite.
+        if (body.Length > Framing.MaxResponseBody && !Unframed(status, deferFlush))
+            return WriteAsync(correlationId, ResponseStatus.Failed, $"The response exceeds the frame limit of {Framing.MaxResponseBody} bytes.", token, deferFlush);
+
         // Camino sincrono: candado libre -> sin maquina de estados por lote.
         if (!_gate.Wait(0)) return WriteRawSlowAsync(correlationId, status, body, token, deferFlush);
 
@@ -642,6 +941,8 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
         try
         {
             WriteRawFrame(correlationId, status, body.Span, Unframed(status, deferFlush));
+
+            if (!deferFlush && KeepHeld()) return new(status);
 
             if (deferFlush && writer.CanGetUnflushedBytes && writer.UnflushedBytes < EagerFlushBytes)
             {
@@ -689,6 +990,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
                 return status;
             }
 
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -717,6 +1019,7 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
             _frames.BeginFrame(correlationId, Framing.StatusSize)[0] = (byte)status;
             _frames.EndFrame();
 
+            DrainQueued();
             await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -731,13 +1034,25 @@ internal sealed class ResponseChannel(PipeWriter writer, bool correlated = true)
 /// <summary>Peticiones en curso de una conexion: contador (la lectura cuenta como una) y una unica senal de vaciado por conexion.</summary>
 internal sealed class Inflight
 {
-    private int _count = 1;
+    private int _count = 1, _streams;
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Sin handlers en curso (solo cuenta la lectura); un stream abierto cuenta mientras su handler corre.</summary>
     public bool IsIdle => Volatile.Read(ref _count) == 1;
 
+    /// <summary>
+    /// Otra peticion en curso ademas de la que pregunta (la lectura cuenta como una): rafaga probable, el flush se agrupa. Los streams
+    /// abiertos no cuentan: una suscripcion larga no es rafaga, y con ella cada respuesta unaria pagaria el salto al pool del flush diferido.
+    /// Siguen contando para <see cref="IsIdle"/> y el vaciado (ociosidad y cierre los esperan). Dos lecturas sin atomicidad: es una heuristica.
+    /// </summary>
+    public bool IsBusy => Volatile.Read(ref _count) - Volatile.Read(ref _streams) > 2;
+
     public void Enter() => Interlocked.Increment(ref _count);
+
+    /// <summary>Stream abierto (entre BeginStream y EndStream de su handler, que ya cuenta en <see cref="Enter"/>).</summary>
+    public void EnterStream() => Interlocked.Increment(ref _streams);
+
+    public void ExitStream() => Interlocked.Decrement(ref _streams);
 
     public void Exit()
     {
@@ -885,7 +1200,7 @@ public sealed class RequestContext
     public TOut? Get<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>() => Deserialize<TOut>(_body.Span);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ValueTask<ResponseStatus> ReturnAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(TOut? payload)
+    public ValueTask<ResponseStatus> ReturnAsync<TOut>(TOut? payload)
     {
         Complete();
         return _responses.WriteAsync(_correlationId, ResponseStatus.Success, payload, _token);
@@ -901,7 +1216,7 @@ public sealed class RequestContext
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ValueTask<ResponseStatus> YieldAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(TData item) =>
+    public ValueTask<ResponseStatus> YieldAsync<TData>(TData item) =>
         _responses.WriteAsync(_correlationId, ResponseStatus.Success, item, _token, deferFlush: true);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -929,19 +1244,19 @@ public sealed class RequestContext
         return _responses.WriteAsync(_correlationId, ResponseStatus.Failed, reason, _token);
     }
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IAsyncEnumerable<TData>> value) => EnumerateAsync(value());
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IAsyncEnumerable<TData>> value) => EnumerateAsync(value());
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(Func<IEnumerable<TData>> value) => EnumerateAsync(value());
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(Func<IEnumerable<TData>> value) => EnumerateAsync(value());
 
     /// <summary>Estudio #1: lo que emite el host generado; la secuencia llega directa, sin clausura. Lote por defecto.</summary>
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IAsyncEnumerable<TData> value)
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(IAsyncEnumerable<TData> value)
         => EnumerateAsync<TData, DefaultBatched>(value);
 
-    public ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IEnumerable<TData> value)
+    public ValueTask<ResponseStatus> EnumerateAsync<TData>(IEnumerable<TData> value)
         => EnumerateAsync<TData, DefaultBatched>(value);
 
     /// <summary>Politica fijada en el contrato (<c>[Stream(Batch, MaxDelayMs)]</c>): el host generado emite <typeparamref name="TPolicy"/> y el JIT la pliega.</summary>
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(IAsyncEnumerable<TData> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData, TPolicy>(IAsyncEnumerable<TData> value)
         where TPolicy : struct, IStreamPolicy
     {
         var token = _responses.BeginStream(_correlationId, _token, out var stream);
@@ -962,15 +1277,16 @@ public sealed class RequestContext
             {
                 var next = e.MoveNextAsync();
 
-                // El productor va a esperar: lo acumulado sale ya, no espera a llenar el lote.
+                // El productor va a esperar: lo acumulado sale ya, no espera a llenar el lote. Un lote a medias queda bajo BatchFlushBytes
+                // (lo que lo llena sale en AddToBatchAsync), asi que este flush no falla.
                 if (!next.IsCompleted) await FlushBatchAsync().ConfigureAwait(false);
 
                 if (!await next.ConfigureAwait(false)) break;
 
-                await AddToBatchAsync<TData, TPolicy>(e.Current).ConfigureAwait(false);
+                if (await AddToBatchAsync<TData, TPolicy>(e.Current).ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
             }
 
-            await FlushBatchAsync().ConfigureAwait(false);
+            if (await FlushBatchAsync().ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
 
             return await EndStreamingAsync().ConfigureAwait(false);
         }
@@ -984,7 +1300,7 @@ public sealed class RequestContext
         }
     }
 
-    public async ValueTask<ResponseStatus> EnumerateAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(IEnumerable<TData> value)
+    public async ValueTask<ResponseStatus> EnumerateAsync<TData, TPolicy>(IEnumerable<TData> value)
         where TPolicy : struct, IStreamPolicy
     {
         var token = _responses.BeginStream(_correlationId, _token, out var stream);
@@ -1004,10 +1320,10 @@ public sealed class RequestContext
                 foreach (var item in value)
                 {
                     token.ThrowIfCancellationRequested();
-                    await AddToBatchAsync<TData, TPolicy>(item).ConfigureAwait(false);
+                    if (await AddToBatchAsync<TData, TPolicy>(item).ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
                 }
 
-                await FlushBatchAsync().ConfigureAwait(false);
+                if (await FlushBatchAsync().ConfigureAwait(false) is ResponseStatus.Failed) return BatchFailed();
             }
 
             return await EndStreamingAsync().ConfigureAwait(false);
@@ -1032,6 +1348,13 @@ public sealed class RequestContext
         return ResponseStatus.Failed;
     }
 
+    /// <summary>Un lote rechazado: su Failed ya salio y termina el stream; sin mas items ni StreamEnd para este id.</summary>
+    private ResponseStatus BatchFailed()
+    {
+        Complete();
+        return ResponseStatus.Failed;
+    }
+
     // ponytail: buffer reutilizado entre streams (mismo patron que Server.Memory); pool sin limite = streams concurrentes.
     private static readonly System.Collections.Concurrent.ConcurrentBag<ArrayBufferWriter<byte>> _batches = [];
     private ArrayBufferWriter<byte>? _batch;
@@ -1040,7 +1363,7 @@ public sealed class RequestContext
 
     private const int BatchFlushBytes = 32 * 1024;
 
-    private ValueTask<ResponseStatus> AddToBatchAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData, TPolicy>(TData item)
+    private ValueTask<ResponseStatus> AddToBatchAsync<TData, TPolicy>(TData item)
         where TPolicy : struct, IStreamPolicy
     {
         var w = _batch ??= _batches.TryTake(out var pooled) ? pooled : new(BatchFlushBytes);
@@ -1066,16 +1389,17 @@ public sealed class RequestContext
 
         if (!write.IsCompletedSuccessfully) return AwaitBatchAsync(write);
 
+        var status = write.Result;
         ResetBatch();
-        return new(ResponseStatus.Success);
+        return new(status is ResponseStatus.Failed ? status : ResponseStatus.Success);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ResponseStatus> AwaitBatchAsync(ValueTask<ResponseStatus> write)
     {
-        await write.ConfigureAwait(false);
+        var status = await write.ConfigureAwait(false);
         ResetBatch();
-        return ResponseStatus.Success;
+        return status is ResponseStatus.Failed ? status : ResponseStatus.Success;
     }
 
     private void ResetBatch()
@@ -1084,6 +1408,10 @@ public sealed class RequestContext
         _batched = 0;
     }
 
+    // ponytail: el pool estatico no tiene limite; solo vuelve un lote de tamano normal (sin achicar dentro del stream: un stream que alterna
+    // items grandes y pequenos no reasigna). Un stream de items grandes retiene su pico mientras dura y asigna su lote al empezar.
+    private const int MaxPooledBatchBytes = 2 * BatchFlushBytes;
+
     private void Complete()
     {
         Volatile.Write(ref _completed, 1);
@@ -1091,6 +1419,8 @@ public sealed class RequestContext
         if (_batch is { } b)
         {
             _batch = null;
+            if (b.Capacity > MaxPooledBatchBytes) return;
+
             b.ResetWrittenCount();
             _batches.Add(b);
         }

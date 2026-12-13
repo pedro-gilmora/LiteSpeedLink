@@ -1,0 +1,255 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection, this);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.MemoryConnection __connection, Client __provider) : global::Probe.IContract
+    {
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<int> HitAsync(int n, global::System.Threading.CancellationToken @__token = default)
+        {
+            return await __provider.Log.InvokeAsync((__connection, n),
+                static global::System.Threading.Tasks.ValueTask<int> (__s, @__token)
+                    => __s.__connection.GetRawAsync(-1080183727, __s.n, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b), @__token),
+                @__token).ConfigureAwait(false);
+        }
+
+        public int Hit(int n)
+        {
+            return __provider.Log.Invoke((__connection, n),
+                static int (__s)
+                    => __s.__connection.GetRaw(-1080183727, __s.n, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b)));
+        }
+
+        public async global::System.Threading.Tasks.Task<string> EchoAsync(string s, int k, global::System.Threading.CancellationToken @__token = default)
+        {
+            return await __provider.Log.InvokeAsync((__provider.Timing, __connection, s, k),
+                static global::System.Threading.Tasks.ValueTask<string> (__s, @__token)
+                    => __s.Item1.InvokeAsync(__s,
+                        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+                        static async global::System.Threading.Tasks.ValueTask<string> (__s, @__token) =>
+                        {
+                            string __res;
+
+                            for (var __attempt = 1; ; __attempt++)
+                            {
+                                try { __res = await __s.__connection.GetRawAsync(-2023510533, (__s.s, __s.k), static (__rw, __rs) => __Req1(__rw, __rs.Item1, __rs.Item2), static __b => __Res1(__b), @__token).ConfigureAwait(false); break; }
+                                catch (global::System.TimeoutException) when (__attempt < 3 && !@__token.IsCancellationRequested) { }
+
+                                await global::System.Threading.Tasks.Task.Delay(5, @__token).ConfigureAwait(false);
+                            }
+
+                            return __res;
+                        },
+                        @__token),
+                @__token).ConfigureAwait(false);
+        }
+
+        global::System.Threading.Tasks.Task<string> global::Probe.IContract.EchoAsync(string s, int k) => EchoAsync(s, k);
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        public async global::System.Threading.Tasks.ValueTask PingAsync(global::System.Threading.CancellationToken @__token = default)
+        {
+            await __provider.Log.InvokeAsync(__connection,
+                [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+                static async global::System.Threading.Tasks.ValueTask<bool> (__s, @__token) =>
+                {
+                    await __s.GetRawAsync(-1537562656, (byte)0, static (_, _) => { }, static _ => true, @__token).ConfigureAwait(false);
+
+                    return true;
+                },
+                @__token).ConfigureAwait(false);
+        }
+
+        public void Ping()
+        {
+            __provider.Log.Invoke(__connection,
+                static bool (__s) =>
+                {
+                    __s.GetRaw(-1537562656, (byte)0, static (_, _) => { }, static _ => true);
+
+                    return true;
+                });
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<(bool, string)> TryGetAsync(int key, global::System.Threading.CancellationToken @__token = default)
+        {
+            return await __provider.Log.InvokeAsync((__connection, key),
+                static global::System.Threading.Tasks.ValueTask<(bool, string)> (__s, @__token)
+                    => __s.__connection.GetRawAsync(-251415257, __s.key, static (__rw, __rs) => __Req3(__rw, __rs), static __b => __Res3(__b), @__token),
+                @__token).ConfigureAwait(false);
+        }
+
+        public bool TryGet(int key, out string value)
+        {
+            var __res = __provider.Log.Invoke((__connection, key),
+                static (bool, string) (__s)
+                    => __s.__connection.GetRaw(-251415257, __s.key, static (__rw, __rs) => __Req3(__rw, __rs), static __b => __Res3(__b)));
+
+            var __v = __res.Item1;
+            value = __res.Item2;
+
+            return __v;
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> ShoutAsync(string s, global::System.Threading.CancellationToken @__token = default)
+        {
+            if (__provider.Trim.Process(s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __s_0))
+                throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+            var __res = await __provider.Timing.InvokeAsync((__connection, __s_0),
+                static global::System.Threading.Tasks.ValueTask<string> (__s, @__token)
+                    => __s.__connection.GetRawAsync(1239183540, __s.__s_0, static (__rw, __rs) => __Req4(__rw, __rs), static __b => __Res4(__b), @__token),
+                @__token).ConfigureAwait(false);
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        public string Shout(string s)
+        {
+            if (__provider.Trim.Process(s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __s_0))
+                throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+            var __res = __provider.Timing.Invoke((__connection, __s_0),
+                static string (__s)
+                    => __s.__connection.GetRaw(1239183540, __s.__s_0, static (__rw, __rs) => __Req4(__rw, __rs), static __b => __Res4(__b)));
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        public global::System.Threading.Tasks.ValueTask<int> PlainAsync(int n, global::System.Threading.CancellationToken @__token = default)
+        {
+            return __connection.GetRawAsync(-679993450, n, static (__rw, __rs) => __Req5(__rw, __rs), static __b => __Res5(__b), @__token);
+        }
+
+        public int Plain(int n)
+        {
+            return __connection.GetRaw(-679993450, n, static (__rw, __rs) => __Req5(__rw, __rs), static __b => __Res5(__b));
+        }
+
+        public global::System.Threading.Tasks.ValueTask<int> InjectedAsync(int n, global::Probe.Trim trim, global::System.Threading.CancellationToken @__token = default)
+        {
+            return __connection.GetRawAsync(289138843, (n, trim), static (__rw, __rs) => __Req6(__rw, __rs.Item1, __rs.Item2), static __b => __Res6(__b), @__token);
+        }
+
+        public int Injected(int n, global::Probe.Trim trim)
+        {
+            return __connection.GetRaw(289138843, (n, trim), static (__rw, __rs) => __Req6(__rw, __rs.Item1, __rs.Item2), static __b => __Res6(__b));
+        }
+
+        private static int __Res0(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private static void __Req0(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res1(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private static void __Req1(global::System.Buffers.IBufferWriter<byte> __out, string __p0, int __p1)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.WriteUnmanaged(__p1);
+            __w.Flush();
+        }
+
+        private static (bool, string) __Res3(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return (__r.ReadUnmanaged<bool>(), __r.ReadString()!);
+        }
+
+        private static void __Req3(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res4(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private static void __Req4(global::System.Buffers.IBufferWriter<byte> __out, string __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+
+        private static int __Res5(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private static void __Req5(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+
+        private static int __Res6(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private static void __Req6(global::System.Buffers.IBufferWriter<byte> __out, int __p0, global::Probe.Trim __p1)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.WriteValue(__p1);
+            __w.Flush();
+        }
+    }
+}

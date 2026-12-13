@@ -4,7 +4,7 @@
 	<ItemGroup>
 		<!--<PackageReference Include="SourceCrafter.LiteSpeedLink.Abstractions" Version="$(LiteSpeedLinkVersion)" />-->
 		<ProjectReference Include="..\..\..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
-		<PackageReference Include="MemoryPack" Version="1.21.4" />
+		<PackageReference Include="MemoryPack" Version="1.22.0" />
 	</ItemGroup>
 
 </Project>

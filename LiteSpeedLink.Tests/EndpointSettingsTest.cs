@@ -24,7 +24,7 @@ public class EndpointSettingsTest
             public int Echo(int value) => value;
         }
 
-        [ServiceHost(ServiceConnectionType.TRANSPORT)]
+        [ServiceHost(ServiceConnectionType.TRANSPORT, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         SETTING

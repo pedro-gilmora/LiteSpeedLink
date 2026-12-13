@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		Comparativa con Microsoft Orleans en un proyecto aparte: Orleans y su generador no entran en LiteSpeedLink.Benchmarks.
+		Fuera de LiteSpeedLink.slnx a proposito; se compila y ejecuta por su ruta.
+	-->
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net11.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<LangVersion>latest</LangVersion>
+		<ServerGarbageCollection>false</ServerGarbageCollection>
+		<Optimize>true</Optimize>
+		<DefineConstants>$(DefineConstants);DISG_META</DefineConstants>
+		<!-- Durabilidad de las unidades replicadas del banco (compilacion): Memory, LocalLog (por defecto) o LocalLogSync. -->
+		<BenchDurability Condition="'$(BenchDurability)' == ''">LocalLog</BenchDurability>
+		<DefineConstants>$(DefineConstants);BENCH_DURABILITY_$(BenchDurability.ToUpperInvariant())</DefineConstants>
+		<!-- Replicacion de IReplicatedBench (compilacion): State (por defecto) o Log. -->
+		<BenchReplication Condition="'$(BenchReplication)' == ''">State</BenchReplication>
+		<DefineConstants>$(DefineConstants);BENCH_REPLICATION_$(BenchReplication.ToUpperInvariant())</DefineConstants>
+		<!-- LSLGR037: estados del banco con el layout por defecto de MemoryPack a proposito (cifras comparables con las anteriores). -->
+		<NoWarn>$(NoWarn);LSLGR037</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Compile Include="..\LiteSpeedLink.Benchmarks\HarnessConfig.cs" Link="HarnessConfig.cs" />
+		<!-- Certificados del cluster replicado (TLS mutuo), creados en ejecucion como en Grains.Tests. -->
+		<Compile Include="..\LiteSpeedLink.Tests\TestCertificates.cs" Link="TestCertificates.cs" />
+		<!-- Scripts oficiales de Orleans v10.4.2 (src/AdoNet) para su almacen ADO.NET en PostgreSQL; el banco los aplica si faltan. -->
+		<EmbeddedResource Include="sql\*.sql" LogicalName="%(Filename)%(Extension)" />
+	</ItemGroup>
+
+	<!-- Grains replicados (ReplicatedComparisonBenchmarks): el parcial de grains se activa como haria el props de su paquete. -->
+	<PropertyGroup>
+		<LiteSpeedLinkPartials>SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains\SourceCrafter.LiteSpeedLink.Grains.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Network\SourceCrafter.LiteSpeedLink.Grains.Network.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis\SourceCrafter.LiteSpeedLink.Grains.Storage.Redis.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres\SourceCrafter.LiteSpeedLink.Grains.Storage.Postgres.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Partial.Grains\SourceCrafter.LiteSpeedLink.Partial.Grains.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
+		<PackageReference Include="MemoryPack" Version="1.22.0" />
+		<PackageReference Include="Microsoft.Orleans.Server" Version="10.4.2" />
+		<PackageReference Include="Microsoft.Orleans.Client" Version="10.4.2" />
+		<!-- Paridad (A-F): TLS mutuo y almacenes oficiales de Orleans; Npgsql la misma que el almacen Postgres de LSL. -->
+		<PackageReference Include="Microsoft.Orleans.Connections.Security" Version="10.4.2" />
+		<PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
+		<PackageReference Include="Microsoft.Orleans.Persistence.AdoNet" Version="10.4.2" />
+		<PackageReference Include="Npgsql" Version="10.0.3" />
+		<PackageReference Include="SourceCrafter.DependencyInjection" Version="2.26.342.470" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<PackageReference Include="SourceCrafter.DependencyInjection.Metadata" Version="2.26.342.470" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\LiteSpeedLink.Abstractions\LiteSpeedLink.Abstractions.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Client\SourceCrafter.LiteSpeedLink.Client.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.Server\SourceCrafter.LiteSpeedLink.Server.csproj" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ServerGenerator\SourceCrafter.LiteSpeedLink.ServerGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<ProjectReference Include="..\SourceCrafter.LiteSpeedLink.ClientGenerator\SourceCrafter.LiteSpeedLink.ClientGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+	</ItemGroup>
+
+</Project>

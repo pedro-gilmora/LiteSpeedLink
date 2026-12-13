@@ -1,0 +1,61 @@
+#nullable enable annotations
+
+namespace Probe;
+
+[global::System.Runtime.Versioning.SupportedOSPlatform("windows")]
+public partial class Host
+{
+    public static global::System.IDisposable Start(
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken = default) => __Start(new Host(), memoryRpcName, cancelToken);
+
+    private static global::System.IDisposable __Start(
+        Host provider,
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken)
+    {
+        return global::SourceCrafter.LiteSpeedLink.Server.StartMemoryServerAsync(
+            memoryRpcName,
+            provider.HandleRequestsAsync,
+            () => {},
+            cancelToken);
+    }
+
+    public global::System.IServiceProvider? HostServices { get; init; }
+
+    /// <summary>Endpoint de este host para <c>services.AddLiteSpeedLink(new Host.Endpoint { ... })</c> (paquete Hosting).</summary>
+    public readonly struct Endpoint : global::SourceCrafter.LiteSpeedLink.IHostedEndpoint<Host>
+    {
+        public required string Name { get; init; }
+
+        public Host Create(global::System.IServiceProvider services) => new() { HostServices = services };
+
+        public global::System.Threading.Tasks.ValueTask<global::System.IAsyncDisposable> StartAsync(Host host, global::System.Threading.CancellationToken token)
+            => new(new global::SourceCrafter.LiteSpeedLink.LocalHost(__Start(host, Name, token)));
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Add_M128060865(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var (a, b) = __ReqM128060865(__context.Body.Span);
+
+        var ___result = (await ___scope.GetImplAsync().ConfigureAwait(false)).Add(a, b);
+
+        return __context.Return(___result);
+    }
+
+    private global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> HandleRequestsAsync(long id, global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token) => id switch
+    {
+        -128060865 => __Add_M128060865(__context, __token), //Id for: [int global::Probe.IContract.Add(int a, int b)]
+        _ => new(__context.NotFound())
+    };
+
+    private static (int, int) __ReqM128060865(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return (__r.ReadUnmanaged<int>(), __r.ReadUnmanaged<int>());
+    }
+}

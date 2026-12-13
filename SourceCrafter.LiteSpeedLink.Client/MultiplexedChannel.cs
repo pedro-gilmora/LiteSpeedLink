@@ -13,7 +13,7 @@ namespace SourceCrafter.LiteSpeedLink.Client;
 /// las respuestas <c>[len][corrId][estado][cuerpo]</c> a quien las espera, de modo que las
 /// llamadas concurrentes nunca reciben una respuesta ajena.
 /// </summary>
-internal sealed class MultiplexedChannel
+internal sealed class MultiplexedChannel : IThreadPoolWorkItem
 {
     private readonly PipeReader _reader;
     private readonly PipeWriter _writer;
@@ -28,6 +28,8 @@ internal sealed class MultiplexedChannel
     // ponytail: tope de 4096 llamadas en vuelo por conexion (como MemChannel); llena -> InvalidOperationException. Subir SlotBits si hiciera falta.
     private const int SlotBits = 12, SlotMask = (1 << SlotBits) - 1;
     private readonly object?[] _pending = new object?[1 << SlotBits];
+    // Llamadas registradas en _pending: con otras en vuelo el envio se difiere al pool para agrupar la rafaga (ver SendRequestAsync).
+    private int _inFlight;
     private readonly ConcurrentBag<UnarySink> _sinks = [];
     private readonly ConcurrentBag<StreamSink> _streams = [];
     private readonly string _remote;
@@ -41,6 +43,14 @@ internal sealed class MultiplexedChannel
     private readonly Func<long, int>? _maxMessageSize;
     // Conexion de reemplazo (la crea el transporte): solo para peticiones que el host no llego a procesar.
     private readonly Func<CancellationToken, ValueTask<MultiplexedChannel>>? _reconnect;
+    // Donde se reanudan los llamantes unarios ([ServiceClient(Continuations)], fijado en compilacion).
+    private readonly ClientContinuations _continuations;
+    // PerRead: respuestas reclamadas en la lectura en curso (solo el lector) y una tanda libre para la siguiente.
+    private CompletionBatch? _batch, _spareBatch;
+    // Aviso de conexion perdida (StreamConnection.ConnectionLost): solo al acabar el bucle de lectura, sin coste por llamada.
+    private readonly Action<Exception>? _lost;
+    private readonly int _maxStreamBufferBytes;
+    private volatile bool _disposing;
 
     // Tope de reintentos por llamada: cada uno exige una trama de cierre (130 s de ociosidad) o una conexion caida antes de enviar.
     private const int MaxRetries = 3;
@@ -53,14 +63,18 @@ internal sealed class MultiplexedChannel
     }
 
     public MultiplexedChannel(PipeReader reader, PipeWriter writer, string remote, bool coalesce = false, Func<long, int>? maxMessageSize = null,
-        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null)
+        Func<CancellationToken, ValueTask<MultiplexedChannel>>? reconnect = null, ClientContinuations continuations = ClientContinuations.PerRead,
+        Action<Exception>? lost = null, int maxStreamBufferBytes = 0)
     {
+        _lost = lost;
+        _maxStreamBufferBytes = maxStreamBufferBytes;
         _coalesce = coalesce;
         _reader = reader;
         _writer = writer;
         _remote = remote;
         _maxMessageSize = maxMessageSize;
         _reconnect = reconnect;
+        _continuations = continuations;
         _readLoop = ReadLoopAsync();
     }
 
@@ -69,7 +83,7 @@ internal sealed class MultiplexedChannel
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<TOut?> GetAsync<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var channel = this;
@@ -121,7 +135,7 @@ internal sealed class MultiplexedChannel
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask SendAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    public async ValueTask SendAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var channel = this;
 
@@ -142,7 +156,7 @@ internal sealed class MultiplexedChannel
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<Response> UnaryAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
+    private async ValueTask<Response> UnaryAsync<TIn>(long op, TIn? payload, bool hasPayload, CancellationToken token)
     {
         var sink = _sinks.TryTake(out var pooled) ? pooled : new();
 
@@ -157,7 +171,9 @@ internal sealed class MultiplexedChannel
         finally
         {
             Unregister(id, sink);
-            // Consumido (resultado, fallo o cancelacion): el id del armado impide que una entrega tardia lo toque.
+            // Consumido (resultado, fallo o cancelacion): el id del armado impide que una entrega tardia lo toque. Sin su resultado ni la
+            // continuacion de quien esperaba: el pool no retiene nada de la llamada.
+            sink.Release();
             _sinks.Add(sink);
         }
     }
@@ -176,17 +192,34 @@ internal sealed class MultiplexedChannel
             Volatile.Write(ref _armed, id);
         }
 
-        public bool TrySet(int id, Response response)
+        /// <summary>De vuelta al pool, ya consumida: suelta su resultado y la continuacion de quien la espero.</summary>
+        public void Release() => _core.Reset();
+
+        public bool TrySet(int id, Response response, bool runAsync = true)
         {
-            if (Interlocked.CompareExchange(ref _armed, 0, id) != id) return false;
-            _core.SetResult(response);
+            if (!TryClaim(id)) return false;
+            Signal(response, runAsync);
             return true;
+        }
+
+        /// <summary>Reclama el armado sin senalar (PerRead): desde aqui ni cancelacion, ni cierre, ni caida pueden fallar esta llamada.</summary>
+        public bool TryClaim(int id) => Interlocked.CompareExchange(ref _armed, 0, id) == id;
+
+        /// <summary>Solo tras <see cref="TryClaim"/>. <paramref name="runAsync"/> = false: el llamante continua en este hilo.</summary>
+        public void Signal(Response response, bool runAsync)
+        {
+            _core.RunContinuationsAsynchronously = runAsync;
+            _core.SetResult(response);
         }
 
         public void TryFail(Exception ex)
         {
             int id = Volatile.Read(ref _armed);
-            if (id != 0 && Interlocked.CompareExchange(ref _armed, 0, id) == id) _core.SetException(ex);
+            if (id != 0 && Interlocked.CompareExchange(ref _armed, 0, id) == id)
+            {
+                _core.RunContinuationsAsynchronously = true;
+                _core.SetException(ex);
+            }
         }
 
         public Response GetResult(short token) => _core.GetResult(token);
@@ -208,24 +241,38 @@ internal sealed class MultiplexedChannel
         private int _armed;
         private bool _waiting;
         private Exception? _error;
+        private long _bufferedBytes;
 
         public void Arm(int id)
         {
             lock (_items) _armed = id;
         }
 
-        public bool TryWrite(int id, Response response)
+        public bool TryWrite(int id, Response response, int maxBytes, out bool overflow)
         {
+            bool delivered, wake;
             lock (_items)
             {
+                overflow = false;
                 if (_armed != id || _error is not null) return false;
-                _items.Enqueue(response);
-                if (!_waiting) return true;
+                long cost = response.Body.Length + 32L;
+                delivered = maxBytes == 0 || _bufferedBytes + cost <= maxBytes;
+                if (delivered)
+                {
+                    _items.Enqueue(response);
+                    _bufferedBytes += cost;
+                }
+                else
+                {
+                    _error = new StreamBufferOverflowException();
+                    overflow = true;
+                }
+                wake = _waiting;
                 _waiting = false;
             }
 
-            _core.SetResult(true);
-            return true;
+            if (wake) _core.SetResult(delivered);
+            return delivered;
         }
 
         public void TryFail(int id, Exception ex)
@@ -250,7 +297,11 @@ internal sealed class MultiplexedChannel
         {
             lock (_items)
             {
-                if (_items.TryDequeue(out response)) return true;
+                if (_items.TryDequeue(out response))
+                {
+                    _bufferedBytes -= response.Body.Length + 32L;
+                    return true;
+                }
                 if (_error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
                 _core.Reset();
                 _waiting = true;
@@ -260,7 +311,7 @@ internal sealed class MultiplexedChannel
 
         public ValueTask<bool> WaitAsync() => new(this, _core.Version);
 
-        public void Disarm()
+        public void Disarm(bool trim)
         {
             lock (_items)
             {
@@ -268,6 +319,10 @@ internal sealed class MultiplexedChannel
                 _waiting = false;
                 _error = null;
                 while (_items.TryDequeue(out var left)) left.Dispose();
+                _bufferedBytes = 0;
+                if (trim) _items.TrimExcess();
+                // Sin esperas pendientes (el enumerador ya termino): suelta la continuacion del ultimo MoveNext.
+                _core.Reset();
             }
         }
 
@@ -278,7 +333,7 @@ internal sealed class MultiplexedChannel
     }
 
     public IAsyncEnumerable<TOut?> EnumerateAsync<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(long op, TIn? payload, bool hasPayload, CancellationToken token)
         => new StreamEnumerable<TIn, TOut>(this, op, payload, hasPayload, token);
 
@@ -287,7 +342,7 @@ internal sealed class MultiplexedChannel
     /// <see cref="StreamEnumerator{TIn, TOut}"/> del pool. Perezoso como el iterador: la peticion sale en el primer <c>MoveNextAsync</c>.
     /// </summary>
     private sealed class StreamEnumerable<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(
         MultiplexedChannel channel, long op, TIn? payload, bool hasPayload, CancellationToken token)
         : IAsyncEnumerable<TOut?>
@@ -302,7 +357,7 @@ internal sealed class MultiplexedChannel
     /// </summary>
     // ponytail: usar el enumerador tras DisposeAsync toca la enumeracion que lo reutilice; await foreach nunca lo hace.
     private sealed class StreamEnumerator<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn,
+        TIn,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut> : IAsyncEnumerator<TOut?>
     {
         private static readonly ConcurrentBag<StreamEnumerator<TIn, TOut>> s_pool = [];
@@ -403,7 +458,7 @@ internal sealed class MultiplexedChannel
             _sink = null;
             _cancel.Dispose();
             channel.Unregister(_id, sink);
-            sink.Disarm();
+            sink.Disarm(channel._maxStreamBufferBytes != 0);
             channel._streams.Add(sink);
         }
 
@@ -475,20 +530,21 @@ internal sealed class MultiplexedChannel
                 // Abandonado antes del final (break, cancelacion, fallo local): el productor del host para.
                 if (!_ended) channel.CancelStream(_id);
                 channel.Unregister(_id, sink);
-                sink.Disarm();
+                sink.Disarm(channel._maxStreamBufferBytes != 0);
                 channel._streams.Add(sink);
             }
 
             _linked?.Dispose();
             _linked = null;
-            (channel, payload, _current, _token) = (null!, default, default, default);
+            // Pool estatico: ni el registro (retendria el CTS de quien llamo) ni el lote ya devuelto se quedan en el enumerador reciclado.
+            (channel, payload, _current, _token, _cancel, _batch) = (null!, default, default, default, default, default);
             s_pool.Add(this);
             return default;
         }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> SendRequestAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(
+    private async ValueTask<int> SendRequestAsync<TIn>(
         long op, TIn? payload, bool hasPayload, object sink, CancellationToken token)
     {
         // Nada enviado todavia: con la conexion cerrada o retirada se reintenta en otra (UnprocessedRequestException).
@@ -567,7 +623,14 @@ internal sealed class MultiplexedChannel
 
         try
         {
-            if (flush) await FlushQueuedAsync().ConfigureAwait(false);
+            if (flush)
+            {
+                // Un send de socket suele terminar en linea y soltaria _flushing antes de la siguiente llamada de este hilo: cada una
+                // pagaria su envio. Con otras en vuelo (rafaga probable) el envio va al pool y las siguientes se suman a la cola.
+                // Sola, en linea: sin salto al pool. ponytail: un stream abierto cuenta como en vuelo; las unarias a su lado pagan el salto.
+                if (invalid is null && Volatile.Read(ref _inFlight) > 1) ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                else await FlushQueuedAsync().ConfigureAwait(false);
+            }
         }
         catch when (invalid is null)
         {
@@ -650,13 +713,20 @@ internal sealed class MultiplexedChannel
             if (sink is UnarySink unary) unary.Arm(id);
             else ((StreamSink)sink).Arm(id);
 
-            if (Interlocked.CompareExchange(ref _pending[id & SlotMask], sink, null) is null) return id;
+            if (Interlocked.CompareExchange(ref _pending[id & SlotMask], sink, null) is null)
+            {
+                Interlocked.Increment(ref _inFlight);
+                return id;
+            }
         }
 
         throw new InvalidOperationException($"Too many calls in flight on {_remote} (max {SlotMask + 1}).");
     }
 
-    private void Unregister(int id, object sink) => Interlocked.CompareExchange(ref _pending[id & SlotMask], null, sink);
+    private void Unregister(int id, object sink)
+    {
+        if (Interlocked.CompareExchange(ref _pending[id & SlotMask], null, sink) == sink) Interlocked.Decrement(ref _inFlight);
+    }
 
     /// <summary>
     /// Trama <c>[len=4][corrId]</c> sin opId (toda peticion lleva uno): el host cancela el productor de ese stream.
@@ -675,10 +745,13 @@ internal sealed class MultiplexedChannel
             _flushing = true;
         }
 
-        if (flush) _ = FlushCancelAsync();
+        if (flush) _ = FlushDetachedAsync();
     }
 
-    private async Task FlushCancelAsync()
+    /// <summary>Envio diferido de una rafaga (SendRequestAsync): el propio canal es el work item, encolarlo no asigna.</summary>
+    void IThreadPoolWorkItem.Execute() => _ = FlushDetachedAsync();
+
+    private async Task FlushDetachedAsync()
     {
         // Un fallo de envio ya cae a las llamadas en curso dentro de FlushQueuedAsync.
         try { await FlushQueuedAsync().ConfigureAwait(false); }
@@ -689,6 +762,7 @@ internal sealed class MultiplexedChannel
     {
         await Task.Yield();
 
+        Exception lost;
         try
         {
             while (true)
@@ -733,18 +807,25 @@ internal sealed class MultiplexedChannel
                 }
 
                 Publish(ref group);
+                CompleteBatch();
 
                 _reader.AdvanceTo(buffer.Start, buffer.End);
 
                 if (result.IsCompleted || result.IsCanceled) break;
             }
 
-            Fail(new IOException($"Connection to {_remote} was closed by the server."));
+            Fail(lost = new IOException($"Connection to {_remote} was closed by the server."));
         }
         catch (Exception ex)
         {
-            Fail(ex);
+            // Lo ya reclamado llego entero: se entrega antes del fallo (Fail ya no puede tocarlo).
+            CompleteBatch();
+            Fail(lost = ex);
         }
+
+        // Una vez por canal, ya fallado lo pendiente. Ni la trama de cierre (ociosidad: la siguiente llamada reconecta) ni la propia
+        // liberacion son una perdida.
+        if (_lost is not null && !_retired && !_disposing) _lost(lost);
     }
 
     private struct Group
@@ -766,14 +847,136 @@ internal sealed class MultiplexedChannel
     private void Deliver(int id, Response response)
     {
         // Una respuesta sin destinatario pertenece a una llamada ya cancelada.
+        bool overflow = false;
         bool delivered = Volatile.Read(ref _pending[id & SlotMask]) switch
         {
-            StreamSink stream => stream.TryWrite(id, response),
-            UnarySink sink => sink.TrySet(id, response),
+            StreamSink stream => stream.TryWrite(id, response, _maxStreamBufferBytes, out overflow),
+            UnarySink sink => _continuations switch
+            {
+                ClientContinuations.PerRead => sink.TryClaim(id) && AddToBatch(sink, response),
+                ClientContinuations.Inline => sink.TrySet(id, response, runAsync: false),
+                _ => sink.TrySet(id, response),
+            },
             _ => false,
         };
 
         if (!delivered) response.Dispose();
+        if (overflow) CancelStream(id);
+    }
+
+    private bool AddToBatch(UnarySink sink, Response response)
+    {
+        (_batch ??= Interlocked.Exchange(ref _spareBatch, null) ?? new(this)).Add(sink, response);
+        return true;
+    }
+
+    /// <summary>Fin de una lectura (PerRead): una respuesta sale como en Async; varias, en un unico work item que reanuda a cada llamante en linea.</summary>
+    private void CompleteBatch()
+    {
+        if (_batch is not { Count: > 0 } batch) return;
+
+        if (batch.Count == 1)
+        {
+            batch.SignalSingle();
+            return;
+        }
+
+        _batch = null;
+        batch.Dispatch();
+    }
+
+    /// <summary>
+    /// Respuestas ya reclamadas de una lectura: sus llamantes continuan en linea, por turno. Progreso garantizado sin coste en el caso normal:
+    /// un vigilante (un <see cref="Timer"/> por tanda, armado mientras se ejecuta) encola un ayudante si pasa <see cref="StallMs"/> sin que se
+    /// empiece otro elemento, asi que un llamante que bloquea (incluso esperando otra llamada de esta misma tanda) solo retrasa al resto.
+    /// </summary>
+    private sealed class CompletionBatch : IThreadPoolWorkItem
+    {
+        // ponytail: resolucion del reloj del sistema (~15 ms); el retraso solo lo paga quien bloquea en su continuacion.
+        private const int StallMs = 20;
+
+        private readonly MultiplexedChannel _owner;
+        private readonly Timer _watchdog;
+        private (UnarySink Sink, Response Response)[] _items = new (UnarySink, Response)[16];
+        public int Count;
+        // Siguiente elemento a tomar; invocaciones encoladas o en curso (la ultima en salir recicla la tanda); ayudante encolado sin empezar;
+        // inicio (TickCount64) del ultimo elemento empezado.
+        private int _next, _running, _helperQueued;
+        private long _progress;
+
+        public CompletionBatch(MultiplexedChannel owner)
+        {
+            _owner = owner;
+            _watchdog = new(static s => ((CompletionBatch)s!).Watch(), this, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        public void Add(UnarySink sink, Response response)
+        {
+            if (Count == _items.Length) Array.Resize(ref _items, Count * 2);
+            _items[Count++] = (sink, response);
+        }
+
+        public void SignalSingle()
+        {
+            var (sink, response) = _items[0];
+            _items[0] = default;
+            Count = 0;
+            sink.Signal(response, runAsync: true);
+        }
+
+        /// <summary>Solo el lector, con la tanda completa: desde aqui la tanda es de los work items.</summary>
+        public void Dispatch()
+        {
+            _progress = Environment.TickCount64;
+            _running = 1;
+            // Antes de encolar: el desarme de la ultima invocacion siempre llega despues (si no, quedaria un timer periodico huerfano).
+            _watchdog.Change(StallMs, StallMs);
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        public void Execute()
+        {
+            Volatile.Write(ref _helperQueued, 0);
+
+            int i;
+            while ((i = Interlocked.Increment(ref _next) - 1) < Count)
+            {
+                Volatile.Write(ref _progress, Environment.TickCount64);
+                var (sink, response) = _items[i];
+                _items[i] = default;
+                sink.Signal(response, runAsync: false);
+            }
+
+            if (Interlocked.Decrement(ref _running) != 0) return;
+
+            _watchdog.Change(Timeout.Infinite, Timeout.Infinite);
+            (Count, _next, _helperQueued) = (0, 0, 0);
+            Volatile.Write(ref _owner._spareBatch, this);
+        }
+
+        /// <summary>
+        /// Tanda atascada (quedan elementos y ninguno empezo en <see cref="StallMs"/>): un ayudante sigue con el resto. Solo se une mientras la
+        /// tanda esta activa (<c>_running</c> &gt; 0); un tic tardio tras reciclarla no hace nada, y uno sobre la siguiente tanda solo ayuda.
+        /// </summary>
+        private void Watch()
+        {
+            if (Volatile.Read(ref _next) >= Count || Environment.TickCount64 - Volatile.Read(ref _progress) < StallMs) return;
+            if (Interlocked.CompareExchange(ref _helperQueued, 1, 0) != 0) return;
+
+            int running;
+            do
+            {
+                running = Volatile.Read(ref _running);
+                if (running == 0)
+                {
+                    Volatile.Write(ref _helperQueued, 0);
+                    return;
+                }
+            }
+            while (Interlocked.CompareExchange(ref _running, running + 1, running) != running);
+
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
     }
 
     private void Fail(Exception ex)
@@ -815,10 +1018,14 @@ internal sealed class MultiplexedChannel
 
     public async ValueTask DisposeAsync()
     {
+        _disposing = true;
+
         // El transporte puede estar ya cerrado (el remoto corto a mitad de un envio, o el TLS de QUIC fallo con escrituras pendientes): completar
-        // intentaria volcar lo pendiente. Liberar no debe lanzar; lo pendiente ya fallo a sus llamadas.
+        // intentaria volcar lo pendiente. Con un volcado aun en curso (p. ej. el de una llamada ya cancelada, con el par sin leer), SslStream
+        // rechaza la escritura del cierre (NotSupportedException); el writer libera el flujo igualmente. Liberar no debe lanzar; lo pendiente
+        // ya fallo a sus llamadas.
         try { await _writer.CompleteAsync().ConfigureAwait(false); }
-        catch (Exception ex) when (ex is ObjectDisposedException or IOException or InvalidOperationException or System.Security.Authentication.AuthenticationException) { }
+        catch (Exception ex) when (ex is ObjectDisposedException or IOException or InvalidOperationException or NotSupportedException or System.Security.Authentication.AuthenticationException) { }
 
         // Desbloquea el ReadAsync pendiente aunque el socket siga abierto; el lector se completa cuando el bucle ha salido.
         _reader.CancelPendingRead();

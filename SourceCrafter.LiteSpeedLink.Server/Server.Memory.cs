@@ -98,7 +98,7 @@ public sealed class MemoryRequestContext
     public TOut? Get<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>() => Deserialize<TOut>(Body.Span);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ResponseStatus Return<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn>(TIn @in) => Reply(ResponseStatus.Success, @in);
+    public ResponseStatus Return<TIn>(TIn @in) => Reply(ResponseStatus.Success, @in);
 
     /// <summary>Responde <see cref="ResponseStatus.Success"/> con un cuerpo ya serializado ([ServerCache]).</summary>
     public ResponseStatus ReturnRaw(ReadOnlyMemory<byte> body)
@@ -131,7 +131,7 @@ public sealed class MemoryRequestContext
         return status;
     }
 
-    private ResponseStatus Reply<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(ResponseStatus status, T value)
+    private ResponseStatus Reply<T>(ResponseStatus status, T value)
     {
         if (_replied) return status;
         request.Reply((status, value), WriteValue);
@@ -151,7 +151,7 @@ public sealed class MemoryRequestContext
         writer.Write(body.Span);
     }
 
-    private static void WriteValue<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> writer, (ResponseStatus status, T value) state)
+    private static void WriteValue<T>(IBufferWriter<byte> writer, (ResponseStatus status, T value) state)
     {
         WriteStatus(writer, state.status);
         Serialize(writer, state.value);
@@ -161,7 +161,7 @@ public sealed class MemoryRequestContext
     /// Envia cada elemento por el canal principal, dirigido a esta peticion (solo lo acepta el cliente que la hizo),
     /// y responde <see cref="ResponseStatus.StreamEnd"/>. Usa el token del servidor: el generador no inyecta otro.
     /// </summary>
-    public ResponseStatus Yield<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IEnumerable<TData> enumerate)
+    public ResponseStatus Yield<TData>(IEnumerable<TData> enumerate)
     {
         var batch = RentBatch();
         foreach (var item in enumerate)
@@ -175,7 +175,7 @@ public sealed class MemoryRequestContext
         return Reply(ResponseStatus.StreamEnd);
     }
 
-    public async ValueTask<ResponseStatus> Yield<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(IAsyncEnumerable<TData> enumerate)
+    public async ValueTask<ResponseStatus> Yield<TData>(IAsyncEnumerable<TData> enumerate)
     {
         var batch = RentBatch();
         await using var e = enumerate.GetAsyncEnumerator(cancelToken);
@@ -201,7 +201,7 @@ public sealed class MemoryRequestContext
     private static ArrayBufferWriter<byte> RentBatch() => _batches.TryTake(out var b) ? b : new(BatchBytes);
 
     /// <summary>Agrupa <c>[int32 len][item]</c> en un solo StreamItem: una publicacion (y una senal) por lote, no por item.</summary>
-    private void Append<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TData>(ArrayBufferWriter<byte> batch, TData item)
+    private void Append<TData>(ArrayBufferWriter<byte> batch, TData item)
     {
         int at = batch.WrittenCount;
         batch.GetSpan(sizeof(int));

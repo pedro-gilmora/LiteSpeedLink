@@ -1,0 +1,50 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.TcpConnection __connection) : global::Probe.IContract
+    {
+
+        public global::System.Threading.Tasks.ValueTask<int> EchoAsync(int value, global::System.Threading.CancellationToken @__token = default)
+        {
+            return __connection.GetRawAsync(-354399932, value, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b), @__token);
+        }
+
+        public int Echo(int value)
+        {
+            return __connection.GetRaw(-354399932, value, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b));
+        }
+
+        private static int __Res0(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private static void __Req0(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+    }
+}

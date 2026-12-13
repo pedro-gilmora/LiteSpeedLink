@@ -1,0 +1,700 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection, this);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.TcpConnection __connection, Client __provider) : global::Probe.IContract
+    {
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<int> OneAsync(int n, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache0;
+            var __cacheKey = n;
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(-1924399098, n, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public int One(int n)
+        {
+            var __cache = __Cache0;
+            var __cacheKey = n;
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(-1924399098, n, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public async global::System.Threading.Tasks.Task<string> TwoAsync(int a, string b, global::System.Threading.CancellationToken token)
+        {
+            var __cache = __Cache1;
+            var __cacheKey = (a, b);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(1850182684, (a, b), static (__rw, __rs) => __Req1(__rw, __rs.Item1, __rs.Item2), static __b => __Res1(__b), token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<int> RecAsync(global::Probe.Point p, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache2;
+            var __cacheKey = new global::System.ValueTuple<global::Probe.Point>(p);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(1393231760, p, static (__rw, __rs) => __Req2(__rw, __rs), static __b => __Res2(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public int Rec(global::Probe.Point p)
+        {
+            var __cache = __Cache2;
+            var __cacheKey = new global::System.ValueTuple<global::Probe.Point>(p);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(1393231760, p, static (__rw, __rs) => __Req2(__rw, __rs), static __b => __Res2(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<int> BytesAsync(global::Probe.OrderQuery q, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache3;
+            var __cacheKey = __Req3(q);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(151620960, __cacheKey, static (__rw, __rs) => global::System.Buffers.BuffersExtensions.Write(__rw, __rs.Span), static __b => __Res3(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public int Bytes(global::Probe.OrderQuery q)
+        {
+            var __cache = __Cache3;
+            var __cacheKey = __Req3(q);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(151620960, __cacheKey, static (__rw, __rs) => global::System.Buffers.BuffersExtensions.Write(__rw, __rs.Span), static __b => __Res3(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> SubAsync(string sku, global::System.Guid traceId, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache4;
+            var __cacheKey = new global::System.ValueTuple<string>(sku);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(915215808, (sku, traceId), static (__rw, __rs) => __Req4(__rw, __rs.Item1, __rs.Item2), static __b => __Res4(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public string Sub(string sku, global::System.Guid traceId)
+        {
+            var __cache = __Cache4;
+            var __cacheKey = new global::System.ValueTuple<string>(sku);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(915215808, (sku, traceId), static (__rw, __rs) => __Req4(__rw, __rs.Item1, __rs.Item2), static __b => __Res4(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> MembersAsync(global::Probe.OrderQuery query, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache5;
+            var __cacheKey = (query?.Id, query?.Customer?.Region);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(1807827359, query, static (__rw, __rs) => __Req5(__rw, __rs), static __b => __Res5(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public string Members(global::Probe.OrderQuery query)
+        {
+            var __cache = __Cache5;
+            var __cacheKey = (query?.Id, query?.Customer?.Region);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(1807827359, query, static (__rw, __rs) => __Req5(__rw, __rs), static __b => __Res5(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> RootedAsync(global::Probe.OrderQuery query, string currency, global::System.Guid traceId, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache6;
+            var __cacheKey = (query?.Id, query?.Customer?.Region, currency);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(71297926, (query, currency, traceId), static (__rw, __rs) => __Req6(__rw, __rs.Item1, __rs.Item2, __rs.Item3), static __b => __Res6(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public string Rooted(global::Probe.OrderQuery query, string currency, global::System.Guid traceId)
+        {
+            var __cache = __Cache6;
+            var __cacheKey = (query?.Id, query?.Customer?.Region, currency);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(71297926, (query, currency, traceId), static (__rw, __rs) => __Req6(__rw, __rs.Item1, __rs.Item2, __rs.Item3), static __b => __Res6(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> LiteralAsync(global::Probe.OrderQuery query, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache7;
+            var __cacheKey = new global::System.ValueTuple<string?>(query?.Customer?.Region);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(-1864033661, query, static (__rw, __rs) => __Req7(__rw, __rs), static __b => __Res7(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public string Literal(global::Probe.OrderQuery query)
+        {
+            var __cache = __Cache7;
+            var __cacheKey = new global::System.ValueTuple<string?>(query?.Customer?.Region);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(-1864033661, query, static (__rw, __rs) => __Req7(__rw, __rs), static __b => __Res7(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> ProcessedAsync(string s, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache8;
+            var __cacheKey = new global::System.ValueTuple<string>(s);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                if (__provider.Trim.Process(s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __s_0))
+                    throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+                var __res = await __connection.GetRawAsync(1757442373, __s_0, static (__rw, __rs) => __Req8(__rw, __rs), static __b => __Res8(__b), @__token).ConfigureAwait(false);
+
+                var __r = __res;
+
+                __cache.Complete(__cacheKey, __flight, __r);
+                return __r;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public string Processed(string s)
+        {
+            var __cache = __Cache8;
+            var __cacheKey = new global::System.ValueTuple<string>(s);
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                if (__provider.Trim.Process(s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __s_0))
+                    throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+                var __res = __connection.GetRaw(1757442373, __s_0, static (__rw, __rs) => __Req8(__rw, __rs), static __b => __Res8(__b));
+
+                var __r = __res;
+
+                __cache.Complete(__cacheKey, __flight, __r);
+                return __r;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<int> NoneAsync(global::System.Threading.CancellationToken @__token = default)
+        {
+            var __cache = __Cache9;
+            var __cacheKey = (byte)0;
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return await __flight.Task.WaitAsync(@__token).ConfigureAwait(false);
+
+            try
+            {
+                var __res = await __connection.GetRawAsync(-1929305627, (byte)0, static (_, _) => { }, static __b => __Res9(__b), @__token).ConfigureAwait(false);
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        public int None()
+        {
+            var __cache = __Cache9;
+            var __cacheKey = (byte)0;
+
+            if (__cache.TryGet(__cacheKey, out var __cached)) return __cached;
+
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                return __flight.Task.GetAwaiter().GetResult();
+
+            try
+            {
+                var __res = __connection.GetRaw(-1929305627, (byte)0, static (_, _) => { }, static __b => __Res9(__b));
+
+                __cache.Complete(__cacheKey, __flight, __res);
+                return __res;
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+        }
+
+        private static int __Res0(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<int, int> __cache0;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<int, int> __Cache0 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache0, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<int, int>(5000, 1024));
+
+        private static void __Req0(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res1(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int, string), string> __cache1;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int, string), string> __Cache1 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache1, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<(int, string), string>(5000, 1024));
+
+        private static void __Req1(global::System.Buffers.IBufferWriter<byte> __out, int __p0, string __p1)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.WriteString(__p1);
+            __w.Flush();
+        }
+
+        private static int __Res2(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<global::Probe.Point>, int> __cache2;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<global::Probe.Point>, int> __Cache2 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache2, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<global::Probe.Point>, int>(5000, 1024));
+
+        private static void __Req2(global::System.Buffers.IBufferWriter<byte> __out, global::Probe.Point __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteValue(__p0);
+            __w.Flush();
+        }
+
+        private static int __Res3(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ReadOnlyMemory<byte>, int> __cache3;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ReadOnlyMemory<byte>, int> __Cache3 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache3, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ReadOnlyMemory<byte>, int>(5000, 1024, global::SourceCrafter.LiteSpeedLink.ByteContentComparer.Instance));
+
+        private static global::System.ReadOnlyMemory<byte> __Req3(global::Probe.OrderQuery __p0)
+        {
+            var __buf = new global::System.Buffers.ArrayBufferWriter<byte>(64);
+            using (var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null))
+            {
+                var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buf, __s);
+                __w.WriteValue(__p0);
+                __w.Flush();
+            }
+            return __buf.WrittenMemory;
+        }
+
+        private static string __Res4(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string> __cache4;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string> __Cache4 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache4, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string>(5000, 1024));
+
+        private static void __Req4(global::System.Buffers.IBufferWriter<byte> __out, string __p0, global::System.Guid __p1)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.WriteValue(__p1);
+            __w.Flush();
+        }
+
+        private static string __Res5(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?), string> __cache5;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?), string> __Cache5 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache5, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?), string>(5000, 1024));
+
+        private static void __Req5(global::System.Buffers.IBufferWriter<byte> __out, global::Probe.OrderQuery __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteValue(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res6(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?, string), string> __cache6;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?, string), string> __Cache6 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache6, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<(int?, string?, string), string>(5000, 1024));
+
+        private static void __Req6(global::System.Buffers.IBufferWriter<byte> __out, global::Probe.OrderQuery __p0, string __p1, global::System.Guid __p2)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteValue(__p0);
+            __w.WriteString(__p1);
+            __w.WriteValue(__p2);
+            __w.Flush();
+        }
+
+        private static string __Res7(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string?>, string> __cache7;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string?>, string> __Cache7 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache7, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string?>, string>(5000, 1024));
+
+        private static void __Req7(global::System.Buffers.IBufferWriter<byte> __out, global::Probe.OrderQuery __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteValue(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res8(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string> __cache8;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string> __Cache8 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache8, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<global::System.ValueTuple<string>, string>(5000, 1024));
+
+        private static void __Req8(global::System.Buffers.IBufferWriter<byte> __out, string __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+
+        private static int __Res9(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<byte, int> __cache9;
+
+        private global::SourceCrafter.LiteSpeedLink.CacheManager<byte, int> __Cache9 =>
+            global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache9, static () => new global::SourceCrafter.LiteSpeedLink.CacheManager<byte, int>(5000, 1024));
+    }
+}

@@ -1,0 +1,77 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.QuicConnection __connection) : global::Probe.IContract
+    {
+
+        public global::System.Threading.Tasks.ValueTask<byte[]> BigAsync(int size, global::System.Threading.CancellationToken @__token = default)
+        {
+            return __connection.Dedicated.GetRawAsync(-737494750, size, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b), @__token);
+        }
+
+        public byte[] Big(int size)
+        {
+            return __connection.Dedicated.GetRaw(-737494750, size, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b));
+        }
+
+        public global::System.Collections.Generic.IAsyncEnumerable<int> Feed(int count) => __connection.Dedicated.EnumerateAsync<int, int>(-1445406346, count)!;
+
+        public global::System.Threading.Tasks.ValueTask<int> SmallAsync(int value, global::System.Threading.CancellationToken @__token = default)
+        {
+            return __connection.GetRawAsync(746857926, value, static (__rw, __rs) => __Req1(__rw, __rs), static __b => __Res1(__b), @__token);
+        }
+
+        public int Small(int value)
+        {
+            return __connection.GetRaw(746857926, value, static (__rw, __rs) => __Req1(__rw, __rs), static __b => __Res1(__b));
+        }
+
+        private static byte[] __Res0(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadValue<byte[]>()!;
+        }
+
+        private static void __Req0(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+
+        private static int __Res1(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadUnmanaged<int>();
+        }
+
+        private static void __Req1(global::System.Buffers.IBufferWriter<byte> __out, int __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+    }
+}

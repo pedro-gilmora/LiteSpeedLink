@@ -1,0 +1,36 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public sealed class Customer { public string Region { get; set; } = ""; }
+public sealed class OrderQuery { public int Id { get; set; } public Customer Customer { get; set; } = new(); }
+public sealed record Point(int X, int Y);
+public sealed record Bag(int[] Items);
+
+public sealed class Trim : IPipeline<string>
+{
+    public (ResponseStatus, string) Process(string input) => (ResponseStatus.Success, input.Trim());
+}
+
+public interface IContract : IServiceUnit
+{
+    [ClientCache(5000)] int One(int n);
+    [ClientCache(5000)] System.Threading.Tasks.Task<string> TwoAsync(int a, string b, System.Threading.CancellationToken token);
+    [ClientCache(5000)] int Rec(Point p);
+    [ClientCache(5000)] int Bytes(OrderQuery q);
+    [ClientCache(5000)] string Sub([CacheKey] string sku, System.Guid traceId);
+    [ClientCache(5000)] string Members([CacheKey(nameof(OrderQuery.Id), nameof(OrderQuery.Customer.Region))] OrderQuery query);
+    [ClientCache(5000), ServerCache(5000)]
+    [CacheKey(nameof(query.Id), nameof(query.Customer.Region), nameof(currency))]
+    string Rooted(OrderQuery query, string currency, System.Guid traceId);
+    [ClientCache(5000)] string Literal([CacheKey("Customer.Region")] OrderQuery query);
+    [ClientCache(5000)] string Processed([ClientProcessor<Trim>] string s);
+    [ClientCache(5000)] int None();
+}
+
+[ServiceClient(ServiceConnectionType.Tcp)]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+[Singleton<Trim>]
+public sealed partial class Client;

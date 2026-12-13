@@ -24,7 +24,7 @@ public class MemoryMultiClientTest
         for (int i = 1; i <= 10; i++) { yield return i; await Task.Yield(); }
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task TwoClientsRequests()
     {
         string name = $"Test-{Guid.CreateVersion7()}";
@@ -36,7 +36,7 @@ public class MemoryMultiClientTest
             (await (i % 2 == 0 ? a : b).GetAsync<int, int>(0, i)).Should().Be(i + 1))));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task TwoClientsStreams()
     {
         string name = $"Test-{Guid.CreateVersion7()}";

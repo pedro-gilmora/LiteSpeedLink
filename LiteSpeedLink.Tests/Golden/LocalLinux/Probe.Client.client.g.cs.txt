@@ -1,0 +1,16 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private readonly global::SourceCrafter.LiteSpeedLink.Client.UdsConnection __connection;
+
+    public Client(string name)
+    {
+        __connection = new global::SourceCrafter.LiteSpeedLink.Client.UdsConnection(global::SourceCrafter.LiteSpeedLink.LocalSocket.GetPath(name));
+    }
+
+    private readonly global::System.Threading.Lock __servicesLock = new();
+}

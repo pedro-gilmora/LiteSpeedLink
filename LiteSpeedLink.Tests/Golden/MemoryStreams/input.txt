@@ -1,0 +1,15 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    [Stream(IdleTimeoutMs = -1)]
+    IAsyncEnumerable<int> Live(string room, CancellationToken token);
+}
+
+[ServiceClient]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+public sealed partial class Client;

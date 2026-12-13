@@ -13,8 +13,9 @@ public static class LiteSpeedLinkKestrel
     /// <summary>
     /// Kestrel acepta las conexiones TCP de <paramref name="endpoint"/> (sin HTTP) y <typeparamref name="THost"/> las atiende.
     /// El host es un singleton de la app con <see cref="IHostedLiteSpeedLink.HostServices"/> = sus servicios.
-    /// De Kestrel se toma su configuracion y su conexion: TLS con su adaptador HTTPS (sus valores por defecto: certificado, protocolos,
-    /// <c>HandshakeTimeout</c>) mas el modo y la validacion que <typeparamref name="THost"/> fija en compilacion (<c>[ServiceHost(Tls, Check)]</c>);
+    /// De Kestrel se toma su configuracion y su conexion: TLS con su adaptador HTTPS (sus valores por defecto: certificado,
+    /// <c>HandshakeTimeout</c>) mas el modo, la validacion y la version minima que <typeparamref name="THost"/> fija en compilacion
+    /// (<c>[ServiceHost(Tls, Check, MinTls)]</c>; los protocolos salen siempre de <c>MinTls</c>, no de <c>ConfigureHttpsDefaults</c>);
     /// tope de conexiones (<c>Limits.MaxConcurrentConnections</c>); fin de conexion (cierre del cliente o su peticion de cierre al parar);
     /// plazos de una trama a medias (<c>Limits.RequestHeadersTimeout</c> sin bytes nuevos y ritmo minimo <c>Limits.MinRequestBodyDataRate</c>).
     /// Kestrel no limita por direccion: <paramref name="maxConnectionsPerAddress"/> (IPv6 por /64) se aplica antes del handshake TLS.
@@ -51,6 +52,7 @@ public static class LiteSpeedLinkKestrel
                         if (certificate is not null) https.ServerCertificate = certificate;
 
                         https.CheckCertificateRevocation = false;
+                        https.SslProtocols = TlsPolicy.Protocols(THost.MinTls);
 
                         if (THost.Tls is TlsMode.Server)
                         {

@@ -1,0 +1,16 @@
+{
+  "Grains": {
+    "Epoch": 7,
+    "Self": 2,
+    "StatePath": "raft.state",
+    "Hosts": [
+      { "Address": "10.0.0.1:5000", "Zone": "a" },
+      { "Address": "node-b:5000" },
+      { "Address": "[::1]:5002", "Zone": "c" }
+    ]
+  },
+  "GrainStorage": {
+    "Redis": { "ConnectionString": "localhost:6379", "KeyPrefix": "app:grains" },
+    "Postgres": { "ConnectionString": "Host=localhost;Username=bench;Password=bench;Database=orleans", "Table": "lsl_grain_state" }
+  }
+}

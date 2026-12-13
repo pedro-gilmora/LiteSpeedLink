@@ -1,0 +1,16 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    [DedicatedStream] byte[] Big(int size);
+    [DedicatedStream] System.Collections.Generic.IAsyncEnumerable<int> Feed(int count);
+    int Small(int value);
+}
+
+[ServiceClient(ServiceConnectionType.Quic)]
+[ServiceUnit<IContract>]
+[ServiceProvider]
+public sealed partial class Client;

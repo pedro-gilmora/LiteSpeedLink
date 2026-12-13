@@ -1,0 +1,99 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+public partial class Client
+{
+    private ContractClient? __contract;
+
+    public ContractClient Contract
+    {
+        get
+        {
+            if (__contract is null)
+                lock (__servicesLock)
+                    __contract ??= new(__connection, this);
+
+            return __contract;
+        }
+    }
+
+    public sealed class ContractClient(global::SourceCrafter.LiteSpeedLink.Client.MemoryConnection __connection, Client __provider) : global::Probe.IContract
+    {
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> ServerAsync(string value, global::System.Threading.CancellationToken @__token = default)
+        {
+            var __res = await __connection.GetRawAsync(1295927890, value, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b), @__token).ConfigureAwait(false);
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        public string Server(string value)
+        {
+            var __res = __connection.GetRaw(1295927890, value, static (__rw, __rs) => __Req0(__rw, __rs), static __b => __Res0(__b));
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        public async global::System.Threading.Tasks.ValueTask<string> ClientAsync(string value, global::System.Threading.CancellationToken @__token = default)
+        {
+            if (__provider.Trim.Process(value) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __value_0))
+                throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+            var __res = await __connection.GetRawAsync(125858086, __value_0, static (__rw, __rs) => __Req1(__rw, __rs), static __b => __Res1(__b), @__token).ConfigureAwait(false);
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        public string Client(string value)
+        {
+            if (__provider.Trim.Process(value) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string __value_0))
+                throw new global::SourceCrafter.LiteSpeedLink.PipelineRejectedException(global::SourceCrafter.LiteSpeedLink.ResponseStatus.Failed, "Trim");
+
+            var __res = __connection.GetRaw(125858086, __value_0, static (__rw, __rs) => __Req1(__rw, __rs), static __b => __Res1(__b));
+
+            var __r = __res;
+
+            return __r;
+        }
+
+        private static string __Res0(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private static void __Req0(global::System.Buffers.IBufferWriter<byte> __out, string __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+
+        private static string __Res1(global::System.ReadOnlySpan<byte> __b)
+        {
+            using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+            var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+            return __r.ReadString()!;
+        }
+
+        private static void __Req1(global::System.Buffers.IBufferWriter<byte> __out, string __p0)
+        {
+            using var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null);
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.IBufferWriter<byte>>(ref __out, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+    }
+}

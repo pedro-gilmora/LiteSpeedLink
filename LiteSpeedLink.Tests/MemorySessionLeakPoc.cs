@@ -20,7 +20,7 @@ namespace LiteSpeedLink.Tests;
 [Collection(nameof(MemorySessionLeakPoc))]
 public class MemorySessionLeakPoc(ITestOutputHelper output)
 {
-    [Fact]
+    [WindowsFact]
     public void DisposedClientsReleaseServerSessions()
     {
         const int clients = 20;

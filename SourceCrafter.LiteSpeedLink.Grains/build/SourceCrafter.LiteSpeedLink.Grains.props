@@ -1,0 +1,13 @@
+<Project>
+
+	<!-- Activa el parcial de grains en el proyecto que referencia el paquete. -->
+
+	<PropertyGroup>
+		<LiteSpeedLinkPartials>$(LiteSpeedLinkPartials);SourceCrafter.LiteSpeedLink.Partial.Grains</LiteSpeedLinkPartials>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<CompilerVisibleProperty Include="LiteSpeedLinkPartials" />
+	</ItemGroup>
+
+</Project>

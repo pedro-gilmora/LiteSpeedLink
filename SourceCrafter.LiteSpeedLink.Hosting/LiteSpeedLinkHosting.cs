@@ -44,8 +44,9 @@ public static class LiteSpeedLinkHosting
         public async Task StartAsync(CancellationToken cancellationToken)
             => _listener = await endpoint.StartAsync(host, lifetime.ApplicationStopping).ConfigureAwait(false);
 
+        // Apagado ordenado: con parciales que drenan (DrainingHost) espera a que terminen, hasta el plazo de apagado de la app.
         public Task StopAsync(CancellationToken cancellationToken)
-            => _listener?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+            => _listener is null ? Task.CompletedTask : _listener.DisposeAsync().AsTask().WaitAsync(cancellationToken);
     }
 }
 

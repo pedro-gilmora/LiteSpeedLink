@@ -1,0 +1,314 @@
+#nullable enable annotations
+
+namespace Probe;
+
+public partial class Host : global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink
+{
+    public static global::System.Net.Sockets.TcpListener Start(
+        int port,
+        global::System.Security.Cryptography.X509Certificates.X509Certificate2? certificate,
+        global::System.Threading.CancellationToken cancelToken = default) => __Start(new Host(), port, certificate, cancelToken);
+
+    private static global::System.Net.Sockets.TcpListener __Start(
+        Host provider,
+        int port,
+        global::System.Security.Cryptography.X509Certificates.X509Certificate2? certificate,
+        global::System.Threading.CancellationToken cancelToken)
+    {
+        return global::SourceCrafter.LiteSpeedLink.Server.StartTcpServer(
+            port,
+            new __Handler(provider),
+            () => {},
+            certificate,
+            cancelToken, tls: global::SourceCrafter.LiteSpeedLink.TlsMode.Default, check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned);
+    }
+
+    private readonly struct __Handler(Host provider) : global::SourceCrafter.LiteSpeedLink.IRequestHandler
+    {
+        public global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> HandleAsync(long id, global::SourceCrafter.LiteSpeedLink.RequestContext ctx, global::System.Threading.CancellationToken token)
+            => provider.HandleRequestsAsync(id, ctx, token);
+
+        public int MaxMessageSize(long id) => __MaxMessageSize(id);
+    }
+
+    public global::System.Threading.Tasks.Task ServeAsync(global::System.IO.Pipelines.PipeReader reader, global::System.IO.Pipelines.PipeWriter writer, global::System.Threading.CancellationToken token = default, int partialFrameTimeoutMs = global::SourceCrafter.LiteSpeedLink.Server.PartialFrameTimeoutMs, int minDataRate = global::SourceCrafter.LiteSpeedLink.Server.MinDataRateBytesPerSecond, int dataRateGraceMs = global::SourceCrafter.LiteSpeedLink.Server.DataRateGraceMs, int maxMessageSize = global::SourceCrafter.LiteSpeedLink.Framing.MaxMessageSize, int idleTimeoutMs = global::SourceCrafter.LiteSpeedLink.Server.IdleTimeoutMs)
+        => global::SourceCrafter.LiteSpeedLink.Server.ServePipeAsync(reader, writer, new __Handler(this), token, partialFrameTimeoutMs: partialFrameTimeoutMs, minDataRate: minDataRate, dataRateGraceMs: dataRateGraceMs, maxMessageSize: maxMessageSize, idleTimeoutMs: idleTimeoutMs);
+
+    static global::SourceCrafter.LiteSpeedLink.TlsMode global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink.Tls => global::SourceCrafter.LiteSpeedLink.TlsMode.Default;
+    static global::SourceCrafter.LiteSpeedLink.CertificateCheck global::SourceCrafter.LiteSpeedLink.IHostedLiteSpeedLink.Check => global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned;
+
+    public global::System.IServiceProvider? HostServices { get; init; }
+
+    /// <summary>Endpoint de este host para <c>services.AddLiteSpeedLink(new Host.Endpoint { ... })</c> (paquete Hosting).</summary>
+    public readonly struct Endpoint : global::SourceCrafter.LiteSpeedLink.IHostedEndpoint<Host>
+    {
+        public required int Port { get; init; }
+        public global::System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; init; }
+
+        public Host Create(global::System.IServiceProvider services) => new() { HostServices = services };
+
+        public global::System.Threading.Tasks.ValueTask<global::System.IAsyncDisposable> StartAsync(Host host, global::System.Threading.CancellationToken token)
+            => new(new global::SourceCrafter.LiteSpeedLink.LocalHost(__Start(host, Port, Certificate, token)));
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Hit_M1080183727(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var __cache = __CacheM1080183727;
+        var __cacheKey = __context.Body;
+
+        if (!__cache.TryGet(__cacheKey, out var __cached))
+        {
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                __cached = await __flight.Task.WaitAsync(__token).ConfigureAwait(false);
+            else try
+            {
+                var n = __ReqM1080183727(__context.Body.Span);
+
+                var ___result = ___scope.Impl.Hit(n);
+
+                __cached = __ResM1080183727(___result);
+                __cache.Complete(__cacheKey, __flight, __cached);
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+            finally
+            {
+                __cache.Fail(__cacheKey, __flight, null);
+            }
+        }
+
+        return await __context.ReturnRawAsync(__cached).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __EchoAsync_M37177657(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var __cache = __CacheM37177657;
+        var __cacheKey = __context.Body;
+
+        if (!__cache.TryGet(__cacheKey, out var __cached))
+        {
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                __cached = await __flight.Task.WaitAsync(__token).ConfigureAwait(false);
+            else try
+            {
+                var s = __ReqM37177657(__context.Body.Span);
+
+                var ___result = await ___scope.Impl.EchoAsync(s).ConfigureAwait(false);
+
+                __cached = __ResM37177657(___result);
+                __cache.Complete(__cacheKey, __flight, __cached);
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+            finally
+            {
+                __cache.Fail(__cacheKey, __flight, null);
+            }
+        }
+
+        return await __context.ReturnRawAsync(__cached).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Shout_1239183540(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var __w_s = __Req1239183540(__context.Body.Span);
+
+        if (___scope.Trim.Process(__w_s) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string s))
+            return await __context.FailAsync("Pipeline 'Trim' returned Failed.").ConfigureAwait(false);
+
+        var __cache = __Cache1239183540;
+        var __cacheKey = __context.Body;
+
+        if (!__cache.TryGet(__cacheKey, out var __cached))
+        {
+            if (!__cache.TryLead(__cacheKey, out var __flight))
+                __cached = await __flight.Task.WaitAsync(__token).ConfigureAwait(false);
+            else try
+            {
+                var ___result = ___scope.Impl.Shout(s);
+
+                __cached = __Res1239183540(___result);
+                __cache.Complete(__cacheKey, __flight, __cached);
+            }
+            catch (global::System.Exception __cacheError)
+            {
+                __cache.Fail(__cacheKey, __flight, __cacheError);
+                throw;
+            }
+            finally
+            {
+                __cache.Fail(__cacheKey, __flight, null);
+            }
+        }
+
+        return await __context.ReturnRawAsync(__cached).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Ping_M1537562656(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        ___scope.Impl.Ping();
+
+        return await __context.ReturnAsync(false).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __TryGet_M251415257(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var key = __ReqM251415257(__context.Body.Span);
+
+        var ___result = ___scope.Impl.TryGet(key, out var value);
+
+        return await __context.ReturnAsync((___result, value)).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Zero_M1292113920(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var n = __ReqM1292113920(__context.Body.Span);
+
+        var ___result = ___scope.Impl.Zero(n);
+
+        return await __context.ReturnAsync(___result).ConfigureAwait(false);
+    }
+
+    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    private async global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> __Plain_M679993450(global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var n = __ReqM679993450(__context.Body.Span);
+
+        var ___result = ___scope.Impl.Plain(n);
+
+        return await __context.ReturnAsync(___result).ConfigureAwait(false);
+    }
+
+    private global::System.Threading.Tasks.ValueTask<global::SourceCrafter.LiteSpeedLink.ResponseStatus> HandleRequestsAsync(long id, global::SourceCrafter.LiteSpeedLink.RequestContext __context, global::System.Threading.CancellationToken __token) => id switch
+    {
+        -1080183727 => __Hit_M1080183727(__context, __token), //Id for: [int global::Probe.IContract.Hit(int n)]
+        -37177657 => __EchoAsync_M37177657(__context, __token), //Id for: [global::System.Threading.Tasks.Task<string> global::Probe.IContract.EchoAsync(string s)]
+        1239183540 => __Shout_1239183540(__context, __token), //Id for: [string global::Probe.IContract.Shout(string s)]
+        -1537562656 => __Ping_M1537562656(__context, __token), //Id for: [void global::Probe.IContract.Ping()]
+        -251415257 => __TryGet_M251415257(__context, __token), //Id for: [bool global::Probe.IContract.TryGet(int key, out string value)]
+        -1292113920 => __Zero_M1292113920(__context, __token), //Id for: [int global::Probe.IContract.Zero(int n)]
+        -679993450 => __Plain_M679993450(__context, __token), //Id for: [int global::Probe.IContract.Plain(int n)]
+        _ => __context.NotFoundAsync()
+    };
+
+    private static int __MaxMessageSize(long id) => global::SourceCrafter.LiteSpeedLink.Framing.DefaultMaxMessageSize;
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __cacheM1080183727;
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __CacheM1080183727 =>
+        global::System.Threading.LazyInitializer.EnsureInitialized(ref __cacheM1080183727, static () => new global::SourceCrafter.LiteSpeedLink.ServerCacheManager(5000, 16));
+
+    private static global::System.ReadOnlyMemory<byte> __ResM1080183727(int __p0)
+    {
+        var __buf = new global::System.Buffers.ArrayBufferWriter<byte>(4);
+        using (var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null))
+        {
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buf, __s);
+            __w.WriteUnmanaged(__p0);
+            __w.Flush();
+        }
+        return __buf.WrittenMemory;
+    }
+
+    private static int __ReqM1080183727(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __cacheM37177657;
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __CacheM37177657 =>
+        global::System.Threading.LazyInitializer.EnsureInitialized(ref __cacheM37177657, static () => new global::SourceCrafter.LiteSpeedLink.ServerCacheManager(5000, 1024));
+
+    private static global::System.ReadOnlyMemory<byte> __ResM37177657(string __p0)
+    {
+        var __buf = new global::System.Buffers.ArrayBufferWriter<byte>(8 + (__p0?.Length ?? 0) * 3);
+        using (var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null))
+        {
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buf, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+        return __buf.WrittenMemory;
+    }
+
+    private static string __ReqM37177657(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __cache1239183540;
+
+    private global::SourceCrafter.LiteSpeedLink.ServerCacheManager __Cache1239183540 =>
+        global::System.Threading.LazyInitializer.EnsureInitialized(ref __cache1239183540, static () => new global::SourceCrafter.LiteSpeedLink.ServerCacheManager(5000, 1024));
+
+    private static global::System.ReadOnlyMemory<byte> __Res1239183540(string __p0)
+    {
+        var __buf = new global::System.Buffers.ArrayBufferWriter<byte>(8 + (__p0?.Length ?? 0) * 3);
+        using (var __s = global::MemoryPack.MemoryPackWriterOptionalStatePool.Rent(null))
+        {
+            var __w = new global::MemoryPack.MemoryPackWriter<global::System.Buffers.ArrayBufferWriter<byte>>(ref __buf, __s);
+            __w.WriteString(__p0);
+            __w.Flush();
+        }
+        return __buf.WrittenMemory;
+    }
+
+    private static string __Req1239183540(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+
+    private static int __ReqM251415257(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private static int __ReqM1292113920(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+
+    private static int __ReqM679993450(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadUnmanaged<int>();
+    }
+}

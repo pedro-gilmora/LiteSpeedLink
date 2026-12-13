@@ -94,6 +94,69 @@ public class CompactFramingTest
         buffer.IsEmpty.Should().BeTrue();
     }
 
+    /// <summary>
+    /// El escritor no anuncia una longitud que da la vuelta: el limite se lee tal cual y un byte mas es invalido. Con 2^28 + 4 bytes de
+    /// contenido (lo que LEB128 de 4 bytes no guarda) la longitud se anunciaba como 4 y el lector seguia la trama como si fuera valida.
+    /// </summary>
+    [Fact]
+    public void ALengthAtTheLimitIsKeptAndOneMoreIsInvalid()
+    {
+        var atLimit = LengthOf(Framing.MaxFrameSize);
+        Framing.TryReadLength(new ReadOnlySequence<byte>(atLimit), out int length, out _).Should().BeTrue();
+        length.Should().Be(Framing.MaxFrameSize);
+
+        var overLimit = () => Framing.TryReadLength(new ReadOnlySequence<byte>(LengthOf(Framing.MaxFrameSize + 1)), out _, out _);
+        overLimit.Should().Throw<InvalidDataException>();
+
+        var wrapped = () => Framing.TryReadLength(new ReadOnlySequence<byte>(LengthOf((1 << 28) + 4)), out _, out _);
+        wrapped.Should().Throw<InvalidDataException>();
+    }
+
+    /// <summary>
+    /// Prefijo de longitud que escribe un <see cref="FrameWriter"/> para <paramref name="content"/> bytes de contenido. El contenido no se
+    /// guarda: <see cref="CountingWriter"/> solo cuenta lo escrito, asi que el coste es su bloque de 1 MB y no el tamano de la trama.
+    /// </summary>
+    static byte[] LengthOf(long content)
+    {
+        var writer = new CountingWriter();
+        var frames = new FrameWriter(writer, correlated: false);
+        frames.BeginFrame(0, 0);
+
+        for (long written = 0; written < content;)
+        {
+            int n = (int)Math.Min(CountingWriter.BlockSize, content - written);
+            frames.GetSpan(n);
+            frames.Advance(n);
+            written += n;
+        }
+
+        frames.EndFrame();
+        writer.Written.Should().Be(Framing.LengthPrefixSize + content);
+        return writer.Header;
+    }
+
+    /// <summary>Primer bloque: la cabecera donde <see cref="FrameWriter"/> escribe la longitud; el contenido va a un unico bloque reutilizado.</summary>
+    sealed class CountingWriter : IBufferWriter<byte>
+    {
+        public const int BlockSize = 1 << 20;
+        public readonly byte[] Header = new byte[Framing.LengthPrefixSize];
+        readonly byte[] _block = new byte[BlockSize];
+        bool _headerHanded;
+
+        public long Written { get; private set; }
+
+        public void Advance(int count) => Written += count;
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            if (_headerHanded) return _block;
+            _headerHanded = true;
+            return Header;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+    }
+
     /// <summary>Cliente: <c>[len][corrId][opId:4][cuerpo]</c> con la longitud mas corta (el cuerpo se desplaza en su buffer contiguo).</summary>
     [Theory]
     [InlineData(1, 1)]
@@ -200,7 +263,7 @@ public class CompactFramingTest
             IMPLS
         }
 
-        [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None)]
+        [ServiceHost(ServiceConnectionType.Tcp, Tls = TlsMode.None, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<IContract, Contract>]
         public sealed partial class Host;

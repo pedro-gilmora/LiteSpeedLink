@@ -276,7 +276,7 @@ public partial class ServiceHandlersGenerator
     /// [ClientCache] por instancia de cliente, creado al primer uso. Devuelve la expresion de la clave; con alternativa por
     /// bytes y sin processors es la propia peticion (<paramref name="request"/>), que en un fallo se envia tal cual.
     /// </summary>
-    private static string DeclareClientCache(CodeBuilder helpers, int n, (int DurationMs, int Capacity) cache, KeyPlan key, string valueType, string? request)
+    private static string DeclareClientCache(CodeBuilder helpers, int n, (int DurationMs, int Capacity, bool Distributed) cache, KeyPlan key, string valueType, string? request)
     {
         var manager = "global::SourceCrafter.LiteSpeedLink.CacheManager<" + key.Type + ", " + valueType + ">";
 

@@ -1,5 +1,6 @@
 ﻿using Microsoft.CodeAnalysis;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 
 using System.Collections.Generic;
@@ -305,7 +306,7 @@ public partial class ServiceHandlersGenerator
     /// explicita lanzando <c>InvalidOperationException</c>.
     /// </summary>
     private static bool TryGenerateProcessedClientMethod(
-        CodeBuilder code, CodeBuilder helpers, ServiceProviderInfo container, INamedTypeSymbol iFace, IMethodSymbol method, PartialContribution contribution, string conn, ref int rawIndex)
+        CodeBuilder code, CodeBuilder helpers, ServiceProviderInfo container, INamedTypeSymbol iFace, IMethodSymbol method, PartialContribution contribution, ClientOp op, ref int rawIndex)
     {
         if (!HasProcessors(method.GetReturnTypeAttributes()) && !method.Parameters.Any(p => HasProcessors(p.GetAttributes())))
             return false;
@@ -393,7 +394,7 @@ public partial class ServiceHandlersGenerator
             reqArgs = inputs.Count > 0 ? DirectRequest("__Req" + n, reqNames) : NoRequest;
         bool materialize = false;
 
-        if (reads) EmitReader(helpers, resName, responseTypes);
+        if (reads) op.WriteHelper(ClientAspect.ResponseReader, helpers, c => EmitReader(c, resName, responseTypes, 0));
 
         static string Wire((IParameterSymbol Param, ITypeSymbol ClientType, ITypeSymbol Wire, List<Stage> Stages) i) => i.Stages.Count > 0 ? StageVar(i.Param.Name, i.Stages.Count - 1) : i.Param.Name;
 
@@ -411,43 +412,48 @@ public partial class ServiceHandlersGenerator
             if (reuse) (reqArgs, materialize) = ("__cacheKey, " + BytesWriter, true);
         }
 
-        if (inputs.Count > 0) EmitWriter(helpers, "__Req" + n, [.. inputs.Select(i => i.Wire)], direct: !materialize);
+        if (inputs.Count > 0) op.WriteHelper(ClientAspect.RequestWriter, helpers, c => EmitWriter(c, "__Req" + n, [.. inputs.Select(i => i.Wire)], direct: !materialize, breaks: 0));
 
         var mws = GetMiddlewares(method, false, container, contribution);
         List<(string, string)> captures = [("__connection", "__connection"), .. reqNames.Select(r => (r, r)), .. materialize ? [("__cacheKey", "__cacheKey")] : Enumerable.Empty<(string, string)>()];
 
         void Body(bool isAsync, string? token)
         {
+            var chain = MiddlewareChain(mws, isAsync, "__provider.", method, contribution);
+            List<(string, string)> variantCaptures = [.. captures];
+            string conn = op.Connection(isAsync, chain.Count > 0, isAsync, token, variantCaptures);
+
             code.Open();
-
-            if (cacheKey != null) OpenClientCache(code, n, cacheKey, token, isAsync);
-
-            foreach (var i in inputs.Where(i => i.Stages.Count > 0))
-                ApplyStages(code, i.Param.Name, i.Stages, isAsync, "__provider.", ClientReject);
-
-            // Solo la llamada al transporte se reintenta: los processors de parametros ya corrieron una vez.
-            EmitCall(code, retry, (isAsync ? "await " : null) + conn + ".GetRaw" + (isAsync ? "Async" : null) + "(" + serviceId + ", " + reqArgs + ", " + RawReaderArg(reads ? resName : null)
-                + (token != null ? ", " + token : null) + (isAsync ? ").ConfigureAwait(false)" : ")"), reads ? "__res" : null, token, isAsync, reads ? TupleOf(responseTypes) : "bool",
-                MiddlewareChain(mws, isAsync, "__provider.", method, contribution), captures);
-
-            // sync: out/ref van directo a los parametros del llamador; async: a locales que vuelven en la tupla.
-            if (reads)
-                Unpack(code.Blank(), [.. hasRet ? ["var __r"] : Enumerable.Empty<string>(), .. outs.Select((p, k) => isAsync ? "var __o" + k : p.Name)]);
-
-            List<string> rets = [];
-
-            if (hasRet)
+            op.Write(ClientAspect.CallShape, code, op.Context(isAsync, false, isAsync, token), body =>
             {
-                ApplyStages(code.Blank(), "__r", clientPost, isAsync, "__provider.", ClientReject);
-                rets.Add(clientPost.Count > 0 ? StageVar("__r", clientPost.Count - 1) : "__r");
-            }
+                if (cacheKey != null) OpenClientCache(body, n, cacheKey, token, isAsync);
 
-            if (isAsync) rets.AddRange(outs.Select((_, k) => "__o" + k));
+                foreach (var i in inputs.Where(i => i.Stages.Count > 0))
+                    ApplyStages(body, i.Param.Name, i.Stages, isAsync, "__provider.", ClientReject);
 
-            if (cacheKey != null) CloseClientCache(code, rets[0]);
-            else if (rets.Count > 0)
-                code.Blank().Line("return ").Append(rets.Count == 1 ? rets[0] : "(" + string.Join(", ", rets) + ")").Append(';');
+                // Solo la llamada al transporte se reintenta: los processors de parametros ya corrieron una vez.
+                EmitCall(body, retry, (isAsync ? "await " : null) + conn + ".GetRaw" + (isAsync ? "Async" : null) + "(" + serviceId + ", " + reqArgs + ", " + RawReaderArg(reads ? resName : null)
+                    + (token != null ? ", " + token : null) + (isAsync ? ").ConfigureAwait(false)" : ")"), reads ? "__res" : null, token, isAsync, reads ? TupleOf(responseTypes) : "bool",
+                    chain, variantCaptures);
 
+                // sync: out/ref van directo a los parametros del llamador; async: a locales que vuelven en la tupla.
+                if (reads)
+                    Unpack(body.Blank(), [.. hasRet ? ["var __r"] : Enumerable.Empty<string>(), .. outs.Select((p, k) => isAsync ? "var __o" + k : p.Name)]);
+
+                List<string> rets = [];
+
+                if (hasRet)
+                {
+                    ApplyStages(body.Blank(), "__r", clientPost, isAsync, "__provider.", ClientReject);
+                    rets.Add(clientPost.Count > 0 ? StageVar("__r", clientPost.Count - 1) : "__r");
+                }
+
+                if (isAsync) rets.AddRange(outs.Select((_, k) => "__o" + k));
+
+                if (cacheKey != null) CloseClientCache(body, rets[0]);
+                else if (rets.Count > 0)
+                    body.Blank().Line("return ").Append(rets.Count == 1 ? rets[0] : "(" + string.Join(", ", rets) + ")").Append(';');
+            });
             code.Close();
         }
 

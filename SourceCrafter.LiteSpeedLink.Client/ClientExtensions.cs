@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.CompilerServices;
 using static System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes;
@@ -37,8 +38,20 @@ public static partial class ClientExtensions
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert = null, TlsMode tls = TlsMode.Default, CertificateCheck check = CertificateCheck.Pinned,
-        Func<long, int>? maxMessageSize = null)
-        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize);
+        Func<long, int>? maxMessageSize = null, ClientContinuations continuations = ClientContinuations.PerRead, X509ChainPolicy? chainPolicy = null,
+        int connectTimeoutMs = TcpConnection.DefaultConnectTimeoutMs, TlsVersion minTls = TlsVersion.Tls12)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs, minTls: minTls);
+
+    /// <summary>Firma anterior a <c>minTls</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert, TlsMode tls, CertificateCheck check, Func<long, int>? maxMessageSize, ClientContinuations continuations,
+        X509ChainPolicy? chainPolicy, int connectTimeoutMs)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations, chainPolicy: chainPolicy, connectTimeoutMs: connectTimeoutMs);
+
+    /// <summary>Firma anterior a <c>chainPolicy</c>/<c>connectTimeoutMs</c>, conservada por compatibilidad binaria.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static TcpConnection AsTcpConnection(this EndPoint ip, X509Certificate2? cert, TlsMode tls, CertificateCheck check, Func<long, int>? maxMessageSize, ClientContinuations continuations)
+        => new(ip, cert, tls: tls, check: check, maxMessageSize: maxMessageSize, continuations: continuations);
 
     // Miembros sincronos del contrato sobre transportes de red (Tcp/Udp/Quic): comparten socket con un read loop
     // async y correlacion por corrId, asi que no hay ruta sincrona nativa. Solo Memory (RpcBuffer) es sincrono de
@@ -50,19 +63,19 @@ public static partial class ClientExtensions
         return true;
     }
 
-    public static bool Send<[DynamicallyAccessedMembers(All)] TIn>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static bool Send<TIn>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
     {
         c.SendAsync(op, payload, token, name).AsTask().GetAwaiter().GetResult();
         return true;
     }
 
-    public static TOut? Get<[DynamicallyAccessedMembers(All)] TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static TOut? Get<TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.GetAsync<TIn, TOut>(op, payload, token, name).AsTask().GetAwaiter().GetResult();
 
     public static TOut? Get<[DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.GetAsync<TOut>(op, token, name).AsTask().GetAwaiter().GetResult();
 
-    public static IEnumerable<TOut?> Enumerate<[DynamicallyAccessedMembers(All)] TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
+    public static IEnumerable<TOut?> Enumerate<TIn, [DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, TIn payload, CancellationToken token = default, [CallerMemberName] string name = "")
         => c.EnumerateAsync<TIn, TOut>(op, payload, token, name).ToBlockingEnumerable(token);
 
     public static IEnumerable<TOut?> Enumerate<[DynamicallyAccessedMembers(All)] TOut>(this IAsyncConnection c, long op, CancellationToken token = default, [CallerMemberName] string name = "")

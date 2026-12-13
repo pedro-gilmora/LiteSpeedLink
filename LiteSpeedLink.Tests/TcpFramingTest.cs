@@ -57,4 +57,78 @@ public partial class ServersTest
             return buffer;
         }
     }
+
+    /// <summary>
+    /// PL-3: una respuesta de ~1 MB que el serializador escribe a trozos sale en escrituras de ~16 KB (en TLS, un registro cada una), no de
+    /// 4 KB. Un segmento puede perder su cola si el siguiente elemento no cabe (como mucho lo que MemoryPack reserva para uno: (100 + 1) x 3 + 8 = 311 bytes), de ahi el minimo de 15 KB.
+    /// </summary>
+    [Fact]
+    public async Task ALargeResponseLeavesIn16KbWrites()
+    {
+        var input = new System.IO.Pipelines.Pipe();
+        var wire = new WriteSizes();
+        string[] items = [.. Enumerable.Range(0, 10_000).Select(i => new string((char)('a' + i % 26), 100))];
+        var serving = Server.ServePipeAsync(input.Reader, Framing.CreateWriter(wire),
+            new DelegateRequestHandler((op, ctx, _) => ctx.ReturnAsync(items)), default);
+
+        await input.Writer.WriteAsync(TestFrames.Request(1, 0, []));
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (wire.Total < 1_000_000 && DateTime.UtcNow < deadline) await Task.Delay(5);
+        await input.Writer.CompleteAsync();
+        await serving.WaitAsync(TimeSpan.FromSeconds(5));
+
+        int[] sizes = wire.Sizes();
+        sizes.Sum().Should().BeGreaterThan(1_000_000);
+        sizes[..^1].Should().OnlyContain(size => size >= 15 * 1024, "every write but the last carries a whole 16 KB segment");
+    }
+
+    private sealed class WriteSizes : Stream
+    {
+        private readonly List<int> _sizes = [];
+
+        public long Total
+        {
+            get
+            {
+                lock (_sizes) return _sizes.Sum(size => (long)size);
+            }
+        }
+
+        public int[] Sizes()
+        {
+            lock (_sizes) return [.. _sizes];
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            lock (_sizes) _sizes.Add(buffer.Length);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span);
+            return default;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Write(buffer.AsSpan(offset, count));
+            return Task.CompletedTask;
+        }
+
+        public override void Flush() { }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
 }

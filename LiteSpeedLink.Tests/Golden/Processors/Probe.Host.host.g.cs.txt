@@ -1,0 +1,82 @@
+#nullable enable annotations
+
+namespace Probe;
+
+[global::System.Runtime.Versioning.SupportedOSPlatform("windows")]
+public partial class Host
+{
+    public static global::System.IDisposable Start(
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken = default) => __Start(new Host(), memoryRpcName, cancelToken);
+
+    private static global::System.IDisposable __Start(
+        Host provider,
+        string memoryRpcName,
+        global::System.Threading.CancellationToken cancelToken)
+    {
+        return global::SourceCrafter.LiteSpeedLink.Server.StartMemoryServer(
+            memoryRpcName,
+            provider.HandleRequestsAsync,
+            () => {},
+            cancelToken);
+    }
+
+    public global::System.IServiceProvider? HostServices { get; init; }
+
+    /// <summary>Endpoint de este host para <c>services.AddLiteSpeedLink(new Host.Endpoint { ... })</c> (paquete Hosting).</summary>
+    public readonly struct Endpoint : global::SourceCrafter.LiteSpeedLink.IHostedEndpoint<Host>
+    {
+        public required string Name { get; init; }
+
+        public Host Create(global::System.IServiceProvider services) => new() { HostServices = services };
+
+        public global::System.Threading.Tasks.ValueTask<global::System.IAsyncDisposable> StartAsync(Host host, global::System.Threading.CancellationToken token)
+            => new(new global::SourceCrafter.LiteSpeedLink.LocalHost(__Start(host, Name, token)));
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __Server_1295927890(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var __w_value = __Req1295927890(__context.Body.Span);
+
+        if (___scope.Trim.Process(__w_value) is not (global::SourceCrafter.LiteSpeedLink.ResponseStatus.Success, string value))
+            return __context.Fail("Pipeline 'Trim' returned Failed.");
+
+        var ___result = ___scope.Impl.Server(value);
+
+        return __context.Return(___result);
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus __Client_125858086(global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token)
+    {
+        var ___scope = CreateScope();
+
+        var value = __Req125858086(__context.Body.Span);
+
+        var ___result = ___scope.Impl.Client(value);
+
+        return __context.Return(___result);
+    }
+
+    private global::SourceCrafter.LiteSpeedLink.ResponseStatus HandleRequestsAsync(long id, global::SourceCrafter.LiteSpeedLink.MemoryRequestContext __context, global::System.Threading.CancellationToken __token) => id switch
+    {
+        1295927890 => __Server_1295927890(__context, __token), //Id for: [string global::Probe.IContract.Server(string value)]
+        125858086 => __Client_125858086(__context, __token), //Id for: [string global::Probe.IContract.Client(string value)]
+        _ => __context.NotFound()
+    };
+
+    private static string __Req1295927890(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+
+    private static string __Req125858086(global::System.ReadOnlySpan<byte> __b)
+    {
+        using var __s = global::MemoryPack.MemoryPackReaderOptionalStatePool.Rent(null);
+        var __r = new global::MemoryPack.MemoryPackReader(__b, __s);
+        return __r.ReadString()!;
+    }
+}

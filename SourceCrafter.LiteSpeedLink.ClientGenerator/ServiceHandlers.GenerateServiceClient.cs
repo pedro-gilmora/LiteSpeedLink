@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 
 
@@ -28,6 +29,7 @@ public partial class ServiceHandlersGenerator
         bool isLocal,
         int tls,
         int check,
+        SourceCrafter.LiteSpeedLink.Generation.AspectChain aspects,
         System.Threading.CancellationToken cancellationToken)
     {
         var compilation = container.Compilation;
@@ -80,6 +82,14 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
             ? (certNullability is null ? null : "certificate, ") + "tls: global::SourceCrafter.LiteSpeedLink.TlsMode." + TlsModeNames[tls] + ", check: global::SourceCrafter.LiteSpeedLink.CertificateCheck." + CheckNames[check]
             : "";
 
+        // Tcp con validacion por cadena: politica de cadena opcional (CA propia, p. ej. la de un cluster) en vez del almacen de la maquina.
+        string? chainDecl = null;
+        if (connectionType == 2 && tls != TlsNone && check != CheckPinned)
+        {
+            chainDecl = ", global::System.Security.Cryptography.X509Certificates.X509ChainPolicy? chainPolicy = null";
+            connArgs += ", chainPolicy: chainPolicy";
+        }
+
         // [MaxMessageSize]: el cliente rechaza la peticion antes de enviarla (el host cortaria la conexion). Sin ninguno, sin consulta por llamada.
         System.Collections.Generic.List<(long Id, int Size)> messageSizes = [];
         if (connectionType is 2 or 3 or UdsConnection)
@@ -93,24 +103,43 @@ namespace ").Append(nsStr = nss.ToDisplayString()).Append(@";
         string? sizeArg = messageSizes.Count > 0 ? "maxMessageSize: static id => __MaxMessageSize(id)" : null;
         if (sizeArg is not null && connArgs.Length > 0) connArgs += ", " + sizeArg;
 
+        if (MinTlsArg(serviceClient, ServiceClientAttr, connectionType, tls) is { } minTlsArg) connArgs += ", " + minTlsArg;
+
+        // [ServiceClient(Continuations)]: solo Tcp/Uds comparten un lector entre llamadas. PerRead (por defecto) no se emite: salida intacta.
+        string? continuationsArg = connectionType is 2 or UdsConnection
+            && serviceClient.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == ServiceClientAttr) is { } clientAttr
+            && clientAttr.NamedArguments.FirstOrDefault(n => n.Key == "Continuations").Value.Value is int c and (0 or 2)
+            ? "continuations: global::SourceCrafter.LiteSpeedLink.ClientContinuations." + ContinuationNames[c]
+            : null;
+        if (continuationsArg is not null && connectionType == 2) connArgs += ", " + continuationsArg;
+
         clientCode.Append(PlatformAttributes(connectionType)).Append(@"
 public partial class ").Append(typeShortName).Append(@"
 {
-    private readonly global::SourceCrafter.LiteSpeedLink.Client.").Append(connTypeName).Append(@"Connection __connection;
+").Indent();
 
-    public ").Append(typeShortName).Append(connectionType > 0 && !isLocal
+        // Aspectos de contenedor: dentro de la clase cliente, fuera de cualquier metodo (sin token ni await).
+        var containerLocation = serviceClient.Locations.FirstOrDefault();
+        EmissionContext containerContext = new("", false, false, false, null, "__connection", null);
+
+        aspects.Write((int)ClientAspect.Connection, clientCode, [], containerContext, code => code
+            .Append("private readonly global::SourceCrafter.LiteSpeedLink.Client.").Append(connTypeName).Append(@"Connection __connection;
+
+public ").Append(typeShortName).Append(connectionType > 0 && !isLocal
             // QUIC, TCP, UDP; con certificado: pin del host y, en TLS mutuo, el del cliente.
-            ? @"(" + Param("string", "hostname") + ", " + Param("int", "port") + certDecl + @")
-    {
-        __connection = new global::System.Net.DnsEndPoint(" + Or("hostname", "Host") + ", " + Or("port", "Port") + ").As" + connTypeName + "Connection(" + connArgs + ");"
+            ? @"(" + Param("string", "hostname") + ", " + Param("int", "port") + certDecl + chainDecl + @")
+{
+    __connection = new global::System.Net.DnsEndPoint(" + Or("hostname", "Host") + ", " + Or("port", "Port") + ").As" + connTypeName + "Connection(" + connArgs + ");"
             : "(" + Param("string", isLocal ? "name" : "rpcName") + @")
-    {" + (settings is null ? null : @"
-        " + (isLocal ? "name" : "rpcName") + " ??= " + settings + ".Name;") + (connectionType is 0
+{" + (settings is null ? null : @"
+    " + (isLocal ? "name" : "rpcName") + " ??= " + settings + ".Name;") + (connectionType is 0
                 ? @"
-        __connection = " + (isLocal ? "name" : "rpcName") + ".AsMemoryConnection(" + (settings is null ? null : "(int)" + settings + ".Timeout.TotalMilliseconds") + ");"
+    __connection = " + (isLocal ? "name" : "rpcName") + ".AsMemoryConnection(" + (settings is null ? null : "(int)" + settings + ".Timeout.TotalMilliseconds") + ");"
                 : @"
-        __connection = new global::SourceCrafter.LiteSpeedLink.Client.UdsConnection(" + LocalUdsPath + (sizeArg is null ? null : ", " + sizeArg) + ");")).Append(@"
-    }").Append(@"
+    __connection = new global::SourceCrafter.LiteSpeedLink.Client.UdsConnection(" + LocalUdsPath + (sizeArg is null ? null : ", " + sizeArg) + (continuationsArg is null ? null : ", " + continuationsArg) + ");")).Append(@"
+}"), containerLocation);
+
+        clientCode.Unindent().Append(@"
 
     private readonly global::System.Threading.Lock __servicesLock = new();");
 
@@ -135,35 +164,54 @@ public partial class ").Append(typeShortName).Append(@"
 
         contribution.AddSource(hintName + ".client", clientCode.ToString());
 
-        foreach (var iFace in serviceClient.GetAttributes()
+        var units = serviceClient.GetAttributes()
             .Where(a => a.AttributeClass is { IsGenericType: true } ac
                 && ac.ConstructedFrom.ToDisplayString() == ServiceUnitAttr)
             .Select(a => a.AttributeClass!.TypeArguments[0])
             .OfType<INamedTypeSymbol>()
-            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default))
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .ToArray();
+
+        static string ShortName(INamedTypeSymbol unit)
+            => unit.Name.Length > 1 && unit.Name[0] == 'I' && char.IsUpper(unit.Name[1]) ? unit.Name.Substring(1) : unit.Name;
+
+        // Dos contratos con el mismo nombre corto (A.ICounter, B.ICounter): sus miembros llevan el nombre completo (A_ICounter), como los de grains.
+        var sharedNames = new System.Collections.Generic.HashSet<string>(units.GroupBy(ShortName).Where(g => g.Count() > 1).Select(g => g.Key));
+
+        foreach (var iFace in units)
         {
             var fullTypeName = iFace.GlobalNamespaced;
-            var ifaceName = iFace.Name;
-            var propName = ifaceName.Length > 1 && ifaceName[0] == 'I' && char.IsUpper(ifaceName[1]) ? ifaceName.Substring(1) : ifaceName;
+            var propName = ShortName(iFace);
+            if (sharedNames.Contains(propName))
+                propName = new string(iFace.ToDisplayString().Select(ch => char.IsLetterOrDigit(ch) ? ch : '_').ToArray());
             var implName = propName + "Client";
             var fieldName = "__" + char.ToLowerInvariant(propName[0]) + propName.Substring(1);
 
             clientCode = new CodeBuilder().Append(header).Append(@"
 public partial class ").Append(typeShortName).Append(@"
 {
-    private ").Append(implName).Append("? ").Append(fieldName).Append(@";
+").Indent();
 
-    public ").Append(implName).Append(' ').Append(propName).Append(@"
+            // Descriptores para los escritores de parciales LSL: solo se construyen si alguno intercepta.
+            UnitDescriptor? unit = null;
+            UnitDescriptor Unit() => unit ??= DescribeUnit(iFace, null, propName, implName);
+
+            aspects.Write((int)ClientAspect.UnitAccessor, clientCode, aspects.Intercepts((int)ClientAspect.UnitAccessor) ? LslCodec.Encode(Unit()) : [], containerContext,
+                code => code.Append("private ").Append(implName).Append("? ").Append(fieldName).Append(@";
+
+public ").Append(implName).Append(' ').Append(propName).Append(@"
+{
+    get
     {
-        get
-        {
-            if (").Append(fieldName).Append(@" is null)
-                lock (__servicesLock)
-                    ").Append(fieldName).Append(@" ??= new(__connection, this);
+        if (").Append(fieldName).Append(@" is null)
+            lock (__servicesLock)
+                ").Append(fieldName).Append(@" ??= new(__connection, this);
 
-            return ").Append(fieldName).Append(@";
-        }
+        return ").Append(fieldName).Append(@";
     }
+}"), containerLocation);
+
+            clientCode.Unindent().Append(@"
 
     public sealed class ").Append(implName).Append("(global::SourceCrafter.LiteSpeedLink.Client.").Append(connTypeName).Append("Connection __connection, ").Append(typeShortName).Append(" __provider) : ").Append(fullTypeName).Append(@"
     {");
@@ -185,11 +233,15 @@ public partial class ").Append(typeShortName).Append(@"
                     ReportRetryDiagnostics(method, contribution);
                     ReportCacheKeyIgnored(method, contribution);
 
-                    if (TryGenerateProcessedClientMethod(clientCode, rawHelpers, container, iFace, method, contribution, conn, ref rawIndex)) continue;
+                    // En el cliente viaja todo salvo el token y los out (ServiceHandlers.Raw.cs).
+                    var op = new ClientOp(aspects, () => LslCodec.Encode(DescribeOperation(Unit(), method, GetServiceId(method.GlobalNamespaced),
+                        p => p.Type.GlobalNamespaced != cancelTokenFullTypeName && p.RefKind is not RefKind.Out)), method.Locations.FirstOrDefault(), conn);
 
-                    if (TryGenerateStreamClientMethod(clientCode, method, connectionType, conn)) continue;
+                    if (TryGenerateProcessedClientMethod(clientCode, rawHelpers, container, iFace, method, contribution, op, ref rawIndex)) continue;
 
-                    if (TryGenerateRawClientMethod(clientCode, rawHelpers, iFace, method, conn, ref rawIndex, container, contribution)) continue;
+                    if (TryGenerateStreamClientMethod(clientCode, method, connectionType, op)) continue;
+
+                    if (TryGenerateRawClientMethod(clientCode, rawHelpers, iFace, method, op, ref rawIndex, container, contribution)) continue;
 
                     bool
                         hasEmptyParams = method.Parameters.IsDefaultOrEmpty,
@@ -364,7 +416,7 @@ public partial class ").Append(typeShortName).Append(@"
         ");
 
                     clientCode
-                        .Append("return ").Append(conn).Append('.')
+                        .Append("return ").Append(op.Connection(true, false, false, cancelTokenParam)).Append('.')
                         .Append(opMethod);
                     
                     if(!generatingSync)
@@ -477,7 +529,7 @@ public partial class ").Append(typeShortName).Append(@"
                             }
                         }
 
-                        clientCode.Append(conn).Append('.').Append(opMethod);
+                        clientCode.Append(op.Connection(false, false, false, null)).Append('.').Append(opMethod);
 
                         generatingSync = true;
                         useComma = closeTag = paramsComma = useReqTypesComma = asyncParamsComma = false;
@@ -504,7 +556,7 @@ public partial class ").Append(typeShortName).Append(@"
     /// Stream (IEnumerable/IAsyncEnumerable): el contrato se implementa con Enumerate/EnumerateAsync de la
     /// conexion; los sync ganan una sobrecarga *Async con token. Peticion = parametro o tupla (misma forma que el host).
     /// </summary>
-    private static bool TryGenerateStreamClientMethod(CodeBuilder code, IMethodSymbol method, int connectionType, string conn)
+    private static bool TryGenerateStreamClientMethod(CodeBuilder code, IMethodSymbol method, int connectionType, ClientOp op)
     {
         if (!IsStream(method.ReturnType) || method.Parameters.Any(p => p.RefKind is not RefKind.None))
             return false;
@@ -524,15 +576,24 @@ public partial class ").Append(typeShortName).Append(@"
                 if (arg.Key == "IdleTimeoutMs") idle = (int)arg.Value.Value!;
         string idleArg = idle == 0 ? "" : ", " + idle;
 
-        string Call(string op, string tokenArg) => $"{conn}.{op}<{generics}>({id}{payload}{(op == "EnumerateAsync" ? idleArg : "")}{tokenArg})!;";
+        string Call(string conn, string opName, string tokenArg) => $"{conn}.{opName}<{generics}>({id}{payload}{(opName == "EnumerateAsync" ? idleArg : "")}{tokenArg})!;";
 
-        code.Append("\n\n    public ").Append(method.GlobalMemberSignature).Append(" => ")
-            .Append(Call(isAsync ? "EnumerateAsync" : "Enumerate", token is null ? "" : ", " + token.Name));
+        // Cuerpo de expresion (sin async): ningun aspecto puede esperar. Sin escritores de serializacion (no hay __ReqN/__ResN).
+        void Body(bool isAsync, string? tokenName, string opName)
+        {
+            string conn = op.Connection(isAsync, false, false, tokenName);
+            op.Write(ClientAspect.CallShape, code, op.Context(isAsync, false, false, tokenName), body => body.Append(Call(conn, opName, tokenName is null ? "" : ", " + tokenName)));
+        }
+
+        code.Append("\n\n    public ").Append(method.GlobalMemberSignature).Append(" => ");
+        Body(isAsync, token?.Name, isAsync ? "EnumerateAsync" : "Enumerate");
 
         if (!isAsync && token is null)
+        {
             code.Append("\n\n    public global::System.Collections.Generic.IAsyncEnumerable<").Append(item).Append("> ").Append(method.Name).Append("Async(")
-                .Append(string.Concat(request.Select(p => p.Type.GlobalNamespaced + " " + p.Name + ", "))).Append(cancelTokenFullTypeName).Append(" @__token = default) => ")
-                .Append(Call("EnumerateAsync", ", @__token"));
+                .Append(string.Concat(request.Select(p => p.Type.GlobalNamespaced + " " + p.Name + ", "))).Append(cancelTokenFullTypeName).Append(" @__token = default) => ");
+            Body(true, "@__token", "EnumerateAsync");
+        }
 
         return true;
     }

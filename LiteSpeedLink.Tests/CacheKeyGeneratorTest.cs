@@ -65,7 +65,7 @@ public class CacheKeyGeneratorTest
             public int None() => 0;
         }
 
-        [ServiceHost(ServiceConnectionType.Tcp)]
+        [ServiceHost(ServiceConnectionType.Tcp, AllowUntrustedPeers = true)]
         [ServiceProvider]
         [Singleton<Trim>]
         [Scoped<IContract, Impl>]

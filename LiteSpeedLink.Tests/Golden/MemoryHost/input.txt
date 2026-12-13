@@ -1,0 +1,30 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public interface IContract : IServiceUnit
+{
+    [Stream(Batch = 0)]
+    IAsyncEnumerable<int> Live(int count, CancellationToken token);
+
+    IEnumerable<int> Range(int count);
+}
+
+public sealed class Impl : IContract
+{
+    public async IAsyncEnumerable<int> Live(int count, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+    {
+        for (var i = 0; i < count; i++) { await Task.Yield(); yield return i; }
+    }
+
+    public IEnumerable<int> Range(int count)
+    {
+        for (var i = 0; i < count; i++) yield return i;
+    }
+}
+
+[ServiceHost]
+[ServiceProvider]
+[Scoped<IContract, Impl>]
+public partial class Host;

@@ -40,7 +40,7 @@ public class MemoryStreamBatchingTest
         return (Server.StartMemoryServerAsync(name, Handle, () => { }), new MemoryConnection(name, timeout));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task StreamSpanningManyBatchesKeepsOrderAndCount()
     {
         var (server, client) = Open();
@@ -51,7 +51,7 @@ public class MemoryStreamBatchingTest
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ItemsLargerThanANodeArriveIntact()
     {
         var (server, client) = Open();
@@ -66,7 +66,7 @@ public class MemoryStreamBatchingTest
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ConcurrentStreamsDoNotShareBatchBuffers()
     {
         var (server, client) = Open();
@@ -84,7 +84,7 @@ public class MemoryStreamBatchingTest
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task WatchdogCancelsStalledStream()
     {
         var (server, client) = Open(timeout: 500);

@@ -58,7 +58,11 @@ static class GeneratorHarness
             "SourceCrafter.DependencyInjection.Metadata", "MemoryPack.Core", "SourceCrafter.DependencyInjection.MsConfiguration.Metadata",
             "Microsoft.Extensions.Configuration", "Microsoft.Extensions.Configuration.Abstractions", "Microsoft.Extensions.Configuration.Binder",
             "Microsoft.Extensions.Configuration.Json", "Microsoft.Extensions.Configuration.FileExtensions", "Microsoft.Extensions.Primitives"])
-            refs.Add(MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, name + ".dll")));
+        {
+            // Desde .NET 11 las Abstractions, Options y Primitives van en el marco compartido (ya referenciado arriba), no en la salida.
+            string path = Path.Combine(AppContext.BaseDirectory, name + ".dll");
+            if (File.Exists(path)) refs.Add(MetadataReference.CreateFromFile(path));
+        }
 
         return refs;
     });

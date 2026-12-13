@@ -1,10 +1,12 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using SourceCrafter.DependencyInjection.Generation;
+using SourceCrafter.LiteSpeedLink.Generation;
 using SourceCrafter.LiteSpeedLink.Helpers;
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -73,6 +75,22 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         return ((value, _) = (true, value)).Item2;
     }
 
+    internal static readonly DiagnosticDescriptor WriterThrew = new(
+        "SCLSL028",
+        "LSL partial writer failed",
+        "'{0}' threw in {1} for {2}: {3}",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
+        true);
+
+    internal static readonly DiagnosticDescriptor WriterNotBound = new(
+        "SCLSL029",
+        "LSL partial writer can't be bound",
+        "'{0}' derives from an LSL writer base but can't be constructed or bound: {1}",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
+        true);
+
     public override void AnalyzeContainer(
         ServiceProviderInfo container,
         PartialContribution contribution,
@@ -89,16 +107,20 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
 
 #if CLIENT_PARTIAL
 
-            if (TryGetConnectionType(container.ContainerType, ServiceClientAttr, out var clientConnection, out var tls, out var check, out _))
+            if (TryGetConnectionType(container.ContainerType, ServiceClientAttr, out var clientConnection, out var tls, out var check, out _, out _))
             {
                 var isLocal = ResolveLocal(container, ref clientConnection);
                 if (clientConnection == 3 && tls == TlsNone)
                     contribution.ReportDiagnostic(Diagnostic.Create(QuicWithoutTls, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
                 else
-                    GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, cancelToken);
+                {
+                    var aspects = AspectChain.Create(container.GlobalOptions,
+                        () => DescribeContainer(container, PartialSide.Client, clientConnection, isLocal, tls, check), contribution);
+                    GenerateServiceClient(container, contribution, clientConnection, isLocal, tls, check, aspects, cancelToken);
+                }
             }
 #else
-            if (TryGetConnectionType(container.ContainerType, ServiceHostAttr, out var hostConnection, out var tls, out var check, out var maxAmplification))
+            if (TryGetConnectionType(container.ContainerType, ServiceHostAttr, out var hostConnection, out var tls, out var check, out var maxAmplification, out var allowUntrustedPeers))
             {
                 var isLocal = ResolveLocal(container, ref hostConnection);
                 if (hostConnection == 3 && tls == TlsNone)
@@ -107,10 +129,14 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
                     contribution.ReportDiagnostic(Diagnostic.Create(InvalidMaxAmplification, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name, maxAmplification));
                 else
                 {
-                    if (hostConnection == 2 && tls == TlsDefault)
-                        contribution.ReportDiagnostic(Diagnostic.Create(PlaintextTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
+                    if (!allowUntrustedPeers && AcceptsUnauthenticatedPeers(hostConnection, tls))
+                        contribution.ReportDiagnostic(Diagnostic.Create(UnauthenticatedPeers, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name, ConnectionNames[hostConnection]));
+                    else if (hostConnection == 2 && tls == TlsDefault)
+                        contribution.ReportDiagnostic(Diagnostic.Create(RawTcpHost, container.ContainerType.Locations.FirstOrDefault(), container.ContainerType.Name));
 
-                    GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification, cancelToken);
+                    GenerateServiceHost(container, contribution, hostConnection, isLocal, tls, check, maxAmplification,
+                        AspectChain.Create(container.GlobalOptions,
+                            () => DescribeContainer(container, PartialSide.Host, hostConnection, isLocal, tls, check), contribution), cancelToken);
                 }
             }
 #endif
@@ -226,26 +252,28 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         out int connectionType,
         out int tls,
         out int check,
-        out int maxAmplification)
+        out int maxAmplification,
+        out bool allowUntrustedPeers)
     {
         foreach (var attr in containerType.GetAttributes())
         {
             if (attr.AttributeClass?.ToDisplayString() != attributeMetadataName) continue;
 
             connectionType = (int?)attr.ConstructorArguments.FirstOrDefault().Value ?? 0;
-            (tls, check, maxAmplification) = (0, 0, DefaultMaxAmplification);
+            (tls, check, maxAmplification, allowUntrustedPeers) = (0, 0, DefaultMaxAmplification, false);
 
             foreach (var arg in attr.NamedArguments)
             {
                 if (arg.Key == "Tls" && arg.Value.Value is int t) tls = t;
                 else if (arg.Key == "Check" && arg.Value.Value is int c) check = c;
                 else if (arg.Key == "MaxAmplification" && arg.Value.Value is int a) maxAmplification = a;
+                else if (arg.Key == "AllowUntrustedPeers" && arg.Value.Value is bool u) allowUntrustedPeers = u;
             }
 
             return true;
         }
 
-        (connectionType, tls, check, maxAmplification) = (0, 0, 0, 0);
+        (connectionType, tls, check, maxAmplification, allowUntrustedPeers) = (0, 0, 0, 0, false);
         return false;
     }
 
@@ -261,12 +289,25 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         true);
 
     // Espejo de SourceCrafter.LiteSpeedLink.TlsMode/CertificateCheck (Abstractions): el generador no la referencia.
-    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, CheckChain = 1;
+    private const int TlsDefault = 0, TlsNone = 1, TlsServer = 2, TlsMutual = 3, CheckPinned = 0, CheckChain = 1;
     private static readonly string[] TlsModeNames = ["Default", "None", "Server", "Mutual"];
     private static readonly string[] CheckNames = ["Pinned", "Chain", "ChainOrPinned"];
+    // Espejo de SourceCrafter.LiteSpeedLink.ClientContinuations (Abstractions); PerRead (1) es el valor por defecto.
+    private static readonly string[] ContinuationNames = ["Async", "PerRead", "Inline"];
 
     /// <summary>
-    /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, texto plano);
+    /// <c>MinTls = TlsVersion.Tls13</c> (1, espejo de Abstractions) en Tcp con TLS: el argumento que lo fija. Tls12 (por defecto) no se emite:
+    /// salida intacta. Quic ya es solo TLS 1.3.
+    /// </summary>
+    private static string? MinTlsArg(INamedTypeSymbol container, string attributeMetadataName, int connectionType, int tls)
+        => connectionType == 2 && tls != TlsNone
+            && container.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == attributeMetadataName) is { } attr
+            && attr.NamedArguments.FirstOrDefault(n => n.Key == "MinTls").Value.Value is 1
+            ? "minTls: global::SourceCrafter.LiteSpeedLink.TlsVersion.Tls13"
+            : null;
+
+    /// <summary>
+    /// Firma del certificado fijada en compilacion: <c>null</c> = sin parametro; <c>"?"</c> = opcional (Tcp por defecto: sin el, sin TLS);
     /// <c>""</c> = obligatorio. Solo cuenta para Tcp (2) y Quic (3).
     /// </summary>
     private static string? CertificateNullability(int connectionType, int tls, int check, bool client)
@@ -288,13 +329,37 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         true);
 
     private const string MaxMessageSizeAttr = "SourceCrafter.LiteSpeedLink.MaxMessageSizeAttribute";
+    private const string BlockingAttr = "SourceCrafter.LiteSpeedLink.BlockingAttribute";
 
-    private static readonly DiagnosticDescriptor PlaintextTcpHost = new(
+    private static readonly DiagnosticDescriptor RawTcpHost = new(
         "SCLSL024",
         "TCP host may run without TLS",
-        "'{0}' is a TCP host with Tls = TlsMode.Default: started without a certificate it accepts plaintext, unauthenticated connections. Set Tls = TlsMode.Mutual (or Server) to require TLS, or Tls = TlsMode.None to accept plaintext explicitly.",
+        "'{0}' is a TCP host with Tls = TlsMode.Default: started without a certificate it accepts raw (unencrypted), unauthenticated connections. Set Tls = TlsMode.Mutual (or Server) to require TLS, or Tls = TlsMode.None to accept raw connections explicitly.",
         "SourceCrafter.LiteSpeedLink",
         DiagnosticSeverity.Warning,
+        true);
+
+    // Indices de ServiceConnectionType (Abstractions): Memory, Udp, Tcp, Quic.
+    private static readonly string[] ConnectionNames = ["Memory", "Udp", "Tcp", "Quic"];
+
+    /// <summary>
+    /// Red sin TLS mutuo garantizado en compilacion: Udp (sin TLS), Tcp salvo <c>Mutual</c> (por defecto va sin TLS si no hay certificado) y Quic con <c>Server</c>
+    /// (su <c>Default</c> es mutuo). Memory/Local no salen de la maquina.
+    /// </summary>
+    private static bool AcceptsUnauthenticatedPeers(int connectionType, int tls) => connectionType switch
+    {
+        1 => true,
+        2 => tls != TlsMutual,
+        3 => tls == TlsServer,
+        _ => false
+    };
+
+    private static readonly DiagnosticDescriptor UnauthenticatedPeers = new(
+        "SCLSL027",
+        "Network host accepts unauthenticated peers",
+        "'{0}' is a {1} host that accepts peers without mutual TLS, and their bytes are deserialized with MemoryPack, which is only safe for trusted data. Set Tls = TlsMode.Mutual (Tcp/Quic), or AllowUntrustedPeers = true if every peer that can reach it is trusted (private network, local tests).",
+        "SourceCrafter.LiteSpeedLink",
+        DiagnosticSeverity.Error,
         true);
 
     // Espejo de Framing.MaxMessageSize (Core): tope del protocolo menos corrId y opId.
@@ -353,5 +418,61 @@ public abstract partial class ServiceHandlersGenerator : ServiceProviderPartial
         }
 
         return map;
+    }
+
+    /// <summary>Descriptor del contenedor para los escritores de los parciales LSL (transporte ya resuelto si era <c>Local</c>).</summary>
+    private static ContainerDescriptor DescribeContainer(ServiceProviderInfo container, PartialSide side, int connectionType, bool isLocal, int tls, int check)
+    {
+        var transport = connectionType switch
+        {
+            1 => LslTransport.Udp,
+            2 => LslTransport.Tcp,
+            3 => LslTransport.Quic,
+            UdsConnection => LslTransport.Uds,
+            _ => LslTransport.Memory
+        };
+
+        var services = ImmutableArray.CreateBuilder<ServiceDescriptor>(container.Services.Count);
+
+        foreach (var service in container.Services) services.Add(DescribeService(service));
+
+        return new(side, container.Namespace, container.ClassName, container.ContainerFullTypeName, container.ContainerType, container.Compilation,
+            container.GlobalOptions, transport, isLocal, tls, check,
+            side is PartialSide.Client ? "global::SourceCrafter.LiteSpeedLink.Client." + transport + "Connection" : null,
+            services.MoveToImmutable());
+    }
+
+    private static ServiceDescriptor DescribeService(ServiceInfo service) =>
+        new(DescribeType(service.ExportTypeFullName, service.ExportType), DescribeType(service.ImplTypeFullName, service.ImplType), service.Key,
+            (LslLifetime)(byte)service.Lifetime, (LslAsyncKind)(byte)service.AsyncKind, service.MemberName, service.MemberIsMethodShaped);
+
+    private static TypeDescriptor DescribeType(ITypeSymbol type) => DescribeType(type.GlobalNamespaced, type);
+
+    private static TypeDescriptor DescribeType(string fullName, ITypeSymbol? type) =>
+        new(fullName, type, type?.TypeKind ?? TypeKind.Unknown, type?.IsRecord ?? false, type?.IsValueType ?? false,
+            type is { NullableAnnotation: NullableAnnotation.Annotated } or INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T });
+
+    /// <summary>Unidad de un contrato; <paramref name="name"/> es el del contrato sin la <c>I</c> inicial.</summary>
+    private static UnitDescriptor DescribeUnit(ITypeSymbol contract, ServiceInfo? service, string? propertyName, string? clientClassName)
+    {
+        var name = contract.Name is ['I', var second, ..] && char.IsUpper(second) ? contract.Name.Substring(1) : contract.Name;
+
+        return new(DescribeType(contract), name, service is null ? null : DescribeService(service), propertyName, clientClassName);
+    }
+
+    /// <param name="onWire">Si este lado envia/lee el parametro, con la misma regla que ya aplica su generador.</param>
+    private static OperationDescriptor DescribeOperation(in UnitDescriptor unit, IMethodSymbol method, long opId, Func<IParameterSymbol, bool> onWire)
+    {
+        bool isAwaitable = method.ReturnType.TryGetAsyncType(out var awaitedType, out var awaitedHasRet, out _),
+            returnsType = isAwaitable ? awaitedHasRet : !method.ReturnsVoid;
+
+        var parameters = ImmutableArray.CreateBuilder<ParameterDescriptor>(method.Parameters.Length);
+
+        foreach (var p in method.Parameters) parameters.Add(new(p.Name, DescribeType(p.Type), p.RefKind, onWire(p)));
+
+        return new(unit, opId, method.NameOnly, method, parameters.MoveToImmutable(),
+            DescribeType(isAwaitable && awaitedHasRet ? awaitedType : method.ReturnType),
+            IsStream(method.ReturnType) ? OperationShape.Stream : returnsType ? OperationShape.Unary : OperationShape.Void,
+            isAwaitable);
     }
 }

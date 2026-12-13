@@ -1,0 +1,20 @@
+#nullable enable annotations
+using SourceCrafter.LiteSpeedLink.Client;
+
+namespace Probe;
+
+[global::System.Runtime.Versioning.SupportedOSPlatform("windows")]
+[global::System.Runtime.Versioning.SupportedOSPlatform("linux")]
+[global::System.Runtime.Versioning.SupportedOSPlatform("macos")]
+[global::System.Runtime.Versioning.RequiresPreviewFeatures]
+public partial class Client
+{
+    private readonly global::SourceCrafter.LiteSpeedLink.Client.QuicConnection __connection;
+
+    public Client(string hostname, int port, global::System.Security.Cryptography.X509Certificates.X509Certificate2 certificate)
+    {
+        __connection = new global::System.Net.DnsEndPoint(hostname, port).AsQuicConnection(certificate, tls: global::SourceCrafter.LiteSpeedLink.TlsMode.Default, check: global::SourceCrafter.LiteSpeedLink.CertificateCheck.Pinned);
+    }
+
+    private readonly global::System.Threading.Lock __servicesLock = new();
+}

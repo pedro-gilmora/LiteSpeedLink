@@ -116,6 +116,14 @@ namespace SourceCrafter.LiteSpeedLink
     {
         public int DurationMs { get; } = durationMs;
         public int Capacity { get; } = capacity;
+
+        /// <summary>
+        /// Segundo nivel compartido entre instancias: tras fallar el primero, el lider del single-flight consulta el
+        /// <c>IDistributedCache</c> del contenedor del host (error SCLSL030 si no lo registra) y, si falla, guarda alli los
+        /// mismos bytes antes de responder, con el mismo TTL. Un error de L2 cuenta como fallo de cache: la llamada sigue.
+        /// Solo compensa con varias instancias: cada fallo de L1 paga un viaje a L2.
+        /// </summary>
+        public bool Distributed { get; init; }
     }
 
     /// <summary>

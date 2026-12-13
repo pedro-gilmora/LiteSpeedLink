@@ -1,0 +1,54 @@
+using SourceCrafter.DependencyInjection.Attributes;
+using SourceCrafter.LiteSpeedLink;
+
+namespace Probe;
+
+public sealed class Trim : IPipeline<string>
+{
+    public (ResponseStatus, string) Process(string input) => (ResponseStatus.Success, input.Trim());
+}
+
+public sealed class Log : IMiddleware, IAsyncMiddleware
+{
+    public TRes Invoke<TState, TRes>(TState state, Func<TState, TRes> next) => next(state);
+    public ValueTask<TRes> InvokeAsync<TState, TRes>(TState state, Func<TState, CancellationToken, ValueTask<TRes>> next, CancellationToken token) => next(state, token);
+}
+
+public sealed class Timing : IMiddleware, IAsyncMiddleware
+{
+    public TRes Invoke<TState, TRes>(TState state, Func<TState, TRes> next) => next(state);
+    public ValueTask<TRes> InvokeAsync<TState, TRes>(TState state, Func<TState, CancellationToken, ValueTask<TRes>> next, CancellationToken token) => next(state, token);
+}
+
+public sealed class AsyncOnly : IAsyncMiddleware
+{
+    public ValueTask<TRes> InvokeAsync<TState, TRes>(TState state, Func<TState, CancellationToken, ValueTask<TRes>> next, CancellationToken token) => next(state, token);
+}
+
+public interface IContract : IServiceUnit
+{
+    [ClientMiddleware<Log>, ServerMiddleware<Log>] int Hit(int n);
+    [ClientMiddleware<Log>, ClientMiddleware<Timing>, ServerMiddleware<Log>, ServerMiddleware<Timing>, ClientRetry(3, 5), ServerRetry(2)] Task<string> EchoAsync(string s, int k);
+    [ClientMiddleware<Log>, ServerMiddleware<Log>] void Ping();
+    [ClientMiddleware<Log>, ServerMiddleware<Log>] bool TryGet(int key, out string value);
+    [ClientMiddleware<Timing>, ServerMiddleware<Timing>] string Shout([ClientProcessor<Trim>, ServerProcessor<Trim>] string s);
+    int Plain(int n);
+    [ServerMiddleware<Log>] int Injected(int n, [Singleton] Trim trim);
+}
+
+public sealed class Impl : IContract
+{
+    public int Hit(int n) => n;
+    public Task<string> EchoAsync(string s, int k) => Task.FromResult(s);
+    public void Ping() { }
+    public bool TryGet(int key, out string value) { value = ""; return true; }
+    public string Shout(string s) => s;
+    public int Plain(int n) => n;
+    public int Injected(int n, Trim trim) => n;
+}
+
+[ServiceHost]
+[ServiceProvider]
+[Singleton<Trim>, Singleton<Log>, Singleton<Timing>, Singleton<AsyncOnly>]
+[Scoped<IContract, Impl>]
+public partial class Host;
